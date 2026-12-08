@@ -520,6 +520,26 @@ dialog.connect-modal .modal-frame {
     max-width: 95vw;
 }
 
+/* A long device label must not widen the stream frame. `width: fit-content`
+ * on the frame takes its intrinsic width from the widest child, and the header
+ * title is plain text — a custom name made the frame wider than the
+ * video + toolbar and left a black strip on the right of the mirror.
+ * Inline-size containment keeps the header out of the frame's inline-size
+ * calculation; the title flexes and truncates instead. ConnectModal also
+ * pins the frame to the measured stream width after layout, for browsers
+ * without inline-size containment. */
+dialog.connect-modal .modal-header {
+    contain: inline-size;
+}
+
+dialog.connect-modal .modal-title {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
 /* biome-ignore lint/style/noDescendingSpecificity: dialog.connect-modal and dialog.modal.shell-modal are mutually exclusive — no element matches both */
 dialog.connect-modal .modal-body {
     padding: 0;
@@ -540,7 +560,11 @@ dialog.connect-modal .modal-body {
 dialog.connect-modal .video-layer,
 dialog.connect-modal .touch-layer {
     max-width: calc(95vw - 3.715rem);
-    max-height: calc(90vh - 2.5rem);
+    /* 4rem, not 2.5rem: the cap must leave room for the modal header (about
+     * 2.6rem with its padding and one line of title) plus a little slack. At
+     * 2.5rem the canvas was ~8px taller than the body, so the bottom of the
+     * device screen — the Android navigation bar — was clipped. */
+    max-height: calc(90vh - 4rem);
 }
 
 /* ── List files modal overrides ── */
