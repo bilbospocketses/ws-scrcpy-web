@@ -11,6 +11,7 @@ import { DependencyApi } from './api/DependencyApi';
 import { DeviceDiscoveryApi } from './api/DeviceDiscoveryApi';
 import { EmbedRequestApi } from './api/EmbedRequestApi';
 import { PairingApi } from './api/PairingApi';
+import { ScreenshotApi } from './api/ScreenshotApi';
 import { ServerRestartApi } from './api/ServerRestartApi';
 import { ServerShutdownApi } from './api/ServerShutdownApi';
 import { ServiceApi } from './api/ServiceApi';
@@ -151,6 +152,11 @@ if (__ssArgs) {
     // route 404s with nothing in the log to explain it.
     const pairingApi = new PairingApi();
     HttpServer.addApiHandler(pairingApi);
+
+    // Same first-claim rule as PairingApi: DeviceDiscoveryApi owns the
+    // `/api/devices` prefix, so the screenshot route must come before it.
+    const screenshotApi = new ScreenshotApi();
+    HttpServer.addApiHandler(screenshotApi);
 
     const discoveryApi = new DeviceDiscoveryApi();
     HttpServer.addApiHandler(discoveryApi);

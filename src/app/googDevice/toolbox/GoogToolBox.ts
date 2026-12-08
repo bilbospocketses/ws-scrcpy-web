@@ -10,6 +10,7 @@ import SvgImage from '../../ui/SvgImage';
 import KeyEvent from '../android/KeyEvent';
 import { SendTextModal } from '../client/SendTextModal';
 import type { StreamClientScrcpy } from '../client/StreamClientScrcpy';
+import { captureFullResolutionScreenshot } from './fullResScreenshot';
 
 const BUTTONS = [
     {
@@ -78,7 +79,6 @@ export class GoogToolBox extends ToolBox {
             button.addEventListener('mouseup', handler);
             return button;
         });
-
         const input: ToolBoxElement<any>[] = [];
 
         const keyboard = new ToolBoxCheckbox(
@@ -132,9 +132,42 @@ export class GoogToolBox extends ToolBox {
         const capture: ToolBoxElement<any>[] = [];
 
         if (player.supportsScreenshot) {
-            const screenshot = new ToolBoxButton('Take screenshot', SvgImage.Icon.CAMERA);
+            const screenshot = new ToolBoxButton(
+                'Take screenshot (right-click: full resolution)',
+                SvgImage.Icon.CAMERA,
+            );
             screenshot.addEventListener('click', () => {
                 player.createScreenshot(client.getDeviceName());
+            });
+            const button = screenshot.getElement();
+            button.addEventListener('contextmenu', (event) => {
+                event.preventDefault();
+                const originalTitle = button.title;
+                button.disabled = true;
+                button.title = 'Capturing full-resolution screenshot…';
+                void captureFullResolutionScreenshot(
+                    udid,
+                    client.getDeviceName() || 'device',
+                    player.getDisplayInfo()?.displayId,
+                )
+                    .catch((err: Error) => {
+                        console.error('[GoogToolBox] full-resolution screenshot failed:', err);
+                        button.title = `Full-resolution screenshot failed: ${err.message}`;
+                        setTimeout(() => {
+                            if (button.title.startsWith('Full-resolution screenshot failed')) {
+                                button.title = originalTitle;
+                            }
+                        }, 5000);
+                    })
+                    .finally(() => {
+                        button.disabled = false;
+                        if (
+                            button.title !== originalTitle &&
+                            !button.title.startsWith('Full-resolution screenshot failed')
+                        ) {
+                            button.title = originalTitle;
+                        }
+                    });
             });
             capture.push(screenshot);
         }
