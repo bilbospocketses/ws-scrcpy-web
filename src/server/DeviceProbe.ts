@@ -5,6 +5,7 @@ import { DEVICE_SERVER_PATH, SERVER_PACKAGE } from '../common/Constants';
 import type { ProbeResult } from '../common/ProbeResult';
 import { AdbClient } from './AdbClient';
 import { Config } from './Config';
+import { parseDumpsysEncoders } from './dumpsysEncoderList';
 import { ensureScrcpyServerPushed } from './ensureScrcpyServerPushed';
 import { ControlCenter } from './goog-device/services/ControlCenter';
 import { parseWmDensity, parseWmSize } from './goog-device/wmParsers';
@@ -124,23 +125,7 @@ export class DeviceProbe extends Mw {
 
     private async listEncodersViaDumpsys(): Promise<{ videoEncoders: string[]; audioEncoders: string[] }> {
         const output = await this.adbClient.shell(this.serial, 'dumpsys media.player');
-        const regex = /Encoder "([^"]+)" supports/g;
-        // `h264`/`h265` are not aliases nobody uses — this Pixel 10a names its
-        // hardware AVC encoder `c2.exynos.h264.encoder`, so leaving them out
-        // dropped it here and the device only ever saw the software
-        // `c2.android.avc.encoder`. scrcpy's own `list_encoders` reports both.
-        const videoCodecs = ['avc', 'h264', 'hevc', 'h265', 'av1', 'vp8', 'vp9'];
-        const audioCodecs = ['opus', 'aac', 'flac'];
-        const videoEncoders: string[] = [];
-        const audioEncoders: string[] = [];
-        let match: RegExpExecArray | null;
-        while ((match = regex.exec(output)) !== null) {
-            const name = match[1];
-            if (name === undefined) continue;
-            if (videoCodecs.some((c) => name.includes(`.${c}.`))) videoEncoders.push(name);
-            else if (audioCodecs.some((c) => name.includes(`.${c}.`))) audioEncoders.push(name);
-        }
-        return { videoEncoders, audioEncoders };
+        return parseDumpsysEncoders(output);
     }
 
     private async listEncodersViaScrcpyServer(): Promise<{ videoEncoders: string[]; audioEncoders: string[] }> {
