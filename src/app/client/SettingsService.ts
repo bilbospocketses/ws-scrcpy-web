@@ -59,6 +59,12 @@ export interface StoredVideo {
      * the first available codec.
      */
     codec?: string | undefined;
+    /**
+     * Keep the device awake while on USB power for the stream. Opt-in, like
+     * scrcpy's `--stay-awake`; saved with the rest of the config-stream
+     * settings so the card's connect button honors it too.
+     */
+    stayAwake?: boolean | undefined;
 }
 
 // Scope 'audio' is typed as Record<string,unknown> at the service boundary to
@@ -200,11 +206,12 @@ export class SettingsService {
      * thrown (callers are sync/void).
      *
      * The stored object is merged with the current one rather than replaced:
-     * both BasePlayer (settings + fit) and ConfigureScrcpy (settings + fit +
-     * codec) write this scope, and the server replaces the whole scope value on
-     * PATCH. Replacing client-side would drop whichever fields the caller did
-     * not pass — which is how saving video settings used to lose the codec.
-     * Undefined fields are ignored so a partial write cannot erase a value.
+     * BasePlayer writes settings + fit during a session, the config-stream
+     * dialog writes the codec and stay-awake too, and the server replaces the
+     * whole scope value on PATCH. Replacing client-side would drop whichever
+     * fields the caller did not pass — which is how saving video settings used
+     * to lose the codec. Undefined fields are ignored so a partial write cannot
+     * erase a value.
      */
     setDeviceVideo(udid: string, video: StoredVideo): void {
         const key = this.keyFor(udid);
@@ -214,6 +221,7 @@ export class SettingsService {
         if (video.settings !== undefined) merged.settings = video.settings;
         if (video.fit !== undefined) merged.fit = video.fit;
         if (video.codec !== undefined) merged.codec = video.codec;
+        if (video.stayAwake !== undefined) merged.stayAwake = video.stayAwake;
         cur['video'] = merged;
         this.deviceCache.set(key, cur);
         void this.sendDevicePatch(key, { video: merged }).catch((e) =>

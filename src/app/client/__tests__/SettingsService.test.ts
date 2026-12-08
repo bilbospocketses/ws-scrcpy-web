@@ -281,6 +281,33 @@ describe('SettingsService.setDeviceVideo()', () => {
             codec: 'h265',
         });
     });
+
+    it('keeps stayAwake when BasePlayer writes settings + fit', async () => {
+        const svc = new SettingsService();
+        const patchBodies: string[] = [];
+        vi.stubGlobal(
+            'fetch',
+            vi.fn((_url: string, init?: RequestInit) => {
+                if (init?.method === 'PATCH') patchBodies.push(init.body as string);
+                return Promise.resolve(
+                    makeOkResponse({ video: { settings: { bitrate: 1 }, fit: true, stayAwake: true } }),
+                );
+            }),
+        );
+
+        await svc.hydrateDevice('udid-awake');
+        // What BasePlayer.putVideoSettingsToStorage sends: no stayAwake field.
+        svc.setDeviceVideo('udid-awake', { settings: { bitrate: 2 }, fit: false });
+
+        expect(svc.getDeviceVideo('udid-awake')).toEqual({
+            settings: { bitrate: 2 },
+            fit: false,
+            stayAwake: true,
+        });
+        await new Promise((r) => setTimeout(r, 0));
+        const body = JSON.parse(patchBodies[0]!) as Record<string, unknown>;
+        expect(body).toMatchObject({ video: { settings: { bitrate: 2 }, fit: false, stayAwake: true } });
+    });
 });
 
 describe('SettingsService.setDeviceAudio()', () => {

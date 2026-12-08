@@ -29,6 +29,12 @@ export interface StartStreamOptions {
     /** Device display to capture (default 0, the main display). */
     displayId?: number | undefined;
 
+    /**
+     * Keep the device awake while it is on USB power for the session (scrcpy
+     * `stay_awake`). Off by default, matching desktop scrcpy.
+     */
+    stayAwake?: boolean | undefined;
+
     // Features
     audio?: boolean | undefined; // default true
     /**

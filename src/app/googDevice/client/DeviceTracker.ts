@@ -496,12 +496,15 @@ export class DeviceTracker extends BaseDeviceTracker<GoogDeviceDescriptor, never
             // audioCodec left unset → server uses scrcpy's opus default
         }
 
-        // Apply the saved video codec too. Without this the direct connect
-        // button re-ran automatic codec selection and quietly ignored what the
-        // config-stream dialog had saved.
+        // Apply the saved video codec and stay-awake choice too. Without this
+        // the direct connect button re-ran automatic codec selection and
+        // quietly ignored what the config-stream dialog had saved.
         const storedVideo = settingsService.getDeviceVideo(device.udid);
         if (storedVideo?.codec) {
             params.videoCodec = storedVideo.codec;
+        }
+        if (storedVideo?.stayAwake === true) {
+            params.stayAwake = true;
         }
 
         // Get device label from the card

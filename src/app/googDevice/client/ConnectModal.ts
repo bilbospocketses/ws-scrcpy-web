@@ -63,6 +63,7 @@ export class ConnectModal extends Modal {
             audio: this.params.audioEnabled,
             audioSource: this.params.audioSource,
             audioCodec: this.params.audioCodec as 'opus' | 'aac' | 'flac' | 'raw' | undefined,
+            stayAwake: this.params.stayAwake,
             keyboard: true,
             deviceKind: this.deviceKind,
             showDeviceTools: true,
