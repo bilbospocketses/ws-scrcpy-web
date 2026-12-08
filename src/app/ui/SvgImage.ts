@@ -10,6 +10,7 @@ import DpadSVG from '../../public/images/buttons/dpad.svg';
 import MenuSVG from '../../public/images/buttons/menu.svg';
 import OfflineSVG from '../../public/images/buttons/offline.svg';
 import RefreshSVG from '../../public/images/buttons/refresh.svg';
+import SendTextSVG from '../../public/images/buttons/send_text.svg';
 import SettingsSVG from '../../public/images/buttons/settings.svg';
 import ToggleOffSVG from '../../public/images/buttons/toggle_off.svg';
 import ToggleOnSVG from '../../public/images/buttons/toggle_on.svg';
@@ -51,6 +52,7 @@ export enum Icon {
     DEVICE_TV = 22,
     DEVICE_TABLET = 23,
     DEVICE_PHONE = 24,
+    SEND_TEXT = 25,
 }
 
 export default class SvgImage {
@@ -107,6 +109,8 @@ export default class SvgImage {
                 return DeviceTabletSVG;
             case Icon.DEVICE_PHONE:
                 return DevicePhoneSVG;
+            case Icon.SEND_TEXT:
+                return SendTextSVG;
             default:
                 return '';
         }
