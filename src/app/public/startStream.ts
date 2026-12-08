@@ -109,6 +109,7 @@ export function startStream(container: HTMLElement, deviceId: string, options: S
                 options.onDisconnect?.();
             },
             options.deviceKind,
+            options.showDeviceTools,
         );
         stopFn = () => {
             stop();

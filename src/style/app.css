@@ -1,8 +1,56 @@
 @import url("./ws-scrcpy.css");
 
 :root {
+    /* Typography. --font-size and --font-mono stay the canonical values the
+     * existing stylesheets and tests read; the scale names the roles new
+     * components should use. */
     --font-size: 14px;
     --font-mono: Consolas, "Segoe UI Mono", "SF Mono", Menlo, "Liberation Mono", "DejaVu Sans Mono", monospace;
+    --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --text-xs: 0.75rem;
+    --text-sm: 0.8125rem;
+    --text-md: 0.875rem;
+    --text-lg: 1.125rem;
+    --text-xl: 1.375rem;
+    --text-2xl: 1.75rem;
+    --leading-tight: 1.25;
+    --leading-normal: 1.5;
+    --leading-relaxed: 1.6;
+    --weight-normal: 400;
+    --weight-medium: 500;
+    --weight-semibold: 600;
+
+    /* Spacing, 4px base. */
+    --space-1: 4px;
+    --space-2: 8px;
+    --space-3: 12px;
+    --space-4: 16px;
+    --space-5: 20px;
+    --space-6: 24px;
+    --space-8: 32px;
+    --space-10: 40px;
+    --space-12: 48px;
+
+    /* Radii. */
+    --radius-xs: 4px;
+    --radius-sm: 6px;
+    --radius-md: 8px;
+    --radius-lg: 12px;
+    --radius-pill: 999px;
+
+    /* Control geometry. Coarse pointers promote interactive controls to
+     * --control-h-touch (see the media query at the end of this file). */
+    --control-h-sm: 28px;
+    --control-h-md: 34px;
+    --control-h-lg: 40px;
+    --control-h-touch: 44px;
+    --control-pad-x: var(--space-3);
+    --tap-min: 44px;
+
+    /* Motion. The global prefers-reduced-motion reset below still wins. */
+    --dur-fast: 150ms;
+    --dur-normal: 200ms;
+    --ease-standard: cubic-bezier(0.2, 0, 0, 1);
 }
 
 /* Dark theme (default) */
@@ -43,6 +91,56 @@
     /* A list that drops from a Settings control (the certificate subject's
      * address list, modal.css .settings-combo-list). */
     --settings-popup-shadow: 0 6px 18px rgba(0, 0, 0, 0.3);
+
+    /* ── Semantic tokens (UI modernization, milestone 1) ─────────────────
+     * Legacy variables above stay canonical; these name the roles new
+     * components use. Shared values alias the legacy tokens so there is one
+     * source of truth; per-theme values stay literal. */
+    --surface-0: var(--main-bg-color);
+    --surface-1: #252525;
+    --surface-2: var(--settings-card-bg);
+    --surface-3: var(--header-bg-color);
+    --surface-input: #1f1f1f;
+    --surface-sunken: #1e232d;
+    --surface-overlay: rgba(42, 42, 42, 0.85);
+    --surface-overlay-solid: #2a2a2a;
+    --surface-hover-subtle: rgba(255, 255, 255, 0.04);
+    --scrim: rgba(0, 0, 0, 0.45);
+    --stream-bg: var(--stream-bg-color);
+
+    --border-subtle: rgba(255 255 255 / 0.08);
+    --border-default: #444444;
+    --border-strong: #5a5a5a;
+    --border-overlay: rgba(255, 255, 255, 0.1);
+    --border-faint: rgba(255, 255, 255, 0.02);
+
+    --text-primary: var(--text-color);
+    --text-secondary: var(--text-color-light);
+    --text-muted: #8f8f8f;
+    --text-inverse: #212529;
+    --text-on-accent: #0b1220;
+    --text-on-danger: #1a0a0b;
+    --text-placeholder: rgba(255, 255, 255, 0.4);
+
+    --status-success: var(--success-color);
+    --status-success-bg: rgba(74, 222, 128, 0.12);
+    --status-warning: var(--warning-color);
+    --status-warning-bg: rgba(251, 146, 60, 0.12);
+    --status-danger: var(--danger-color);
+    --status-danger-bg: rgba(240, 108, 117, 0.12);
+    --status-info: var(--info-color);
+    --status-info-bg: rgba(96, 165, 250, 0.12);
+
+    --accent-hover: #7bb0ff;
+    --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.18);
+    --shadow-2: 0 2px 8px rgba(0, 0, 0, 0.15);
+    --shadow-3: 0 8px 32px rgba(0, 0, 0, 0.4);
+    --focus-ring: 0 0 0 2px var(--surface-0), 0 0 0 4px var(--accent-color);
+
+    --input-bg: #333333;
+    --input-border: rgba(255, 255, 255, 0.1);
+    --input-text: #e0e0e0;
+    --input-disabled-bg: rgba(255, 255, 255, 0.03);
 }
 
 /* Light theme */
@@ -83,6 +181,182 @@
      * against it, and a translucent white let the page behind show through. */
     --settings-card-bg: #e9edf2;
     --settings-popup-shadow: 0 6px 18px rgba(0, 0, 0, 0.12);
+
+    /* Semantic tokens — light theme. Keep in step with the dark block above. */
+    --surface-0: var(--main-bg-color);
+    --surface-1: #ffffff;
+    --surface-2: var(--settings-card-bg);
+    --surface-3: var(--header-bg-color);
+    --surface-input: #ffffff;
+    --surface-sunken: #f5f8fc;
+    --surface-overlay: rgba(245, 248, 252, 0.87);
+    --surface-overlay-solid: #f5f8fc;
+    --surface-hover-subtle: rgba(0, 0, 0, 0.04);
+    --scrim: rgba(0, 0, 0, 0.45);
+    --stream-bg: var(--stream-bg-color);
+
+    --border-subtle: rgba(0 0 0 / 0.08);
+    --border-default: #c0c6cc;
+    --border-strong: #8f959d;
+    --border-overlay: rgba(0, 0, 0, 0.1);
+    --border-faint: rgba(0, 0, 0, 0.02);
+
+    --text-primary: var(--text-color);
+    --text-secondary: var(--text-color-light);
+    --text-muted: #6c757d;
+    --text-inverse: #ffffff;
+    --text-on-accent: #ffffff;
+    --text-on-danger: #ffffff;
+    --text-placeholder: rgba(0, 0, 0, 0.4);
+
+    --status-success: var(--success-color);
+    --status-success-bg: rgba(21, 128, 61, 0.1);
+    --status-warning: var(--warning-color);
+    --status-warning-bg: rgba(180, 83, 9, 0.1);
+    --status-danger: var(--danger-color);
+    --status-danger-bg: rgba(185, 28, 28, 0.1);
+    --status-info: var(--info-color);
+    --status-info-bg: rgba(9, 105, 218, 0.1);
+
+    --accent-hover: #0757b8;
+    --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.08);
+    --shadow-2: 0 2px 8px rgba(0, 0, 0, 0.15);
+    --shadow-3: 0 8px 32px rgba(0, 0, 0, 0.15);
+    --focus-ring: 0 0 0 2px var(--surface-0), 0 0 0 4px var(--accent-color);
+
+    --input-bg: #ffffff;
+    --input-border: rgba(0, 0, 0, 0.15);
+    --input-text: #333333;
+    --input-disabled-bg: #eeeeee;
+}
+
+/* ── Button primitives ─────────────────────────────────────────────────
+ * New components opt in with `.btn` plus one variant. Existing component
+ * classes keep their own rules until their milestone adopts these, so adding
+ * the primitives cannot change a shipped screen. */
+.btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-2);
+    box-sizing: border-box;
+    min-height: var(--control-h-md);
+    padding: 0 var(--control-pad-x);
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    font-weight: var(--weight-medium);
+    line-height: var(--leading-tight);
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+        background-color var(--dur-fast) var(--ease-standard),
+        border-color var(--dur-fast) var(--ease-standard),
+        color var(--dur-fast) var(--ease-standard);
+}
+
+.btn--primary {
+    background-color: var(--accent-color);
+    border-color: var(--accent-color);
+    color: var(--text-on-accent);
+}
+
+.btn--primary:hover:not(:disabled) {
+    background-color: var(--accent-hover);
+    border-color: var(--accent-hover);
+}
+
+.btn--secondary {
+    background-color: var(--surface-1);
+    border-color: var(--border-default);
+    color: var(--text-primary);
+}
+
+.btn--secondary:hover:not(:disabled) {
+    background-color: var(--surface-3);
+    border-color: var(--border-strong);
+}
+
+.btn--ghost {
+    background-color: transparent;
+    border-color: transparent;
+    color: var(--text-secondary);
+}
+
+.btn--ghost:hover:not(:disabled) {
+    background-color: var(--surface-3);
+    color: var(--text-primary);
+}
+
+.btn--danger {
+    background-color: var(--status-danger);
+    border-color: var(--status-danger);
+    color: var(--text-on-danger);
+}
+
+.btn--danger:hover:not(:disabled) {
+    background-color: var(--danger-color);
+    border-color: var(--danger-color);
+    filter: brightness(1.08);
+}
+
+.btn--danger-outline {
+    background-color: transparent;
+    border-color: var(--status-danger);
+    color: var(--status-danger);
+}
+
+.btn--danger-outline:hover:not(:disabled) {
+    background-color: var(--status-danger-bg);
+}
+
+.btn--icon {
+    width: var(--control-h-md);
+    padding: 0;
+}
+
+.btn--link {
+    min-height: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--link-color);
+    font-family: inherit;
+    font-weight: var(--weight-normal);
+}
+
+.btn--link:hover:not(:disabled) {
+    text-decoration: underline;
+}
+
+.btn--sm {
+    min-height: var(--control-h-sm);
+    padding: 0 var(--space-2);
+    font-size: var(--text-xs);
+}
+
+.btn--lg {
+    min-height: var(--control-h-lg);
+    padding: 0 var(--space-4);
+    font-size: var(--text-md);
+}
+
+.btn:disabled,
+.btn[aria-disabled="true"] {
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+/* Touch devices get the larger hit area without changing desktop layout. */
+@media (pointer: coarse) {
+    .btn,
+    .modal-close,
+    .settings-header,
+    .theme-toggle {
+        min-height: var(--control-h-touch);
+        min-width: var(--control-h-touch);
+    }
 }
 
 html {

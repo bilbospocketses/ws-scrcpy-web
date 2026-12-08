@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
     <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>ws-scrcpy-web stream</title>
     <link rel="stylesheet" href="ws-scrcpy.css">
     <style>
@@ -14,12 +15,14 @@
         /* Body is the flex parent for .device-view so the stream fills the viewport. */
         body { display: flex; }
         #status {
-            position: fixed; top: 8px; left: 8px;
+            position: fixed;
+            top: calc(8px + env(safe-area-inset-top));
+            left: calc(8px + env(safe-area-inset-left));
             font: 12px monospace;
-            color: #ddd;
-            background: rgba(0,0,0,0.5);
+            color: var(--text-color, #ddd);
+            background: var(--controls-bg-color, rgba(0,0,0,0.5));
             padding: 4px 8px;
-            border-radius: 4px;
+            border-radius: var(--radius-xs, 4px);
             pointer-events: none;
             z-index: 1000;
         }
@@ -27,7 +30,7 @@
     </style>
 </head>
 <body data-embed-entry>
-    <div id="status">connecting...</div>
+    <div id="status" role="status" aria-live="polite" aria-atomic="true">connecting...</div>
     <script src="ws-scrcpy.umd.js"></script>
     <script src="embed.js"></script>
 </body>

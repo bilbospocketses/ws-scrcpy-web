@@ -704,6 +704,9 @@ export class ConfigureScrcpy extends Modal {
         // Fill advanced section
         const advancedSection = this.bodyEl.querySelector('.modal-advanced') as HTMLElement;
         this.advancedSection = advancedSection;
+        advancedSection.id = `advanced_${this.escapedUdid}`;
+        advancedToggle.setAttribute('aria-controls', advancedSection.id);
+        advancedToggle.setAttribute('aria-expanded', 'false');
 
         // I-Frame interval
         this.appendBasicInput(advancedSection, { label: 'i-frame interval', id: 'iFrameInterval' });
@@ -733,18 +736,21 @@ export class ConfigureScrcpy extends Modal {
         settingsRow.classList.add('modal-settings');
 
         const resetSettingsButton = document.createElement('button');
+        resetSettingsButton.type = 'button';
         resetSettingsButton.classList.add('button');
         resetSettingsButton.textContent = 'reset';
         resetSettingsButton.addEventListener('click', this.resetSettings);
         settingsRow.appendChild(resetSettingsButton);
 
         const loadSettingsButton = document.createElement('button');
+        loadSettingsButton.type = 'button';
         loadSettingsButton.classList.add('button');
         loadSettingsButton.textContent = 'load';
         loadSettingsButton.addEventListener('click', this.loadSettings);
         settingsRow.appendChild(loadSettingsButton);
 
         const saveSettingsButton = (this.saveSettingsButton = document.createElement('button'));
+        saveSettingsButton.type = 'button';
         saveSettingsButton.classList.add('button');
         saveSettingsButton.textContent = 'save';
         saveSettingsButton.addEventListener('click', this.saveSettings);
@@ -757,10 +763,13 @@ export class ConfigureScrcpy extends Modal {
         if (footer) {
             const statusElement = document.createElement('span');
             statusElement.classList.add('status-text');
+            statusElement.setAttribute('role', 'status');
+            statusElement.setAttribute('aria-live', 'polite');
             this.statusElement = statusElement;
             footer.appendChild(statusElement);
 
             const connectButton = (this.connectButton = document.createElement('button'));
+            connectButton.type = 'button';
             connectButton.classList.add('connect-btn');
             connectButton.textContent = 'connect';
             connectButton.disabled = true;
@@ -773,6 +782,7 @@ export class ConfigureScrcpy extends Modal {
         if (!this.advancedSection || !this.advancedChevron) return;
         const isExpanded = this.advancedSection.classList.toggle('expanded');
         this.advancedChevron.classList.toggle('expanded', isExpanded);
+        this.bodyEl.querySelector('.modal-advanced-toggle')?.setAttribute('aria-expanded', String(isExpanded));
     };
 
     private resetSettings = (): void => {

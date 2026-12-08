@@ -108,8 +108,9 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
             secure?: boolean | undefined;
             pathname?: string | undefined;
         },
+        onClose?: () => void,
     ) {
-        super({ title: deviceLabel });
+        super({ title: deviceLabel, ...(onClose ? { onClose } : {}) });
         this.dialog.classList.add('list-files-modal');
 
         this.udid = udid;
@@ -379,6 +380,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         this.headerCheck = document.createElement('input');
         this.headerCheck.type = 'checkbox';
         this.headerCheck.className = 'list-files-header-check';
+        this.headerCheck.setAttribute('aria-label', 'select all files');
         this.headerCheck.addEventListener('change', () => this.toggleSelectAll());
         headerRow.appendChild(this.headerCheck);
 
@@ -390,7 +392,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         const nameHeader = document.createElement('span');
         nameHeader.className = 'list-files-header-name';
         nameHeader.textContent = 'name';
-        nameHeader.addEventListener('click', () => this.toggleSort('name'));
+        this.makeSortHeader(nameHeader, 'name');
         headerRow.appendChild(nameHeader);
 
         // Spacer reserves the actions column width so size/date stay aligned
@@ -402,13 +404,13 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         const sizeHeader = document.createElement('span');
         sizeHeader.className = 'list-files-header-size';
         sizeHeader.textContent = 'size';
-        sizeHeader.addEventListener('click', () => this.toggleSort('size'));
+        this.makeSortHeader(sizeHeader, 'size');
         headerRow.appendChild(sizeHeader);
 
         const dateHeader = document.createElement('span');
         dateHeader.className = 'list-files-header-date';
         dateHeader.textContent = 'date';
-        dateHeader.addEventListener('click', () => this.toggleSort('date'));
+        this.makeSortHeader(dateHeader, 'date');
         headerRow.appendChild(dateHeader);
 
         // Scrollable file list — header is placed INSIDE this scroll container as
@@ -846,6 +848,23 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         this.filteredEntries = filtered;
     }
 
+    /**
+     * A sortable column header behaves like a button: click, Enter and Space
+     * toggle the sort, and the active header carries `aria-sort` from
+     * `updateSortArrows`.
+     */
+    private makeSortHeader(el: HTMLSpanElement, field: SortField): void {
+        el.setAttribute('role', 'button');
+        el.tabIndex = 0;
+        el.addEventListener('click', () => this.toggleSort(field));
+        el.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                this.toggleSort(field);
+            }
+        });
+    }
+
     private toggleSort(field: SortField): void {
         if (this.sortField === field) {
             this.sortDir = this.sortDir === 'asc' ? 'desc' : 'asc';
@@ -864,6 +883,9 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         headerRow.querySelectorAll('.list-files-sort-arrow').forEach((el) => {
             el.remove();
         });
+        headerRow.querySelectorAll('[aria-sort]').forEach((el) => {
+            el.removeAttribute('aria-sort');
+        });
 
         const selector =
             this.sortField === 'name'
@@ -873,8 +895,10 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
                   : '.list-files-header-date';
         const headerEl = headerRow.querySelector(selector);
         if (headerEl) {
+            headerEl.setAttribute('aria-sort', this.sortDir === 'asc' ? 'ascending' : 'descending');
             const arrow = document.createElement('span');
             arrow.className = 'list-files-sort-arrow';
+            arrow.setAttribute('aria-hidden', 'true');
             arrow.textContent = this.sortDir === 'asc' ? ' \u25b2' : ' \u25bc';
             headerEl.appendChild(arrow);
         }
@@ -921,6 +945,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         this.filterInput = document.createElement('input');
         this.filterInput.type = 'text';
         this.filterInput.placeholder = 'filter...';
+        this.filterInput.setAttribute('aria-label', 'filter files');
         this.filterInput.value = this.filterText;
         this.filterInput.addEventListener('input', () => {
             this.filterText = this.filterInput?.value ?? '';
@@ -973,6 +998,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         const check = document.createElement('input');
         check.type = 'checkbox';
         check.className = 'list-files-row-check';
+        check.setAttribute('aria-label', `select ${entry.name}`);
         check.checked = this.selectedPaths.has(entryPath);
         check.addEventListener('change', (e) => {
             e.stopPropagation();

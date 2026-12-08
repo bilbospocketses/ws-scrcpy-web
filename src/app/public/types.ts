@@ -53,6 +53,13 @@ export interface StartStreamOptions {
      */
     deviceKind?: 'phone' | 'tablet' | 'tv' | undefined;
 
+    /**
+     * App-host-only. Adds the shell and file-browser buttons to the stream
+     * dock. Off by default so a host page embedding this library does not get
+     * app-specific dialogs it did not ask for.
+     */
+    showDeviceTools?: boolean | undefined;
+
     // Lifecycle callbacks
     onConnect?: ((info: StreamInfo) => void) | undefined;
     onDisconnect?: ((reason?: string) => void) | undefined;

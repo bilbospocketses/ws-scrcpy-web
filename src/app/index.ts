@@ -14,6 +14,7 @@ import { mountsUpdateButton, offersSystemWideUpdate, showsWelcomeWizard } from '
 import { DependencyAlertCard } from './client/DependencyAlertCard';
 import { startEmbedRequestWatch, stopEmbedRequestWatch } from './client/EmbedRequestPrompt';
 import { FirstRunBanner } from './client/FirstRunBanner';
+import { HomeNav } from './client/HomeNav';
 import { HostTracker } from './client/HostTracker';
 import { NetworkDiscoveryPanel } from './client/NetworkDiscoveryPanel';
 import { createSettingsHeader } from './client/SettingsHeader';
@@ -286,6 +287,8 @@ window.onload = async (): Promise<void> => {
 
     const pageContainer = document.createElement('div');
     pageContainer.className = 'page-container';
+    pageContainer.setAttribute('role', 'main');
+    pageContainer.setAttribute('aria-label', 'Devices and network discovery');
     document.body.appendChild(pageContainer);
 
     // §36: capture the page-lifetime singletons so their polling intervals can
@@ -330,6 +333,9 @@ window.onload = async (): Promise<void> => {
     });
 
     maybeShowFirstRunModal();
+
+    const homeNav = new HomeNav();
+    pageContainer.appendChild(homeNav.getElement());
 
     const devicesDiv = document.createElement('div');
     devicesDiv.id = 'devices';

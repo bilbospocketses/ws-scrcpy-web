@@ -15,6 +15,8 @@ export interface ModalOptions {
 export abstract class Modal {
     /** The parent whose `openChild` is running; every modal built meanwhile becomes its child. */
     private static openingParent: Modal | null = null;
+    /** Gives every dialog a unique `aria-labelledby` target. */
+    private static titleCounter = 0;
     /** Child dialogs opened through `openChild` that are still up; closed when this one closes. */
     private readonly openChildren = new Set<Modal>();
     // A field initialiser rather than a constructor line, so a child registers
@@ -52,6 +54,7 @@ export abstract class Modal {
 
         const title = document.createElement('span');
         title.classList.add('modal-title');
+        title.id = `modal-title-${++Modal.titleCounter}`;
         title.textContent = options.title;
         header.appendChild(title);
 
@@ -67,8 +70,10 @@ export abstract class Modal {
         // must pick an in-body action.
         if (this.dismissible) {
             this.closeBtn = document.createElement('button');
+            this.closeBtn.type = 'button';
             this.closeBtn.classList.add('modal-close');
             this.closeBtn.textContent = '\u00d7';
+            this.closeBtn.setAttribute('aria-label', 'Close');
             this.closeBtn.addEventListener('click', () => this.onCloseButtonClick());
             this.headerControls.appendChild(this.closeBtn);
         }
@@ -92,6 +97,7 @@ export abstract class Modal {
         }
 
         this.dialog.appendChild(this.frameEl);
+        this.dialog.setAttribute('aria-labelledby', title.id);
 
         // Event listeners
         this.dialog.addEventListener('cancel', (e) => {
@@ -201,6 +207,12 @@ export abstract class Modal {
         if (this.closed) return;
         clearTimeout(this.closeTimer);
         this.closeTimer = setTimeout(() => this.close(), ms);
+    }
+
+    /** Cancel a pending closeAfter() without closing (e.g. the user chose Retry). */
+    protected cancelCloseAfter(): void {
+        clearTimeout(this.closeTimer);
+        this.closeTimer = undefined;
     }
 
     /**

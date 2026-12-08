@@ -97,6 +97,10 @@ export class WebCodecsPlayer extends BaseCanvasBasedPlayer {
      */
     private static readonly MAX_KEYFRAME_REQUESTS = 3;
     private keyframeRequests = 0;
+    /** Arrival time per chunk timestamp, used for the decode-latency readout. */
+    private readonly frameArrival = new Map<number, number>();
+    private readonly latencySamples: number[] = [];
+    private lastLatencyMs: number | undefined;
 
     constructor(udid: string, displayInfo?: DisplayInfo, name = WebCodecsPlayer.playerFullName) {
         super(udid, displayInfo, name, WebCodecsPlayer.storageKeyPrefix);
@@ -119,6 +123,7 @@ export class WebCodecsPlayer extends BaseCanvasBasedPlayer {
                     );
                     this.loggedFrameSize = true;
                 }
+                this.recordLatency(frame.timestamp);
                 this.onFrameDecoded(frame.displayWidth, frame.displayHeight, frame);
             },
             error: (error: DOMException) => {
@@ -297,6 +302,7 @@ export class WebCodecsPlayer extends BaseCanvasBasedPlayer {
             }
             this.seenKeyframe = true;
 
+            this.trackFrameArrival(Number(pts));
             this.decoder.decode(
                 new EncodedVideoChunk({
                     type: 'key',
@@ -309,6 +315,7 @@ export class WebCodecsPlayer extends BaseCanvasBasedPlayer {
 
         if (!this.seenKeyframe) return; // Skip delta frames before first keyframe
 
+        this.trackFrameArrival(Number(pts));
         this.decoder.decode(
             new EncodedVideoChunk({
                 type: isKeyframe ? 'key' : 'delta',
@@ -316,6 +323,29 @@ export class WebCodecsPlayer extends BaseCanvasBasedPlayer {
                 data: chunkData,
             }),
         );
+    }
+
+    /** Record when a chunk arrived, so the decoder output can time it. */
+    private trackFrameArrival(timestamp: number): void {
+        this.frameArrival.set(timestamp, performance.now());
+        if (this.frameArrival.size > 120) {
+            const oldest = this.frameArrival.keys().next().value;
+            if (oldest !== undefined) this.frameArrival.delete(oldest);
+        }
+    }
+
+    private recordLatency(timestamp: number): void {
+        const arrival = this.frameArrival.get(timestamp);
+        if (arrival === undefined) return;
+        this.frameArrival.delete(timestamp);
+        this.latencySamples.push(Math.max(0, performance.now() - arrival));
+        if (this.latencySamples.length > 30) this.latencySamples.shift();
+        const total = this.latencySamples.reduce((sum, value) => sum + value, 0);
+        this.lastLatencyMs = total / this.latencySamples.length;
+    }
+
+    public override getLatencyMs(): number | undefined {
+        return this.lastLatencyMs;
     }
 
     /** Find offset of NALU with given type in Annex B stream. Returns -1 if not found. */

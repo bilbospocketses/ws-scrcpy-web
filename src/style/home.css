@@ -3,11 +3,11 @@
 /* Theme toggle */
 .theme-toggle {
     position: fixed;
-    top: 12px;
-    right: 12px;
+    top: calc(12px + env(safe-area-inset-top));
+    right: calc(12px + env(safe-area-inset-right));
     z-index: 100;
-    background: var(--device-list-default-color);
-    border: 1px solid var(--device-border-color);
+    background: var(--surface-1);
+    border: 1px solid var(--border-default);
     border-radius: 50%;
     width: 36px;
     height: 36px;
@@ -15,8 +15,8 @@
     align-items: center;
     justify-content: center;
     cursor: pointer;
-    color: var(--text-color);
-    transition: background-color 0.15s;
+    color: var(--text-primary);
+    transition: background-color var(--dur-fast) var(--ease-standard);
 }
 
 .theme-toggle:hover {
@@ -27,11 +27,11 @@
    Mirrors .theme-toggle dimensions/glassmorphism for visual consistency. */
 .settings-header {
     position: fixed;
-    top: 12px;
-    right: 56px; /* 12px (theme-toggle right) + 36px (theme-toggle width) + 8px gap */
+    top: calc(12px + env(safe-area-inset-top));
+    right: calc(56px + env(safe-area-inset-right)); /* theme toggle + 8px gap */
     z-index: 100;
-    background: var(--device-list-default-color);
-    border: 1px solid var(--device-border-color);
+    background: var(--surface-1);
+    border: 1px solid var(--border-default);
     border-radius: 50%;
     width: 36px;
     height: 36px;
@@ -39,8 +39,8 @@
     align-items: center;
     justify-content: center;
     cursor: pointer;
-    color: var(--text-color);
-    transition: background-color 0.15s;
+    color: var(--text-primary);
+    transition: background-color var(--dur-fast) var(--ease-standard);
     padding: 0;
 }
 
@@ -56,7 +56,65 @@
    them. The side padding is the page's gutter, so the sections' borders
    never sit flush against the window edge. */
 .page-container {
-    padding: 56px 24px 0;
+    padding: calc(56px + env(safe-area-inset-top)) calc(24px + env(safe-area-inset-right)) 0
+        calc(24px + env(safe-area-inset-left));
+}
+
+/* ── Home subnav ───────────────────────────────────────────────────────
+   Anchors only: Devices, Add a device, and Dependencies. It sticks below the
+   fixed gear/theme row (which ends at 48px) and never hides a section, so the
+   existing discovery panel and device list stay mounted for the E2E suite. */
+.home-nav {
+    position: sticky;
+    top: calc(56px + env(safe-area-inset-top));
+    z-index: 50;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2);
+    padding: var(--space-2) 0 var(--space-3);
+    margin-bottom: var(--space-2);
+    background: var(--main-bg-color);
+    border-bottom: 1px solid var(--border-subtle);
+}
+
+.home-nav-link {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--control-h-sm);
+    padding: 0 var(--space-3);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-pill);
+    background: var(--surface-1);
+    color: var(--text-secondary);
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    text-decoration: none;
+    cursor: pointer;
+}
+
+.home-nav-link:hover {
+    border-color: var(--border-strong);
+    background: var(--surface-3);
+    color: var(--text-primary);
+}
+
+/* A <button> does not inherit the anchor sizing by default. */
+.home-nav-dependencies {
+    font-family: var(--font-sans);
+    font-size: var(--text-sm);
+    line-height: inherit;
+}
+
+#devices,
+#discovery-panel {
+    scroll-margin-top: 112px;
+}
+
+@media (pointer: coarse) {
+    .home-nav-link {
+        min-height: var(--control-h-touch);
+    }
 }
 
 /* Page sections */
@@ -64,8 +122,8 @@
     padding: 20px;
     margin-bottom: 35px;
     font-family: var(--font-mono);
-    border: 1.5px solid var(--section-border-color, #5a5a5a);
-    border-radius: 8px;
+    border: 1.5px solid var(--border-strong);
+    border-radius: var(--radius-md);
 }
 
 .home-section h2 {
@@ -84,7 +142,7 @@
 /* Subtle outline card for section content */
 .section-card {
     border: 1px solid var(--device-border-color);
-    border-radius: 8px;
+    border-radius: var(--radius-md);
     padding: 16px;
     background: var(--device-list-default-color);
 }
@@ -92,7 +150,7 @@
 /* Empty state card — used when no results to show */
 .empty-state-card {
     border: 1px solid var(--device-border-color);
-    border-radius: 8px;
+    border-radius: var(--radius-md);
     padding: 16px;
     background: var(--device-list-default-color);
     color: var(--text-color-light);
@@ -132,7 +190,7 @@
     justify-content: space-between;
     padding: 12px 16px;
     border: 1px solid var(--device-border-color);
-    border-radius: 8px;
+    border-radius: var(--radius-md);
     background: var(--device-list-default-color);
 }
 
@@ -187,7 +245,7 @@
     flex-basis: 100%;
     background: var(--stream-bg-color);
     border: 1px solid var(--device-border-color);
-    border-radius: 6px;
+    border-radius: var(--radius-sm);
     color: var(--text-color);
     font-size: 13px;
     padding: 6px 10px;
@@ -217,7 +275,7 @@
     margin-bottom: 12px;
     padding: 12px;
     border: 1px solid var(--device-border-color);
-    border-radius: 8px;
+    border-radius: var(--radius-md);
     background: var(--device-list-default-color);
 }
 
@@ -228,7 +286,7 @@
 .discovery-manual-form input[type="text"] {
     background: var(--stream-bg-color);
     border: 1px solid var(--device-border-color);
-    border-radius: 6px;
+    border-radius: var(--radius-sm);
     color: var(--text-color);
     font-size: 13px;
     padding: 6px 10px;
@@ -297,7 +355,7 @@
     margin-bottom: 12px;
     padding: 12px;
     border: 1px solid var(--device-border-color);
-    border-radius: 8px;
+    border-radius: var(--radius-md);
     background: var(--device-list-default-color);
 }
 
@@ -341,7 +399,7 @@
     width: 288px;
     max-width: 100%;
     padding: 8px;
-    border-radius: 6px;
+    border-radius: var(--radius-sm);
     background: #fff;
 }
 
@@ -369,7 +427,7 @@
 .discovery-pairing-code input[type="text"] {
     background: var(--stream-bg-color);
     border: 1px solid var(--device-border-color);
-    border-radius: 6px;
+    border-radius: var(--radius-sm);
     color: var(--text-color);
     font-family: var(--font-mono);
     font-size: 13px;
@@ -456,12 +514,15 @@
    arrangement of the two that leaves a hole. */
 .top-bar-indicators {
     position: fixed;
-    top: 12px;
-    right: 100px;
+    top: calc(12px + env(safe-area-inset-top));
+    right: calc(100px + env(safe-area-inset-right));
     z-index: 100;
     display: flex;
     align-items: center;
     gap: 8px;
+    max-width: calc(100vw - 108px);
+    overflow-x: auto;
+    scrollbar-width: none;
 }
 
 /* ── Dependency-update badge ──
@@ -496,7 +557,7 @@
     cursor: pointer;
     color: var(--warning-color);
     padding: 0;
-    transition: background-color 0.15s;
+    transition: background-color var(--dur-fast) var(--ease-standard);
 }
 
 .dependency-alert-open:hover {
@@ -612,4 +673,249 @@
 .update-button-container.state-error {
     color: var(--danger-color);
     border-color: var(--danger-color);
+}
+
+/* ── Discovery guidance and inline validation ──────────────────────── */
+.discovery-intro {
+    margin: 0 0 var(--space-4);
+    max-width: 80ch;
+    color: var(--text-secondary);
+    font-size: var(--text-sm);
+    line-height: var(--leading-relaxed);
+}
+
+.discovery-intro strong {
+    color: var(--text-primary);
+    font-weight: var(--weight-semibold);
+}
+
+.discovery-pairing-help {
+    flex-basis: 100%;
+    color: var(--text-secondary);
+    font-size: var(--text-xs);
+    line-height: var(--leading-normal);
+}
+
+.discovery-manual-form input[aria-invalid="true"],
+.discovery-pairing-code input[aria-invalid="true"] {
+    border-color: var(--status-danger);
+    box-shadow: 0 0 0 1px var(--status-danger);
+}
+
+.discovery-manual-form input[type="text"]:focus-visible,
+.discovery-pairing-code input[type="text"]:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 2px;
+}
+
+/* ── Scan progress chip ────────────────────────────────────────────── */
+.scan-progress-chip {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    box-sizing: border-box;
+    width: 100%;
+    min-height: 32px;
+    padding: var(--space-1) var(--space-3);
+    border: 1px solid var(--status-info);
+    border-radius: var(--radius-pill);
+    background: var(--status-info-bg);
+    color: var(--text-primary);
+    font-family: var(--font-mono);
+    font-size: var(--text-sm);
+}
+
+.scan-progress-label {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.scan-progress-cancel {
+    margin-left: auto;
+    padding: 2px 8px;
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--text-secondary);
+    font: inherit;
+    cursor: pointer;
+}
+
+.scan-progress-cancel:hover {
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+}
+
+.scan-progress-dismiss {
+    margin-left: auto;
+    border: none;
+    background: none;
+    color: var(--text-secondary);
+    font-size: 16px;
+    line-height: 1;
+    cursor: pointer;
+}
+
+.scan-progress-dismiss:hover {
+    color: var(--text-primary);
+}
+
+/* ── Scan Network modal ────────────────────────────────────────────── */
+.scan-network-warning {
+    margin: var(--space-3) 0;
+    padding: 10px 12px;
+    border: 1px solid var(--status-danger);
+    border-radius: var(--radius-xs);
+    background: var(--status-danger-bg);
+    color: var(--status-danger);
+    font-size: var(--text-sm);
+    line-height: var(--leading-normal);
+}
+
+.scan-network-list-header {
+    margin-top: var(--space-2);
+    font-weight: var(--weight-semibold);
+}
+
+.scan-network-empty {
+    padding: 6px 0;
+    color: var(--status-warning);
+    font-size: var(--text-sm);
+}
+
+.scan-network-subnet-list {
+    margin: var(--space-2) 0;
+    padding: 0;
+    list-style: none;
+    font-family: var(--font-mono);
+    font-size: var(--text-sm);
+}
+
+.scan-network-subnet-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+    padding: var(--space-1) 0;
+}
+
+.scan-network-subnet-label {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.scan-network-subnet-actions {
+    display: inline-flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: var(--space-1);
+}
+
+.scan-network-icon-btn {
+    padding: 2px 4px;
+    border: none;
+    background: none;
+    font-size: 14px;
+    line-height: 1;
+    cursor: pointer;
+}
+
+.scan-network-edit {
+    color: var(--accent-color);
+}
+
+.scan-network-remove {
+    color: var(--status-danger);
+    font-size: 16px;
+}
+
+.scan-network-add {
+    margin: var(--space-1) 0 var(--space-3);
+}
+
+.scan-network-cheat {
+    color: var(--text-secondary);
+    font-size: var(--text-xs);
+}
+
+/* ── Add subnet / large-scan dialogs ───────────────────────────────── */
+.add-subnet-help {
+    margin: 0 0 var(--space-3);
+    color: var(--text-secondary);
+    font-size: var(--text-sm);
+}
+
+.add-subnet-input {
+    box-sizing: border-box;
+    width: 100%;
+    padding: var(--space-2);
+    border: 1px solid var(--input-border);
+    border-radius: var(--radius-xs);
+    background: var(--input-bg);
+    color: var(--input-text);
+    font-family: var(--font-mono);
+}
+
+.add-subnet-input:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 2px;
+}
+
+.add-subnet-status {
+    min-height: 18px;
+    margin-top: var(--space-2);
+    color: var(--text-secondary);
+    font-size: var(--text-sm);
+    overflow-wrap: anywhere;
+}
+
+.add-subnet-status.error {
+    color: var(--status-danger);
+}
+
+.add-subnet-status.ok {
+    color: var(--status-success);
+}
+
+.add-subnet-link {
+    color: var(--accent-color);
+    text-decoration: underline;
+}
+
+.large-subnet-list {
+    padding-left: var(--space-5);
+    font-family: var(--font-mono);
+    font-size: var(--text-sm);
+}
+
+.large-subnet-advice {
+    margin-top: var(--space-3);
+    color: var(--text-secondary);
+    font-size: var(--text-sm);
+}
+
+/* Narrow screens get the safe-area-aware gutter and a little more room for
+ * the cards; the grids themselves already clamp their column floors. */
+@media (max-width: 640px) {
+    .page-container {
+        padding: calc(56px + env(safe-area-inset-top)) calc(12px + env(safe-area-inset-right)) 0
+            calc(12px + env(safe-area-inset-left));
+    }
+
+    .home-section {
+        padding: 14px;
+        margin-bottom: 20px;
+    }
+
+    .discovery-header h2 {
+        font-size: 16px;
+    }
+
+    .home-nav {
+        gap: 6px;
+    }
+
+    .home-nav-link {
+        padding: 0 var(--space-2);
+    }
 }

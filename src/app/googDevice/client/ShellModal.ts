@@ -47,8 +47,9 @@ export class ShellModal extends Modal {
             secure?: boolean | undefined;
             pathname?: string | undefined;
         },
+        onClose?: () => void,
     ) {
-        super({ title: deviceName });
+        super({ title: deviceName, ...(onClose ? { onClose } : {}) });
 
         // Add shell-modal class for sizing overrides
         this.dialog.classList.add('shell-modal');
@@ -136,6 +137,7 @@ export class ShellModal extends Modal {
         console.error('[ShellModal]', err);
         const errorEl = document.createElement('div');
         errorEl.className = 'shell-modal-error';
+        errorEl.setAttribute('role', 'alert');
         errorEl.textContent = `connection failed: ${err instanceof Error ? err.message : String(err)}`;
         errorEl.style.cssText =
             'padding: 24px; color: #f06c75; font-family: monospace; font-size: 14px; text-align: center;';

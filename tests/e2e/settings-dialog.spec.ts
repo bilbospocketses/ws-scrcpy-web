@@ -230,7 +230,7 @@ test.describe('settings dialog: the staged save (smoke 13.4-13.6, 13.9)', () => 
         };
 
         // ×, then cancel: back to Settings with the change still staged.
-        await settings.getByRole('button', { name: '×', exact: true }).click();
+        await settings.getByRole('button', { name: 'Close', exact: true }).click();
         await expectPrompt();
         await prompt.getByRole('button', { name: 'cancel', exact: true }).click();
         await expectStillStaged();
@@ -259,7 +259,7 @@ test.describe('settings dialog: the staged save (smoke 13.4-13.6, 13.9)', () => 
 
         // save from the prompt runs 13.4's review, and its Save writes.
         await c2.auto.click();
-        await again.settings.getByRole('button', { name: '×', exact: true }).click();
+        await again.settings.getByRole('button', { name: 'Close', exact: true }).click();
         await expectPrompt();
         const batch = nextBatchResponse(page);
         await prompt.getByRole('button', { name: 'save', exact: true }).click();
@@ -395,7 +395,7 @@ test.describe('settings dialog: the staged save (smoke 13.4-13.6, 13.9)', () => 
         await expect(review).toBeHidden();
 
         // Walk away without saving: nothing was ever written.
-        await settings.getByRole('button', { name: '×', exact: true }).click();
+        await settings.getByRole('button', { name: 'Close', exact: true }).click();
         await unsavedDialog(page).getByRole('button', { name: 'discard', exact: true }).click();
         await expect(settings).toBeHidden();
         expect(writes).toEqual([]);

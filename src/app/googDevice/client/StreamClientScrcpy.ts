@@ -137,6 +137,7 @@ export class StreamClientScrcpy
     private static players: Map<string, PlayerClass> = new Map<string, PlayerClass>();
 
     private controlButtons?: HTMLElement | undefined;
+    private deviceView?: HTMLElement | undefined;
     private deviceName = '';
     private touchHandler?: FeaturedInteractionHandler | undefined;
     private uhidManager?: UhidManager | undefined;
@@ -162,6 +163,13 @@ export class StreamClientScrcpy
     /** Each check is an adb round trip, so do not ask more often than this. */
     private static readonly LOCK_CHECK_INTERVAL_MS = 5000;
     private stopFn?: (() => void) | undefined;
+    /** HUD-opened dialogs, closed with the stream so they cannot outlive it. */
+    private shellModal?: { close: () => void } | undefined;
+    private filesModal?: { close: () => void } | undefined;
+    private shellOpening = false;
+    private filesOpening = false;
+    /** 1 = full volume, 0 = muted. Persisted across audio-player recreation. */
+    private audioVolume = 1;
 
     /** Public hook — fires after session metadata is parsed. Used by the public startStream API. */
     public onMetadataReceived?: ((info: { codec: string; encoder: string; resolution: string }) => void) | undefined;
@@ -208,6 +216,7 @@ export class StreamClientScrcpy
         container?: HTMLElement,
         onDisconnect?: () => void,
         deviceKind?: 'phone' | 'tablet' | 'tv',
+        showDeviceTools?: boolean,
     ): { instance: StreamClientScrcpy; stop: () => void } {
         const params = query instanceof URLSearchParams ? StreamClientScrcpy.parseParameters(query) : query;
         const instance = new StreamClientScrcpy(
@@ -218,6 +227,7 @@ export class StreamClientScrcpy
             container,
             onDisconnect,
             deviceKind,
+            showDeviceTools,
         );
         return { instance, stop: () => instance.stopStream() };
     }
@@ -230,6 +240,7 @@ export class StreamClientScrcpy
         private readonly container?: HTMLElement,
         private readonly onDisconnectCallback?: () => void,
         deviceKind?: 'phone' | 'tablet' | 'tv',
+        private readonly showDeviceTools = false,
     ) {
         super(params);
         const { udid, player: playerName } = this.params;
@@ -353,10 +364,14 @@ export class StreamClientScrcpy
         });
 
         if (meta.audioCodec !== 'disabled' && meta.audioCodec !== 'error') {
-            this.audioPlayer = new AudioPlayer(meta.audioCodec);
-            this.audioPlayer.start().catch((err) => {
-                console.error(TAG, 'Failed to start audio:', err.message);
-            });
+            const player = new AudioPlayer(meta.audioCodec);
+            this.audioPlayer = player;
+            player
+                .start()
+                .then(() => player.setVolume(this.audioVolume))
+                .catch((err) => {
+                    console.error(TAG, 'Failed to start audio:', err.message);
+                });
         }
     };
 
@@ -463,6 +478,7 @@ export class StreamClientScrcpy
 
         const deviceView = document.createElement('div');
         deviceView.className = 'device-view';
+        this.deviceView = deviceView;
         const stop = (ev?: string | Event) => {
             if (ev && ev instanceof Event && ev.type === 'error') {
                 console.error(TAG, ev);
@@ -480,11 +496,22 @@ export class StreamClientScrcpy
             this.audioPlayer = undefined;
             if (this.player) this.player.stop();
             this.clipboardPrompt.dispose();
+            this.shellModal?.close();
+            this.shellModal = undefined;
+            this.filesModal?.close();
+            this.filesModal = undefined;
+            this.shellOpening = false;
+            this.filesOpening = false;
+            if (this.deviceView && document.fullscreenElement === this.deviceView) {
+                const exit = document.exitFullscreen?.();
+                if (exit) void exit.catch(() => {});
+            }
+            this.deviceView = undefined;
         };
 
         this.stopFn = () => stop();
 
-        const googToolBox = GoogToolBox.createToolBox(udid, player, this, deviceKind);
+        const googToolBox = GoogToolBox.createToolBox(udid, player, this, deviceKind, this.showDeviceTools);
         this.controlButtons = googToolBox.getHolderElement();
         deviceView.appendChild(this.controlButtons);
         const video = document.createElement('div');
@@ -687,6 +714,85 @@ export class StreamClientScrcpy
 
     public getDeviceName(): string {
         return this.deviceName;
+    }
+
+    public setAudioVolume(volume: number): void {
+        this.audioVolume = Math.max(0, Math.min(1, volume));
+        this.audioPlayer?.setVolume(this.audioVolume);
+    }
+
+    public getAudioVolume(): number {
+        return this.audioVolume;
+    }
+
+    /** Toggle browser fullscreen, falling back to the CSS immersive mode. */
+    public toggleFullscreen(): void {
+        const view = this.deviceView;
+        if (!view) return;
+        if (document.fullscreenElement === view) {
+            const exit = document.exitFullscreen?.();
+            if (exit) void exit.catch(() => {});
+            return;
+        }
+        const request = view.requestFullscreen?.bind(view);
+        if (request) {
+            void request().catch(() => this.setImmersive(view.getAttribute('data-stream-immersive') !== 'true'));
+        } else {
+            this.setImmersive(view.getAttribute('data-stream-immersive') !== 'true');
+        }
+    }
+
+    private setImmersive(enabled: boolean): void {
+        if (!this.deviceView) return;
+        if (enabled) {
+            this.deviceView.setAttribute('data-stream-immersive', 'true');
+        } else {
+            this.deviceView.removeAttribute('data-stream-immersive');
+        }
+    }
+
+    /**
+     * Open the shell for this device from the stream dock. The dialog is a child
+     * of the stream session, so stopping the stream closes it; closing it alone
+     * leaves the stream running.
+     */
+    public async openShell(): Promise<void> {
+        if (this.shellModal || this.shellOpening) return;
+        this.shellOpening = true;
+        try {
+            const { ShellModal } = await import('./ShellModal');
+            if (!this.deviceView) return;
+            this.shellModal = new ShellModal(
+                this.params.udid,
+                this.getDeviceName() || this.params.udid,
+                this.params,
+                () => {
+                    this.shellModal = undefined;
+                },
+            );
+        } finally {
+            this.shellOpening = false;
+        }
+    }
+
+    /** Open the file browser for this device from the stream dock. */
+    public async openFiles(): Promise<void> {
+        if (this.filesModal || this.filesOpening) return;
+        this.filesOpening = true;
+        try {
+            const { ListFilesModal } = await import('./ListFilesModal');
+            if (!this.deviceView) return;
+            this.filesModal = new ListFilesModal(
+                this.params.udid,
+                this.getDeviceName() || this.params.udid,
+                this.params,
+                () => {
+                    this.filesModal = undefined;
+                },
+            );
+        } finally {
+            this.filesOpening = false;
+        }
     }
 
     public setDpadMode(enabled: boolean): void {

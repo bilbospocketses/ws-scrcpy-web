@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ParamsStreamScrcpy } from '../../../../types/ParamsStreamScrcpy';
 import type { BasePlayer } from '../../../player/BasePlayer';
+import { startStream } from '../../../public/startStream';
 import type { StartStreamOptions } from '../../../public/types';
 import type VideoSettings from '../../../VideoSettings';
 import { ConnectModal } from '../ConnectModal';
@@ -46,6 +47,7 @@ describe('ConnectModal stream error closes the modal once', () => {
         vi.spyOn(console, 'error').mockImplementation(() => {});
         stream.options = undefined;
         stream.stop = undefined;
+        vi.mocked(startStream).mockClear();
     });
 
     afterEach(() => {
@@ -109,5 +111,23 @@ describe('ConnectModal stream error closes the modal once', () => {
         stream.options?.onDisconnect?.();
         expect(HTMLDialogElement.prototype.close).toHaveBeenCalledTimes(1);
         expect(stream.stop).toHaveBeenCalledTimes(1);
+    });
+
+    it('Retry stops the failed stream and opens a fresh modal without the old timer closing it', () => {
+        openModal();
+        stream.options?.onError?.(new Error('device went away'));
+        const retry = document.querySelector<HTMLButtonElement>('dialog.connect-modal .connect-modal-retry')!;
+        expect(retry).not.toBeNull();
+        const oldStop = stream.stop;
+
+        retry.click();
+
+        expect(oldStop).toHaveBeenCalledTimes(1);
+        expect(vi.mocked(startStream)).toHaveBeenCalledTimes(2);
+
+        // The old modal's 4 s timer was cancelled by close(); only the fresh
+        // modal remains after the removal fallback.
+        vi.advanceTimersByTime(5000);
+        expect(document.querySelectorAll('dialog.connect-modal').length).toBe(1);
     });
 });

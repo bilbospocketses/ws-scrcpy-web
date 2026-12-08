@@ -88,20 +88,24 @@ describe('Modal base class', () => {
         modal.close();
     });
 
-    it('sets the title text', () => {
+    it('sets the title text and names the dialog from it', () => {
         const modal = new TestModal({ title: 'my device' });
         const titleEl = modal['dialog'].querySelector('.modal-title');
         expect(titleEl?.textContent).toBe('my device');
+        expect(titleEl?.id).toBeTruthy();
+        expect(modal['dialog'].getAttribute('aria-labelledby')).toBe(titleEl?.id);
         modal.close();
     });
 
-    it('has a close button in the header', () => {
+    it('has a close button in the header with an accessible name', () => {
         const modal = new TestModal({ title: 'test' });
         // Close button is the last .modal-close element (theme toggle is first)
         const closeBtns = modal['dialog'].querySelectorAll('.modal-close');
         const closeBtn = closeBtns[closeBtns.length - 1];
         expect(closeBtn).not.toBeNull();
         expect(closeBtn?.textContent).toBe('\u00d7');
+        expect(closeBtn?.getAttribute('aria-label')).toBe('Close');
+        expect(closeBtn?.getAttribute('type')).toBe('button');
         modal.close();
     });
 

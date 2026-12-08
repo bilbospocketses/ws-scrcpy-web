@@ -190,32 +190,53 @@ export class DeviceTracker extends BaseDeviceTracker<GoogDeviceDescriptor, never
 
         const overlayId = `device_overlay_${fullName}`;
         const isNetworkDevice = device.udid.includes(':');
-        const row = html`<div class="device ${isActive ? 'active' : 'not-active'}">
-            <table class="device-info">
-                <tr class="device-name-row"><td class="device-label">Device Name:</td><td></td></tr>
-                <tr><td class="device-label">Model:</td><td>${deviceName}</td></tr>
-                <tr><td class="device-label">Device ID:</td><td class="device-serial">${device.udid}</td></tr>
-                <tr><td class="device-label">Android:</td><td>${(device['ro.build.version.release'] || '').split('.')[0]}</td></tr>
-                <tr><td class="device-label">SDK:</td><td>${device['ro.build.version.sdk']}</td></tr>
-            </table>
-            <div id="${overlayId}" class="services"></div>
-            <div class="device-actions"></div>
+        const isAuthorizing = device.state === 'unauthorized';
+        const isConnecting = device.state === DeviceState.CONNECTED;
+        const status = isActive ? 'online' : isAuthorizing ? 'authorizing' : isConnecting ? 'connecting' : 'offline';
+        const statusHint = isAuthorizing
+            ? 'Check the phone and tap Allow USB debugging.'
+            : !isActive && !isConnecting
+              ? 'Offline — check wireless debugging or the cable.'
+              : '';
+        const row = html`<div class="device ${isActive ? 'active' : 'not-active'}" data-device-state="${status}">
+            <div class="device-head">
+                <div class="device-name-row">
+                    <span class="visually-hidden">Device Name:</span>
+                    <div class="device-name-cell"></div>
+                    <span class="device-status device-status--${status}" data-status="${status}">${status}</span>
+                </div>
+                <div class="device-head-meta">${deviceName}</div>
+                <div class="device-hint">${statusHint}</div>
+            </div>
+            <div id="${overlayId}" class="services">
+                <div class="device-primary"></div>
+                <div class="device-tools"></div>
+                <div class="device-actions"></div>
+                <details class="device-meta">
+                    <summary>device details</summary>
+                    <table class="device-info">
+                        <tr><td class="device-label">Device ID:</td><td class="device-serial">${device.udid}</td></tr>
+                        <tr><td class="device-label">Android:</td><td>${(device['ro.build.version.release'] || '').split('.')[0]}</td></tr>
+                        <tr><td class="device-label">SDK:</td><td>${device['ro.build.version.sdk']}</td></tr>
+                    </table>
+                </details>
+            </div>
         </div>`.content;
         const overlaySection = row.getElementById(overlayId);
 
         // Build Device Name cell via DOM (interactive elements can't use html`` template)
-        const nameRow = row.querySelector('.device-name-row');
-        if (nameRow) {
-            const nameCell = nameRow.querySelector('td:last-child') as HTMLTableCellElement;
-            if (nameCell) {
-                const serial = device['ro.serialno'] || '';
-                DeviceTracker.buildLabelCell(nameCell, serial, labels);
-            }
+        const nameCell = row.querySelector<HTMLElement>('.device-name-cell');
+        if (nameCell) {
+            const serial = device['ro.serialno'] || '';
+            DeviceTracker.buildLabelCell(nameCell, serial, labels);
         }
 
         if (!overlaySection) {
             return;
         }
+
+        const primarySection = row.querySelector<HTMLElement>('.device-primary') ?? overlaySection;
+        const toolsSection = row.querySelector<HTMLElement>('.device-tools') ?? overlaySection;
 
         // Action buttons (disconnect + sleep/wake) live in a sibling div
         // outside the device-info table. Keeps the table free of column-width
@@ -307,10 +328,10 @@ export class DeviceTracker extends BaseDeviceTracker<GoogDeviceDescriptor, never
             if (entry) {
                 if (Array.isArray(entry)) {
                     entry.forEach((item) => {
-                        item && overlaySection.appendChild(item);
+                        item && toolsSection.appendChild(item);
                     });
                 } else {
-                    overlaySection.appendChild(entry);
+                    toolsSection.appendChild(entry);
                 }
             }
         });
@@ -321,17 +342,17 @@ export class DeviceTracker extends BaseDeviceTracker<GoogDeviceDescriptor, never
             StreamClientScrcpy.getPlayers().forEach((playerClass) => {
                 const { playerCodeName, playerFullName } = playerClass;
                 const connectBtn = document.createElement('div');
-                connectBtn.classList.add('desc-block');
+                connectBtn.classList.add('desc-block', 'device-connect');
                 connectBtn.setAttribute('name', encodeURIComponent(name));
                 connectBtn.setAttribute(DeviceTracker.AttributePlayerFullName, encodeURIComponent(playerFullName));
                 connectBtn.setAttribute(DeviceTracker.AttributePlayerCodeName, encodeURIComponent(playerCodeName));
-                overlaySection.appendChild(connectBtn);
+                primarySection.appendChild(connectBtn);
             });
         }
 
-        // Configure stream — right column, bottom
+        // Configure stream — a secondary tool beside shell and files
         const streamEntry = StreamClientScrcpy.createEntryForDeviceList(device, 'desc-block', fullName, this.params);
-        streamEntry && overlaySection.appendChild(streamEntry);
+        streamEntry && toolsSection.appendChild(streamEntry);
 
         // No registered player on an insecure origin is not an empty state, it
         // is an explicable one: WebCodecs is exposed only in a secure context,
@@ -343,7 +364,7 @@ export class DeviceTracker extends BaseDeviceTracker<GoogDeviceDescriptor, never
                 const noticeEl = document.createElement('div');
                 noticeEl.classList.add('insecure-origin-notice');
                 noticeEl.textContent = notice;
-                overlaySection.appendChild(noticeEl);
+                primarySection.appendChild(noticeEl);
             }
         }
 
@@ -522,7 +543,7 @@ export class DeviceTracker extends BaseDeviceTracker<GoogDeviceDescriptor, never
         }
     }
 
-    private static buildLabelCell(cell: HTMLTableCellElement, serial: string, labels: Record<string, string>): void {
+    private static buildLabelCell(cell: HTMLElement, serial: string, labels: Record<string, string>): void {
         // §34 Part A: the label map is fetched ONCE per table refresh
         // (fetchRowContext) and injected here, instead of each row issuing its
         // own GET /api/devices/labels — which produced a request storm scaling

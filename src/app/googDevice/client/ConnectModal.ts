@@ -7,10 +7,16 @@ import type VideoSettings from '../../VideoSettings';
 
 export class ConnectModal extends Modal {
     private handle?: StreamHandle | undefined;
+    private readonly params: ParamsStreamScrcpy;
+    private readonly player: BasePlayer;
+    private readonly fitToScreen: boolean;
+    private readonly videoSettings: VideoSettings;
+    private readonly deviceLabel: string;
+    private readonly deviceKind?: 'phone' | 'tablet' | 'tv' | undefined;
 
     constructor(
         params: ParamsStreamScrcpy,
-        _player: BasePlayer,
+        player: BasePlayer,
         fitToScreen: boolean,
         videoSettings: VideoSettings,
         deviceLabel: string,
@@ -21,48 +27,88 @@ export class ConnectModal extends Modal {
         // Which device this stream is, for a stream link entered again while it is open (#995).
         this.dialog.dataset['udid'] = params.udid;
 
-        const bounds = videoSettings.bounds;
+        this.params = params;
+        this.player = player;
+        this.fitToScreen = fitToScreen;
+        this.videoSettings = videoSettings;
+        this.deviceLabel = deviceLabel;
+        this.deviceKind = deviceKind;
+        this.start();
+    }
+
+    private start(): void {
+        const bounds = this.videoSettings.bounds;
         const maxDim = bounds ? Math.max(bounds.width, bounds.height) : 0;
         const maxSize = maxDim > 0 ? maxDim : undefined;
+        const codec = normalizeCodec(this.params.videoCodec);
 
-        const codec = normalizeCodec(params.videoCodec);
-
-        this.handle = startStream(this.bodyEl, params.udid, {
-            host: params.hostname || undefined,
-            port: params.port || undefined,
-            secure: params.secure || undefined,
-            pathname: params.pathname || undefined,
+        this.handle = startStream(this.bodyEl, this.params.udid, {
+            host: this.params.hostname || undefined,
+            port: this.params.port || undefined,
+            secure: this.params.secure || undefined,
+            pathname: this.params.pathname || undefined,
             codec,
-            encoder: params.encoderName,
-            bitrate: videoSettings.bitrate || undefined,
-            maxFps: videoSettings.maxFps || undefined,
+            encoder: this.params.encoderName,
+            bitrate: this.videoSettings.bitrate || undefined,
+            maxFps: this.videoSettings.maxFps || undefined,
             maxSize,
             // The dialog's advanced settings: dropping these let the viewport
             // override the dialog's max size and pinned the i-frame interval at 2.
-            fitToScreen,
-            iFrameInterval: videoSettings.iFrameInterval || undefined,
-            codecOptions: videoSettings.codecOptions || undefined,
-            displayId: videoSettings.displayId || undefined,
-            audio: params.audioEnabled,
-            audioSource: params.audioSource,
-            audioCodec: params.audioCodec as 'opus' | 'aac' | 'flac' | 'raw' | undefined,
+            fitToScreen: this.fitToScreen,
+            iFrameInterval: this.videoSettings.iFrameInterval || undefined,
+            codecOptions: this.videoSettings.codecOptions || undefined,
+            displayId: this.videoSettings.displayId || undefined,
+            audio: this.params.audioEnabled,
+            audioSource: this.params.audioSource,
+            audioCodec: this.params.audioCodec as 'opus' | 'aac' | 'flac' | 'raw' | undefined,
             keyboard: true,
-            deviceKind,
+            deviceKind: this.deviceKind,
+            showDeviceTools: true,
             onDisconnect: () => this.close(),
             onError: (err) => {
                 console.error('[ConnectModal]', err);
-                // Show the error inline for a few seconds so the user sees why the stream failed
-                const errorEl = document.createElement('div');
-                errorEl.className = 'connect-modal-error';
-                errorEl.textContent = `stream failed: ${err.message}`;
-                errorEl.style.cssText =
-                    'padding: 24px; color: #f06c75; font-family: monospace; font-size: 14px; text-align: center;';
-                this.bodyEl.innerHTML = '';
-                this.bodyEl.appendChild(errorEl);
-                // Close after 4s (long enough to read, short enough not to feel stuck)
-                this.closeAfter(4000);
+                this.showError(err);
             },
         });
+    }
+
+    private showError(err: Error): void {
+        // Show the error inline for a few seconds so the user sees why the stream failed.
+        this.bodyEl.innerHTML = '';
+        const errorEl = document.createElement('div');
+        errorEl.className = 'connect-modal-error';
+        errorEl.textContent = `stream failed: ${err.message}`;
+        this.bodyEl.appendChild(errorEl);
+
+        // Icon-only so the body's textContent stays exactly the error sentence
+        // the existing tests assert. The 4 s auto-close remains; Retry cancels it.
+        const actions = document.createElement('div');
+        actions.className = 'connect-modal-error-actions';
+        const retry = document.createElement('button');
+        retry.type = 'button';
+        retry.className = 'connect-modal-retry';
+        retry.title = 'Retry';
+        retry.setAttribute('aria-label', 'Retry');
+        retry.innerHTML =
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">' +
+            '<path d="M17.65 6.35A7.95 7.95 0 0 0 12 4a8 8 0 1 0 7.73 10h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/>' +
+            '</svg>';
+        retry.addEventListener('click', () => this.retry());
+        actions.appendChild(retry);
+        this.bodyEl.appendChild(actions);
+
+        // Close after 4s (long enough to read, short enough not to feel stuck).
+        this.closeAfter(4000);
+    }
+
+    private retry(): void {
+        // A fresh modal is the whole retry: stopping this stream would fire its
+        // disconnect callback and close this dialog, so let close() own that and
+        // start the replacement after it.
+        const { params, player, fitToScreen, videoSettings, deviceLabel, deviceKind } = this;
+        this.cancelCloseAfter();
+        this.close();
+        new ConnectModal(params, player, fitToScreen, videoSettings, deviceLabel, deviceKind);
     }
 
     protected buildBody(_container: HTMLElement): void {

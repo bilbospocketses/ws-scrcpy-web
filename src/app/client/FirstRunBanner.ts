@@ -123,7 +123,7 @@ export class FirstRunBanner {
         this.container.innerHTML = `
             <div class="first-run-banner-inner">
                 <span class="first-run-banner-icon">⚠</span>
-                <span class="first-run-banner-text"></span>
+                <span class="first-run-banner-text" role="status" aria-live="polite"></span>
                 <button class="first-run-banner-retry" type="button">Retry</button>
             </div>
         `;

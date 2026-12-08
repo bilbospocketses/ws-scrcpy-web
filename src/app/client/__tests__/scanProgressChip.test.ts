@@ -17,6 +17,19 @@ function labelOf(parent: HTMLElement): string {
     return label?.textContent ?? '';
 }
 
+describe('ScanProgressChip — accessibility', () => {
+    it('exposes the label as a polite status region', () => {
+        const parent = document.createElement('div');
+        document.body.appendChild(parent);
+        new ScanProgressChip({ parent, onCancel: vi.fn() });
+
+        const label = parent.querySelector('.scan-progress-chip > span');
+        expect(label?.getAttribute('role')).toBe('status');
+        expect(label?.getAttribute('aria-live')).toBe('polite');
+        expect(label?.getAttribute('aria-atomic')).toBe('true');
+    });
+});
+
 describe('ScanProgressChip — drain minimum display 1200ms', () => {
     it('holds draining label for 1200ms when cancelled arrives early', () => {
         const parent = document.createElement('div');
