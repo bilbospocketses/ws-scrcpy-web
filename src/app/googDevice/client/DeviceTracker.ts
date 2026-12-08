@@ -14,6 +14,7 @@ import { insecureOriginNotice } from '../../secureContext';
 import Util from '../../Util';
 import { html } from '../../ui/HtmlTag';
 import SvgImage from '../../ui/SvgImage';
+import { encoderMatchesCodec } from './codecSelection';
 import { bindDeviceSettings } from './deviceSettingsBinding';
 import { StreamClientScrcpy } from './StreamClientScrcpy';
 import { devicePropertiesRead, pageStreamDeepLink } from './streamDeepLink';
@@ -495,6 +496,14 @@ export class DeviceTracker extends BaseDeviceTracker<GoogDeviceDescriptor, never
             // audioCodec left unset → server uses scrcpy's opus default
         }
 
+        // Apply the saved video codec too. Without this the direct connect
+        // button re-ran automatic codec selection and quietly ignored what the
+        // config-stream dialog had saved.
+        const storedVideo = settingsService.getDeviceVideo(device.udid);
+        if (storedVideo?.codec) {
+            params.videoCodec = storedVideo.codec;
+        }
+
         // Get device label from the card
         const nameEl = link.closest('.device')?.querySelector('.device-name-text');
         const label = nameEl?.textContent || device['ro.product.model'] || device.udid;
@@ -507,6 +516,13 @@ export class DeviceTracker extends BaseDeviceTracker<GoogDeviceDescriptor, never
 
         const videoSettings = player.getVideoSettings();
         const fitToScreen = playerClass.getFitToScreenStatus(device.udid);
+        // Only reuse the saved encoder when it belongs to the saved codec; a
+        // stale pair would otherwise ask the device for a codec/encoder
+        // combination it cannot open.
+        const savedEncoder = videoSettings.encoderName;
+        if (savedEncoder && params.videoCodec && encoderMatchesCodec(savedEncoder, params.videoCodec)) {
+            params.encoderName = savedEncoder;
+        }
         player.setVideoSettings(videoSettings, fitToScreen, false);
 
         const { ConnectModal } = await import('./ConnectModal');
