@@ -147,6 +147,25 @@ export class RemoteShell extends Mw {
     }
 
     protected onSocketMessage(event: WS.MessageEvent): void {
+        const text = event.data.toString();
+        // Once the terminal is running, most frames are raw keystrokes, but the
+        // client still sends JSON control messages (`resize`, `stop`) on this
+        // same channel. Recognise those first: typing them into the PTY echoed
+        // `{"type":"resize",...}` into the user's shell every time the window
+        // changed size.
+        if (this.initialized && text.startsWith('{')) {
+            try {
+                const control = JSON.parse(text) as Message;
+                if (control.type === EVENT_TYPE_SHELL) {
+                    this.handleMessage(control).catch((error: Error) => {
+                        RemoteShell.log.error(error.message);
+                    });
+                    return;
+                }
+            } catch {
+                // Not JSON: a `{` the user typed. Fall through and pass it on.
+            }
+        }
         if (this.initialized) {
             if (!this.term) {
                 return;
@@ -156,7 +175,7 @@ export class RemoteShell extends Mw {
         }
         let data;
         try {
-            data = JSON.parse(event.data.toString());
+            data = JSON.parse(text);
         } catch (error: any) {
             RemoteShell.log.error(error?.message);
             return;
