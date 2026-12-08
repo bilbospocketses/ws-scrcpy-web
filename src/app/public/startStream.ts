@@ -71,6 +71,7 @@ export function startStream(container: HTMLElement, deviceId: string, options: S
         ...(typeof options.audio === 'boolean' ? { audioEnabled: options.audio } : {}),
         ...(options.audioSource !== undefined ? { audioSource: options.audioSource } : {}),
         ...(options.audioCodec !== undefined ? { audioCodec: options.audioCodec } : {}),
+        ...(options.stayAwake === true ? { stayAwake: true } : {}),
     };
 
     // Only build a VideoSettings when the caller actually provided one of the
@@ -109,6 +110,7 @@ export function startStream(container: HTMLElement, deviceId: string, options: S
                 options.onDisconnect?.();
             },
             options.deviceKind,
+            options.showDeviceTools,
         );
         stopFn = () => {
             stop();

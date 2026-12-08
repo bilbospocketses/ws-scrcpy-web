@@ -186,19 +186,20 @@ export function renderPairingSection(deps: PairingSectionDeps): HTMLElement {
         <div class="discovery-pairing-header">
             <span class="discovery-pairing-title">Pair a new device</span>
             <div class="discovery-pairing-modes">
-                <button class="dep-btn" data-pair-mode="qr" aria-pressed="false">scan QR code</button>
-                <button class="dep-btn" data-pair-mode="code" aria-pressed="false">pairing code</button>
-                <button class="dep-btn discovery-pairing-cancel" data-pair-cancel>cancel</button>
+                <button type="button" class="dep-btn" data-pair-mode="qr" aria-pressed="false">scan QR code</button>
+                <button type="button" class="dep-btn" data-pair-mode="code" aria-pressed="false">pairing code</button>
+                <button type="button" class="dep-btn discovery-pairing-cancel" data-pair-cancel>cancel</button>
             </div>
         </div>
         <div class="discovery-pairing-qr" data-pair-qr></div>
         <div class="discovery-pairing-code" data-pair-code-form>
-            <input type="text" data-pair-address placeholder="192.168.86.190:41415" autocomplete="off" spellcheck="false" aria-label="pairing address shown on the phone" />
-            <input type="text" data-pair-code placeholder="123456" inputmode="numeric" maxlength="10" autocomplete="off" spellcheck="false" aria-label="pairing code shown on the phone" />
-            <button class="dep-btn" data-pair-submit disabled>pair</button>
+            <input type="text" data-pair-address placeholder="192.168.86.190:41415" autocomplete="off" spellcheck="false" aria-label="pairing address shown on the phone" aria-describedby="discovery-pairing-help" />
+            <input type="text" data-pair-code placeholder="123456" inputmode="numeric" maxlength="10" autocomplete="off" spellcheck="false" aria-label="pairing code shown on the phone" aria-describedby="discovery-pairing-help" />
+            <button type="button" class="dep-btn" data-pair-submit disabled>pair</button>
+            <div class="discovery-pairing-help" id="discovery-pairing-help">Use the IP:port and pairing code shown on the phone's Wireless debugging screen.</div>
         </div>
         <div class="discovery-pairing-status" data-pair-status role="status"></div>
-        <button class="dep-btn discovery-pairing-action" data-pair-action></button>
+        <button type="button" class="dep-btn discovery-pairing-action" data-pair-action></button>
     `;
 
     const qrBtn = section.querySelector<HTMLButtonElement>('[data-pair-mode="qr"]')!;
@@ -581,6 +582,12 @@ export function renderPairingSection(deps: PairingSectionDeps): HTMLElement {
         if (!address || !code) {
             return;
         }
+        addressInput.removeAttribute('aria-invalid');
+        codeInput.removeAttribute('aria-invalid');
+        // Advisory only: the server remains the authority, but a clearly wrong
+        // shape gets a red field now instead of a round-trip later.
+        if (!/^[^\s:]+:\d{1,5}$/.test(address)) addressInput.setAttribute('aria-invalid', 'true');
+        if (!/^\d{1,10}$/.test(code)) codeInput.setAttribute('aria-invalid', 'true');
         const gen = beginSession();
         clearQr();
         submitBtn.disabled = true;
@@ -608,7 +615,10 @@ export function renderPairingSection(deps: PairingSectionDeps): HTMLElement {
             // user to read, so they beat any wording invented here. The address
             // and code shapes are checked there rather than duplicated into the
             // client, where the two copies would drift.
-            setStatus(await serverError(res, 'Could not start a pairing session.'), 'error');
+            const message = await serverError(res, 'Could not start a pairing session.');
+            if (/address/i.test(message)) addressInput.setAttribute('aria-invalid', 'true');
+            if (/code/i.test(message)) codeInput.setAttribute('aria-invalid', 'true');
+            setStatus(message, 'error');
             syncSubmit();
             return;
         }
@@ -729,7 +739,10 @@ export function renderPairingSection(deps: PairingSectionDeps): HTMLElement {
         void connectPaired(pending.status);
     });
     for (const input of [addressInput, codeInput]) {
-        input.addEventListener('input', syncSubmit);
+        input.addEventListener('input', () => {
+            input.removeAttribute('aria-invalid');
+            syncSubmit();
+        });
         input.addEventListener('keydown', (e) => {
             if ((e as KeyboardEvent).key === 'Enter' && !submitBtn.disabled) void submitCode();
         });
@@ -761,24 +774,32 @@ export class NetworkDiscoveryPanel {
             <div class="discovery-header">
                 <h2>Available Network Devices</h2>
                 <div class="discovery-header-actions">
-                    <button class="dep-btn discovery-quick-scan-btn" title="mDNS-only — finds modern Android devices with wireless debugging enabled">quick scan</button>
-                    <button class="dep-btn discovery-scan-btn">scan network</button>
-                    <button class="dep-btn discovery-manual-btn">manually add</button>
+                    <button type="button" class="dep-btn discovery-quick-scan-btn" title="mDNS-only — finds modern Android devices with wireless debugging enabled">quick scan</button>
+                    <button type="button" class="dep-btn discovery-scan-btn">scan network</button>
+                    <button type="button" class="dep-btn discovery-manual-btn">manually add</button>
                 </div>
             </div>
+            <p class="discovery-intro">
+                New Android 11+ device? <strong>Pair it first.</strong> Already paired?
+                <strong>quick scan</strong> finds devices advertising over mDNS,
+                <strong>scan network</strong> probes a subnet, and
+                <strong>manually add</strong> takes an address and port.
+            </p>
             <div class="discovery-manual-form" hidden>
-                <input type="text" class="discovery-manual-address" placeholder="192.168.86.50" />
-                <input type="text" class="discovery-manual-port" placeholder="5555" value="5555" />
-                <input type="text" class="discovery-manual-label" placeholder="optional name" />
-                <button class="dep-btn discovery-connect-btn discovery-manual-connect">connect</button>
-                <button class="discovery-manual-close" aria-label="close" title="close">×</button>
-                <div class="discovery-manual-result" hidden></div>
+                <input type="text" class="discovery-manual-address" placeholder="192.168.86.50" aria-label="device address" aria-describedby="discovery-manual-result" autocomplete="off" spellcheck="false" />
+                <input type="text" class="discovery-manual-port" placeholder="5555" value="5555" inputmode="numeric" aria-label="ADB port" aria-describedby="discovery-manual-result" autocomplete="off" spellcheck="false" />
+                <input type="text" class="discovery-manual-label" placeholder="optional name" aria-label="optional device name" autocomplete="off" spellcheck="false" />
+                <button type="button" class="dep-btn discovery-connect-btn discovery-manual-connect">connect</button>
+                <button type="button" class="discovery-manual-close" aria-label="close" title="close">×</button>
+                <div class="discovery-manual-result" id="discovery-manual-result" role="status" aria-live="polite" hidden></div>
             </div>
             <div class="discovery-pairing-mount"></div>
             <div class="discovery-results"></div>
             <div class="empty-state-card discovery-info">Click quick scan for modern Android devices on your network, or scan network to probe a full subnet. Make sure wireless debugging is enabled on the devices you wish to connect with.</div>
         `;
         this.infoBox = this.container.querySelector('.discovery-info')!;
+        this.infoBox.setAttribute('role', 'status');
+        this.infoBox.setAttribute('aria-live', 'polite');
         this.defaultInfoText = this.infoBox.textContent ?? '';
         this.resultsContainer = this.container.querySelector('.discovery-results')!;
         this.container.querySelector('.discovery-scan-btn')!.addEventListener('click', () => this.scan());
@@ -792,6 +813,7 @@ export class NetworkDiscoveryPanel {
             .addEventListener('click', () => this.manualConnect());
         for (const selector of ['.discovery-manual-address', '.discovery-manual-port', '.discovery-manual-label']) {
             const input = this.container.querySelector(selector) as HTMLInputElement;
+            input.addEventListener('input', () => input.removeAttribute('aria-invalid'));
             input.addEventListener('keydown', (e) => {
                 if ((e as KeyboardEvent).key === 'Enter') this.manualConnect();
             });
@@ -992,10 +1014,10 @@ export class NetworkDiscoveryPanel {
             </div>
             <div class="discovery-card-actions">
                 <input type="text" class="discovery-name-input" placeholder="Name this device..." value="${escapeHtml(hit.label || '')}" />
-                <button class="dep-btn discovery-connect-btn" data-address="${escapeHtml(hit.address)}" data-serial="${escapeHtml(hit.serial)}">connect</button>
-                <button class="dep-btn discovery-dismiss-btn" aria-label="dismiss" title="dismiss">close</button>
+                <button type="button" class="dep-btn discovery-connect-btn" data-address="${escapeHtml(hit.address)}" data-serial="${escapeHtml(hit.serial)}">connect</button>
+                <button type="button" class="dep-btn discovery-dismiss-btn" aria-label="dismiss" title="dismiss">close</button>
             </div>
-            <div class="discovery-card-result" hidden></div>
+            <div class="discovery-card-result" role="status" aria-live="polite" hidden></div>
         `;
         card.querySelector('.discovery-connect-btn')!.addEventListener('click', () =>
             this.connectDevice(hit.address, hit.serial, card),
@@ -1046,8 +1068,12 @@ export class NetworkDiscoveryPanel {
 
     private clearManualForm(): void {
         this.manualPortIsRequired = false;
-        (this.container.querySelector('.discovery-manual-address') as HTMLInputElement).value = '';
-        (this.container.querySelector('.discovery-manual-port') as HTMLInputElement).value = '5555';
+        const addressInput = this.container.querySelector('.discovery-manual-address') as HTMLInputElement;
+        const portInput = this.container.querySelector('.discovery-manual-port') as HTMLInputElement;
+        addressInput.value = '';
+        addressInput.removeAttribute('aria-invalid');
+        portInput.value = '5555';
+        portInput.removeAttribute('aria-invalid');
         (this.container.querySelector('.discovery-manual-label') as HTMLInputElement).value = '';
         const resultEl = this.container.querySelector('.discovery-manual-result') as HTMLElement;
         resultEl.setAttribute('hidden', '');
@@ -1072,9 +1098,18 @@ export class NetworkDiscoveryPanel {
         const ip = addressInput.value.trim();
         const typedPort = portInput.value.trim();
         const label = labelInput.value.trim();
+        addressInput.removeAttribute('aria-invalid');
+        portInput.removeAttribute('aria-invalid');
 
         if (!ip) {
+            addressInput.setAttribute('aria-invalid', 'true');
             this.showManualResult('Address is required', 'error');
+            addressInput.focus();
+            return;
+        }
+        if (ip.includes(':')) {
+            addressInput.setAttribute('aria-invalid', 'true');
+            this.showManualResult('Enter the address without a port — use the port field.', 'error');
             addressInput.focus();
             return;
         }
@@ -1085,6 +1120,7 @@ export class NetworkDiscoveryPanel {
         // Everywhere else the 5555 default is the convenience it has always
         // been.
         if (!typedPort && this.manualPortIsRequired) {
+            portInput.setAttribute('aria-invalid', 'true');
             this.showManualResult(
                 'Port is required — read it from the phone’s Wireless debugging screen (not the pairing dialog).',
                 'error',
@@ -1093,6 +1129,13 @@ export class NetworkDiscoveryPanel {
             return;
         }
         const port = typedPort || '5555';
+        const portNumber = Number(port);
+        if (!/^\d+$/.test(port) || !Number.isInteger(portNumber) || portNumber < 1 || portNumber > 65535) {
+            portInput.setAttribute('aria-invalid', 'true');
+            this.showManualResult('Port must be a whole number between 1 and 65535.', 'error');
+            portInput.focus();
+            return;
+        }
 
         const address = `${ip}:${port}`;
         btn.disabled = true;

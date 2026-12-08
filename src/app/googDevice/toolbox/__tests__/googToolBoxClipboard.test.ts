@@ -82,4 +82,43 @@ describe('GoogToolBox clipboard GET button', () => {
         expect(sent).toHaveLength(1);
         expect(Array.from(sent[0]!.toUint8Array())).toEqual([0x08, 0x01]);
     });
+
+    it('groups the controls and keeps the historical holder class', () => {
+        const { holder } = build();
+
+        expect(holder.classList.contains('control-buttons-list')).toBe(true);
+        expect(holder.querySelector('.stream-dock')).not.toBeNull();
+        expect([...holder.querySelectorAll('.stream-dock-group')].map((g) => g.getAttribute('aria-label'))).toEqual([
+            'Navigation',
+            'Input',
+            'Capture',
+            'View',
+        ]);
+        expect(holder.querySelector('button[title="Fullscreen"]')).not.toBeNull();
+        expect(holder.querySelector('label.control-button[title="Mute audio"]')).not.toBeNull();
+    });
+
+    it('omits app-only shell/files tools unless the host opts in', () => {
+        const client = {
+            sendMessage: () => undefined,
+            setHandleKeyboardEvents: () => undefined,
+            toggleUhid: () => undefined,
+            setDpadMode: () => undefined,
+            refreshStream: () => undefined,
+            getDeviceName: () => 'device',
+        } as unknown as StreamClientScrcpy;
+        const player = {
+            getName: () => 'fake',
+            supportsScreenshot: false,
+            setShowQualityStats: () => undefined,
+        } as unknown as BasePlayer;
+
+        const plain = GoogToolBox.createToolBox('device-1', player, client, 'phone').getHolderElement();
+        expect(plain.querySelector('button[title="Open shell"]')).toBeNull();
+        expect(plain.querySelector('button[title="Show device files"]')).toBeNull();
+
+        const appHost = GoogToolBox.createToolBox('device-1', player, client, 'phone', true).getHolderElement();
+        expect(appHost.querySelector('button[title="Open shell"]')).not.toBeNull();
+        expect(appHost.querySelector('button[title="Show device files"]')).not.toBeNull();
+    });
 });

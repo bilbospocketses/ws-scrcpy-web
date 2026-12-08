@@ -29,11 +29,14 @@ export function initTheme(): void {
 
 export function createThemeToggle(): HTMLElement {
     const btn = document.createElement('button');
+    btn.type = 'button';
     btn.className = 'theme-toggle';
 
     const refresh = (): void => {
         const theme = getTheme();
-        btn.title = theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode';
+        const action = theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode';
+        btn.title = action;
+        btn.setAttribute('aria-label', action);
         btn.innerHTML = theme === 'dark' ? SUN_SVG : MOON_SVG;
     };
 

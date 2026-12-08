@@ -1,5 +1,6 @@
-import { describe, expect, it } from 'vitest';
-import { buildShellEnv } from '../goog-device/mw/RemoteShell';
+import { describe, expect, it, vi } from 'vitest';
+import type WS from 'ws';
+import { buildShellEnv, RemoteShell } from '../goog-device/mw/RemoteShell';
 
 // #29 — the device-shell PTY must NOT inherit the server's full process.env
 // (which may carry app/user secrets). buildShellEnv allowlists only the OS +
@@ -19,5 +20,61 @@ describe('buildShellEnv (#29)', () => {
         expect(env['SECRET_TOKEN']).toBeUndefined();
         expect(env['AWS_SECRET_ACCESS_KEY']).toBeUndefined();
         expect(env['WS_SCRCPY_INTERNAL']).toBeUndefined();
+    });
+});
+
+interface FakeTerm {
+    write: ReturnType<typeof vi.fn>;
+    resize: ReturnType<typeof vi.fn>;
+}
+
+/** Exposes the protected message handler and lets a test start the terminal without node-pty. */
+class TestRemoteShell extends RemoteShell {
+    constructor() {
+        super({ addEventListener: vi.fn(), send: vi.fn(), close: vi.fn() } as unknown as WS);
+    }
+
+    start(term: FakeTerm): void {
+        Object.assign(this, { initialized: true, term });
+    }
+
+    receive(data: string): void {
+        this.onSocketMessage({ data } as WS.MessageEvent);
+    }
+}
+
+describe('RemoteShell.onSocketMessage after start', () => {
+    it('writes raw keystrokes to the terminal', () => {
+        const shell = new TestRemoteShell();
+        const term = { write: vi.fn(), resize: vi.fn() };
+        shell.start(term);
+
+        shell.receive('ls -la\r');
+
+        expect(term.write).toHaveBeenCalledWith('ls -la\r');
+    });
+
+    it('handles a resize control message instead of typing it into the shell', () => {
+        const shell = new TestRemoteShell();
+        const term = { write: vi.fn(), resize: vi.fn() };
+        shell.start(term);
+
+        shell.receive(JSON.stringify({ id: 1, type: 'shell', data: { type: 'resize', rows: 31, cols: 114 } }));
+
+        expect(term.resize).toHaveBeenCalledWith(114, 31);
+        expect(term.write, 'the JSON must not be echoed by the device shell').not.toHaveBeenCalled();
+    });
+
+    it('still types JSON-looking input that is not a shell control message', () => {
+        const shell = new TestRemoteShell();
+        const term = { write: vi.fn(), resize: vi.fn() };
+        shell.start(term);
+
+        shell.receive('{"a":1}\r');
+        shell.receive('{');
+
+        expect(term.write).toHaveBeenNthCalledWith(1, '{"a":1}\r');
+        expect(term.write).toHaveBeenNthCalledWith(2, '{');
+        expect(term.resize).not.toHaveBeenCalled();
     });
 });

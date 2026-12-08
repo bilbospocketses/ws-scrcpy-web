@@ -1079,7 +1079,10 @@ export class SettingsModal extends Modal {
     private syncSaveButton(): void {
         const btn = this.saveBtn;
         if (!btn) return;
-        btn.disabled = this.saving || this.store?.isDirty() !== true;
+        const dirty = this.store?.isDirty() === true;
+        btn.disabled = this.saving || !dirty;
+        btn.dataset['dirty'] = String(dirty);
+        btn.title = dirty ? 'Save unsaved changes' : 'Save';
     }
 
     /**

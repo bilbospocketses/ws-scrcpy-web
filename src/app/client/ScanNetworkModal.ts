@@ -74,9 +74,7 @@ export class ScanNetworkModal extends Modal {
         container.appendChild(explain);
 
         const warning = document.createElement('div');
-        warning.style.cssText =
-            'background: rgba(240,108,117,0.12); border: 1px solid #f06c75; color: #f06c75; ' +
-            'padding: 10px 12px; border-radius: 4px; margin: 12px 0; font-size: 13px;';
+        warning.className = 'scan-network-warning';
         warning.innerHTML =
             '⚠ Scanning sends connection attempts to every host on the selected subnet(s). ' +
             'On managed or corporate networks this may trigger intrusion-detection alerts. ' +
@@ -84,8 +82,8 @@ export class ScanNetworkModal extends Modal {
         container.appendChild(warning);
 
         const listHeader = document.createElement('div');
+        listHeader.className = 'scan-network-list-header';
         listHeader.textContent = 'Subnets to scan:';
-        listHeader.style.cssText = 'margin-top: 8px; font-weight: 600;';
         container.appendChild(listHeader);
 
         if (this.opts.inContainer === true) {
@@ -99,7 +97,7 @@ export class ScanNetworkModal extends Modal {
         }
 
         this.emptyNotice = document.createElement('div');
-        this.emptyNotice.style.cssText = 'color: #d0a050; font-size: 13px; padding: 6px 0;';
+        this.emptyNotice.className = 'scan-network-empty';
         this.emptyNotice.textContent =
             this.opts.inContainer === true
                 ? 'Add at least one subnet below to scan.'
@@ -107,20 +105,20 @@ export class ScanNetworkModal extends Modal {
         container.appendChild(this.emptyNotice);
 
         this.subnetListEl = document.createElement('ul');
-        this.subnetListEl.style.cssText =
-            'list-style: none; padding: 0; margin: 8px 0; font-family: var(--font-mono, monospace); font-size: 13px;';
+        this.subnetListEl.className = 'scan-network-subnet-list';
         container.appendChild(this.subnetListEl);
 
         const addBtn = document.createElement('button');
+        addBtn.type = 'button';
+        addBtn.className = 'btn btn--secondary scan-network-add';
         addBtn.textContent = 'add subnet';
-        addBtn.style.cssText = 'margin: 4px 0 12px;';
         addBtn.addEventListener('click', () => this.openAddSubnet());
         container.appendChild(addBtn);
 
         // Built node by node rather than from a markup string, so the link can
         // carry the app's current theme to the cheat sheet (helpLink.ts).
         const cheatLink = document.createElement('p');
-        cheatLink.style.cssText = 'font-size: 12px; color: var(--text-color-light);';
+        cheatLink.className = 'scan-network-cheat';
         const link = document.createElement('a');
         themeHelpLink(link, SUBNETS_HELP_HREF);
         link.target = '_blank';
@@ -139,9 +137,13 @@ export class ScanNetworkModal extends Modal {
 
     private fillFooter(footer: HTMLElement): void {
         const cancel = document.createElement('button');
+        cancel.type = 'button';
+        cancel.className = 'btn btn--secondary';
         cancel.textContent = 'cancel';
         cancel.addEventListener('click', () => this.close());
         this.startBtn = document.createElement('button');
+        this.startBtn.type = 'button';
+        this.startBtn.className = 'btn btn--primary';
         this.startBtn.textContent = 'start scan';
         this.startBtn.disabled = true;
         this.startBtn.addEventListener('click', () => this.onStartClick());
@@ -234,27 +236,29 @@ export class ScanNetworkModal extends Modal {
         this.emptyNotice.style.display = hasAny ? 'none' : '';
         for (const row of this.rows) {
             const li = document.createElement('li');
-            li.style.cssText = 'padding: 4px 0; display: flex; justify-content: space-between; align-items: center;';
+            li.className = 'scan-network-subnet-row';
             const label = document.createElement('span');
+            label.className = 'scan-network-subnet-label';
             label.textContent = `${row.normalized} — ${row.hostCount.toLocaleString()} host${row.hostCount === 1 ? '' : 's'} (${row.annotation})`;
             li.appendChild(label);
             if (row.removable) {
                 const actions = document.createElement('span');
-                actions.style.cssText = 'display: inline-flex; align-items: center; gap: 4px;';
+                actions.className = 'scan-network-subnet-actions';
 
                 const edit = document.createElement('button');
+                edit.type = 'button';
+                edit.className = 'scan-network-icon-btn scan-network-edit';
                 edit.textContent = '✎';
                 edit.setAttribute('aria-label', 'edit');
                 edit.title = 'edit subnet';
-                edit.style.cssText =
-                    'background: none; border: none; color: #58a6ff; font-size: 14px; cursor: pointer;';
                 edit.addEventListener('click', () => this.openEditSubnet(row.id, row.raw));
                 actions.appendChild(edit);
 
                 const x = document.createElement('button');
+                x.type = 'button';
+                x.className = 'scan-network-icon-btn scan-network-remove';
                 x.textContent = '×';
                 x.setAttribute('aria-label', 'remove');
-                x.style.cssText = 'background: none; border: none; color: #f06c75; font-size: 16px; cursor: pointer;';
                 x.addEventListener('click', () => this.removeRowById(row.id));
                 actions.appendChild(x);
 

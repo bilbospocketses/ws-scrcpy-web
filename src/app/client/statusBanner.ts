@@ -14,17 +14,19 @@ export function showStatusBanner(text: string, actionLabel: string, onAction: ()
     // (qa-harness L3 on beta.145). The page reserves room below its content so
     // the banner never hides the last row either.
     banner.style.cssText =
-        'position:fixed;bottom:0;left:0;right:0;z-index:9000;background:var(--bg-color,#1e1e2e);' +
-        'color:var(--text-color,#cdd6f4);border-top:1px solid var(--border-color,#45475a);' +
+        'position:fixed;bottom:0;left:0;right:0;z-index:9000;background:var(--surface-0);' +
+        'color:var(--text-primary);border-top:1px solid var(--border-strong);' +
         'padding:0.6rem 1rem;display:flex;align-items:center;gap:1rem;font-size:0.9rem;';
     const msg = document.createElement('span');
+    msg.setAttribute('role', 'status');
+    msg.setAttribute('aria-live', 'polite');
     msg.textContent = text;
     banner.appendChild(msg);
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.textContent = actionLabel;
     btn.style.cssText =
-        'padding:0.3rem 0.8rem;border-radius:4px;border:1px solid currentColor;' +
+        'padding:0.3rem 0.8rem;border-radius:var(--radius-xs);border:1px solid currentColor;' +
         'background:transparent;color:inherit;cursor:pointer;white-space:nowrap;';
     btn.addEventListener('click', onAction);
     banner.appendChild(btn);

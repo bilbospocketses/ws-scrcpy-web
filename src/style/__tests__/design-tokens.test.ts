@@ -275,3 +275,94 @@ describe('settings card tokens', () => {
         expect(modal).not.toMatch(/\[data-theme="light"\][^{]*\.(settings-card|section-card|settings-callout)\b/);
     });
 });
+
+describe('semantic tokens and button primitives (milestone 1)', () => {
+    const THEMED_TOKENS = [
+        '--surface-0',
+        '--surface-1',
+        '--surface-2',
+        '--surface-3',
+        '--surface-sunken',
+        '--surface-overlay',
+        '--scrim',
+        '--border-subtle',
+        '--border-default',
+        '--border-strong',
+        '--border-overlay',
+        '--text-primary',
+        '--text-secondary',
+        '--text-muted',
+        '--status-success',
+        '--status-warning',
+        '--status-danger',
+        '--status-info',
+        '--shadow-1',
+        '--shadow-2',
+        '--shadow-3',
+        '--focus-ring',
+        '--input-bg',
+        '--input-border',
+        '--input-text',
+        '--input-disabled-bg',
+    ];
+
+    it('defines every semantic colour token in both themes', () => {
+        const appCss = readStyle('app.css');
+        for (const token of THEMED_TOKENS) {
+            expect(darkBlock(appCss), `${token} missing from the dark block`).toMatch(new RegExp(`${token}\\s*:`));
+            expect(lightBlock(appCss), `${token} missing from the light block`).toMatch(new RegExp(`${token}\\s*:`));
+        }
+    });
+
+    it('defines the shared scale, spacing, radius and control tokens once', () => {
+        const appCss = readStyle('app.css');
+        for (const token of [
+            '--text-sm',
+            '--text-md',
+            '--text-lg',
+            '--space-4',
+            '--radius-sm',
+            '--radius-md',
+            '--radius-pill',
+            '--control-h-md',
+            '--control-h-touch',
+            '--dur-fast',
+            '--ease-standard',
+        ]) {
+            expect(appCss, `${token} missing from :root`).toMatch(new RegExp(`${token}\\s*:`));
+        }
+    });
+
+    it('ships the button primitives and variants', () => {
+        const appCss = readStyle('app.css');
+        for (const selector of [
+            '.btn {',
+            '.btn--primary {',
+            '.btn--secondary {',
+            '.btn--ghost {',
+            '.btn--danger {',
+            '.btn--danger-outline {',
+            '.btn--icon {',
+            '.btn--link {',
+        ]) {
+            expect(appCss, `${selector} missing`).toContain(selector);
+        }
+    });
+
+    it('defines the stream geometry tokens in all three ws-scrcpy theme blocks', () => {
+        const blocks = themeBlocks('ws-scrcpy.css');
+        for (const token of ['--stream-toolbar-width', '--stream-video-bg']) {
+            expect(blocks.dark.has(token), `${token} missing from the dark block`).toBe(true);
+            expect(blocks.light.has(token), `${token} missing from [data-theme="light"]`).toBe(true);
+            expect(blocks.autoLight?.has(token), `${token} missing from the prefers-color-scheme light block`).toBe(
+                true,
+            );
+        }
+    });
+
+    it('keeps the existing stream canvas caps reading the toolbar-width token', () => {
+        const ws = readStyle('ws-scrcpy.css');
+        expect(ws).toMatch(/max-width:\s*calc\(100vw\s*-\s*var\(--stream-toolbar-width\)\)/);
+        expect(ws).toMatch(/\.control-buttons-list\s*\{[^}]*width:\s*var\(--stream-toolbar-width\)/s);
+    });
+});

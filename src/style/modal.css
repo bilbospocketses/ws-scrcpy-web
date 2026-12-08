@@ -54,38 +54,50 @@ dialog.modal {
 
 /* ── Backdrop ── */
 dialog.modal::backdrop {
-    background: rgba(0, 0, 0, 0.45);
+    background: var(--scrim);
+}
+
+/* A second dialog stacked over a stream/shell is a floating window: keep the
+   one below visible while the top one is dragged aside. */
+body:has(dialog.modal[open] ~ dialog.modal[open]) dialog.modal[open]:last-of-type::backdrop {
+    background: transparent;
 }
 
 /* ── Glassmorphism frame ── */
 dialog.modal .modal-frame {
+    position: relative;
     font-family: var(--font-mono);
-    color: var(--text-color, #ddd);
-    width: clamp(400px, 50vw, 700px);
-    max-height: 80vh;
+    color: var(--text-primary);
+    width: min(clamp(400px, 50vw, 700px), calc(100vw - 2 * var(--space-3)));
+    max-height: min(80vh, calc(100vh - 2 * var(--space-3)));
     display: flex;
     flex-direction: column;
-    background: rgba(42, 42, 42, 0.85);
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: var(--surface-overlay);
+    border: 1px solid var(--border-overlay);
     border-radius: 12px;
-    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
+    box-shadow: var(--shadow-3);
     overflow: hidden;
 }
 
+/* The send-text form is a small dialog, not the wide stream viewer. */
+dialog.send-text-modal .modal-frame {
+    width: min(560px, 92vw);
+}
+
 [data-theme="light"] dialog.modal .modal-frame {
-    background: rgba(245, 248, 252, 0.87);
-    border: 1px solid rgba(0, 0, 0, 0.1);
-    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.15);
+    background: var(--surface-overlay);
+    border: 1px solid var(--border-overlay);
+    box-shadow: var(--shadow-3);
 }
 
 /* Nested-modal readability: when a second modal opens on top, the top one uses
    a fully opaque frame so its content is crisp over the lower modal's glass. */
 body:has(dialog.modal[open] ~ dialog.modal[open]) dialog.modal[open]:last-of-type .modal-frame {
-    background: rgb(42, 42, 42);
+    background: var(--surface-overlay-solid);
 }
 
 [data-theme="light"] body:has(dialog.modal[open] ~ dialog.modal[open]) dialog.modal[open]:last-of-type .modal-frame {
-    background: rgb(245, 248, 252);
+    background: var(--surface-overlay-solid);
 }
 
 dialog.modal .modal-frame button,
@@ -139,7 +151,7 @@ dialog.modal[open] .modal-frame {
 
 /* Backdrop: exit-end state */
 dialog.modal::backdrop {
-    background: rgba(0, 0, 0, 0.45);
+    background: var(--scrim);
     opacity: 0;
     transition:
         opacity 0.2s ease-out,
@@ -173,11 +185,51 @@ dialog.modal .modal-header {
     padding: 0.75rem 1rem;
     border-bottom: 1px solid var(--modal-divider);
     flex-shrink: 0;
+    cursor: move;
+    user-select: none;
+    touch-action: none;
+}
+
+dialog.modal .modal-header.dragging {
+    cursor: grabbing;
+}
+
+/* Header buttons keep their own pointer affordance; the drag starts only on
+   the title/empty header area. */
+dialog.modal .modal-header button,
+dialog.modal .modal-header a {
+    cursor: pointer;
 }
 
 dialog.modal .modal-title {
     font-size: 15px;
     font-weight: 600;
+}
+
+/* ── Resize grip ──
+   Bottom-right corner of the workspace windows (shell, file browser). It is a
+   child of the frame so it moves with it and is clipped by its rounding. */
+dialog.modal .modal-resize-handle {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    z-index: 3;
+    width: 18px;
+    height: 18px;
+    cursor: nwse-resize;
+    touch-action: none;
+    opacity: 0.45;
+    clip-path: polygon(100% 0, 100% 100%, 0 100%);
+    background-image: repeating-linear-gradient(-45deg, var(--text-secondary) 0 1px, transparent 1px 4px);
+}
+
+dialog.modal .modal-resize-handle:hover,
+dialog.modal .modal-resize-handle:active {
+    opacity: 0.9;
+}
+
+dialog.modal .modal-frame.resizing {
+    user-select: none;
 }
 
 dialog.modal .modal-header-controls {
@@ -202,7 +254,7 @@ dialog.modal .modal-header-controls .theme-toggle {
 dialog.modal .modal-close {
     background: transparent;
     border: none;
-    color: var(--text-color-light, #888);
+    color: var(--text-secondary);
     cursor: pointer;
     padding: 4px;
     line-height: 1;
@@ -210,7 +262,7 @@ dialog.modal .modal-close {
 }
 
 dialog.modal .modal-close:hover {
-    color: var(--text-color, #ddd);
+    color: var(--text-primary);
 }
 
 /* ── Body (scrollable) ── */
@@ -229,6 +281,11 @@ dialog.modal .modal-footer {
     padding: 0.75rem 1rem;
     border-top: 1px solid var(--modal-divider);
     flex-shrink: 0;
+}
+
+/* Keep footer buttons clear of the resize grip. */
+dialog.modal .modal-frame.resizable .modal-footer {
+    padding-right: 1.75rem;
 }
 
 /* ── Controls grid (used by ConfigureScrcpy) ── */
@@ -250,7 +307,7 @@ dialog.modal .modal-controls input {
 
 dialog.modal .modal-controls .label {
     grid-column: labels;
-    color: var(--text-color-light, #888);
+    color: var(--text-secondary);
     font-size: 13px;
 }
 
@@ -259,18 +316,18 @@ dialog.modal .modal-controls select,
 dialog.modal .modal-controls input:not([type="checkbox"]) {
     grid-column: controls;
     box-sizing: border-box;
-    background: var(--stream-bg-color, #1a1a2e);
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: var(--input-bg);
+    border: 1px solid var(--border-overlay);
     border-radius: 6px;
-    color: var(--text-color, #ddd);
+    color: var(--text-primary);
     padding: 4px 8px;
 }
 
 [data-theme="light"] dialog.modal .modal-controls select,
 [data-theme="light"] dialog.modal .modal-controls input:not([type="checkbox"]) {
-    background: #fff;
-    border-color: rgba(0, 0, 0, 0.15);
-    color: #333;
+    background: var(--input-bg);
+    border-color: var(--input-border);
+    color: var(--input-text);
 }
 
 dialog.modal .modal-controls select:focus,
@@ -285,14 +342,14 @@ dialog.modal .modal-advanced input:disabled,
 dialog.modal .modal-advanced select:disabled {
     opacity: 0.4;
     cursor: not-allowed;
-    background: rgba(255, 255, 255, 0.03);
+    background: var(--input-disabled-bg);
 }
 
 [data-theme="light"] dialog.modal .modal-controls input:disabled,
 [data-theme="light"] dialog.modal .modal-controls select:disabled,
 [data-theme="light"] dialog.modal .modal-advanced input:disabled,
 [data-theme="light"] dialog.modal .modal-advanced select:disabled {
-    background: #eee;
+    background: var(--input-disabled-bg);
 }
 
 /* ── Slider ── */
@@ -318,7 +375,7 @@ dialog.modal .modal-advanced-toggle {
     justify-content: space-between;
     cursor: pointer;
     padding: 0.25rem 0;
-    color: var(--text-color-light, #888);
+    color: var(--text-secondary);
     font-size: 13px;
     user-select: none;
     background: transparent;
@@ -328,7 +385,7 @@ dialog.modal .modal-advanced-toggle {
 }
 
 dialog.modal .modal-advanced-toggle:hover {
-    color: var(--text-color, #ddd);
+    color: var(--text-primary);
 }
 
 dialog.modal .modal-advanced-toggle .chevron {
@@ -366,7 +423,7 @@ dialog.modal .modal-advanced.expanded {
 
 dialog.modal .modal-advanced .label {
     grid-column: labels;
-    color: var(--text-color-light, #888);
+    color: var(--text-secondary);
     font-size: 13px;
 }
 
@@ -377,10 +434,10 @@ dialog.modal .modal-advanced input:not([type="checkbox"]) {
     grid-column: controls;
     box-sizing: border-box;
     width: 100%;
-    background: var(--stream-bg-color, #1a1a2e);
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: var(--input-bg);
+    border: 1px solid var(--border-overlay);
     border-radius: 6px;
-    color: var(--text-color, #ddd);
+    color: var(--text-primary);
     padding: 4px 8px;
 }
 /* biome-ignore-end lint/style/noDescendingSpecificity: end of the sibling-container block above */
@@ -397,9 +454,9 @@ dialog.modal .modal-advanced input[type="checkbox"] {
 
 [data-theme="light"] dialog.modal .modal-advanced select,
 [data-theme="light"] dialog.modal .modal-advanced input:not([type="checkbox"]) {
-    background: #fff;
-    border-color: rgba(0, 0, 0, 0.15);
-    color: #333;
+    background: var(--input-bg);
+    border-color: var(--input-border);
+    color: var(--input-text);
 }
 
 /* ── Settings buttons ── */
@@ -413,7 +470,7 @@ dialog.modal .modal-settings {
 }
 
 dialog.modal .modal-settings button {
-    border: 0.5px solid var(--text-color, #ddd);
+    border: 0.5px solid var(--text-primary);
     border-radius: 6px;
     background: transparent;
     color: var(--accent-color);
@@ -433,10 +490,10 @@ dialog.modal .modal-settings button:hover {
    bookmark / service-first-run reminders that also used it are a non-modal card
    since item 113 (bookmark-reminder.css). */
 .modal-button {
-    border: 0.5px solid var(--text-color, #ddd);
+    border: 0.5px solid var(--text-primary);
     border-radius: 6px;
     background: transparent;
-    color: var(--text-color, #ddd);
+    color: var(--text-primary);
     padding: 8px 16px;
     cursor: pointer;
     font: inherit;
@@ -465,7 +522,7 @@ dialog.modal .status-text.status-error {
 
 /* ── Connect button (footer) ── */
 dialog.modal .connect-btn {
-    border: 0.5px solid var(--text-color, #ddd);
+    border: 0.5px solid var(--text-primary);
     border-radius: 6px;
     background: transparent;
     color: var(--accent-color);
@@ -487,21 +544,18 @@ dialog.modal .connect-btn:disabled {
 /* biome-ignore lint/style/noDescendingSpecificity: no background here; the earlier higher-specificity rule sets background only — disjoint properties, see the audit note at the top */
 dialog.modal.shell-modal .modal-frame {
     width: clamp(500px, 90vw, 1600px);
+    /* An explicit height (rather than one derived from the body's min-height)
+       lets the resize grip shrink the terminal; the body no longer sets one. */
+    height: min(900px, 80vh);
     max-height: 90vh;
-}
-
-dialog.modal .shell-warning {
-    padding: 4px 1rem;
-    font-size: 11px;
-    color: var(--danger-color);
-    border-bottom: 1px solid var(--modal-divider);
-    flex-shrink: 0;
+    min-width: 320px;
+    min-height: 220px;
 }
 
 dialog.modal.shell-modal .modal-body {
     padding: 0;
-    background: #000;
-    min-height: 600px;
+    background: var(--stream-video-bg);
+    min-height: 0;
     position: relative;
     overflow: hidden;
 }
@@ -515,9 +569,29 @@ dialog.modal .terminal-container {
 /* ── Connect modal overrides ── */
 /* biome-ignore lint/style/noDescendingSpecificity: no background here; the earlier higher-specificity rule sets background only — disjoint properties, see the audit note at the top */
 dialog.connect-modal .modal-frame {
-    max-height: 90vh;
+    max-height: min(90vh, calc(100vh - 2 * var(--space-3)));
     width: fit-content;
-    max-width: 95vw;
+    max-width: calc(100vw - 2 * var(--space-3));
+}
+
+/* A long device label must not widen the stream frame. `width: fit-content`
+ * on the frame takes its intrinsic width from the widest child, and the header
+ * title is plain text — a custom name made the frame wider than the
+ * video + toolbar and left a black strip on the right of the mirror.
+ * Inline-size containment keeps the header out of the frame's inline-size
+ * calculation; the title flexes and truncates instead. ConnectModal also
+ * pins the frame to the measured stream width after layout, for browsers
+ * without inline-size containment. */
+dialog.connect-modal .modal-header {
+    contain: inline-size;
+}
+
+dialog.connect-modal .modal-title {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 /* biome-ignore lint/style/noDescendingSpecificity: dialog.connect-modal and dialog.modal.shell-modal are mutually exclusive — no element matches both */
@@ -526,7 +600,7 @@ dialog.connect-modal .modal-body {
     display: flex;
     flex-direction: row;
     overflow: hidden;
-    background: #000;
+    background: var(--stream-video-bg);
 }
 
 /* Stream layout (.device-view, .video, .control-buttons-list) lives in
@@ -539,15 +613,81 @@ dialog.connect-modal .modal-body {
  * frame and gets clipped by the modal-body's `overflow: hidden`. */
 dialog.connect-modal .video-layer,
 dialog.connect-modal .touch-layer {
-    max-width: calc(95vw - 3.715rem);
-    max-height: calc(90vh - 2.5rem);
+    max-width: calc(95vw - var(--stream-toolbar-width));
+    /* 4rem, not 2.5rem: the cap must leave room for the modal header (about
+     * 2.6rem with its padding and one line of title) plus a little slack. At
+     * 2.5rem the canvas was ~8px taller than the body, so the bottom of the
+     * device screen — the Android navigation bar — was clipped. */
+    max-height: calc(90vh - 4rem);
+}
+
+dialog.connect-modal .connect-modal-error {
+    padding: 24px;
+    color: var(--status-danger);
+    font-family: var(--font-mono);
+    font-size: var(--text-md);
+    text-align: center;
+}
+
+dialog.connect-modal .connect-modal-error-actions {
+    display: flex;
+    justify-content: center;
+    padding: 0 24px 24px;
+}
+
+dialog.connect-modal .connect-modal-retry {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: var(--control-h-lg);
+    height: var(--control-h-lg);
+    padding: 0;
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+    background: var(--surface-1);
+    color: var(--text-primary);
+    cursor: pointer;
+}
+
+dialog.connect-modal .connect-modal-retry:hover {
+    border-color: var(--border-strong);
+    background: var(--surface-3);
+}
+
+dialog.connect-modal .connect-modal-retry > svg {
+    width: 18px;
+    height: 18px;
+    fill: currentColor;
+}
+
+/* ── Send text as key presses ── */
+dialog.send-text-modal .send-text-hint {
+    margin: 0 0 0.6rem;
+    font-size: 0.9em;
+    opacity: 0.75;
+}
+
+dialog.send-text-modal textarea.send-text-input {
+    box-sizing: border-box;
+    width: 100%;
+    min-height: 8rem;
+    resize: vertical;
+    padding: 0.5rem;
+    border: 1px solid var(--button-border-color, #444);
+    border-radius: 6px;
+    background: var(--stream-bg-color, #1a1a2e);
+    color: var(--text-color, #ddd);
+    font-family: var(--font-mono);
+    font-size: var(--font-size);
 }
 
 /* ── List files modal overrides ── */
 /* biome-ignore lint/style/noDescendingSpecificity: no background here; the earlier higher-specificity rule sets background only — disjoint properties, see the audit note at the top */
 dialog.list-files-modal .modal-frame {
-    width: clamp(500px, 70vw, 900px);
-    max-height: 85vh;
+    width: min(clamp(500px, 70vw, 900px), calc(100vw - 2 * var(--space-3)));
+    max-height: min(85vh, calc(100vh - 2 * var(--space-3)));
+    min-width: 320px;
+    min-height: 240px;
 }
 
 /* biome-ignore lint/style/noDescendingSpecificity: dialog.list-files-modal and dialog.modal.shell-modal are mutually exclusive — no element matches both */
@@ -567,12 +707,12 @@ dialog.list-files-modal .modal-body {
    modals (AdminConfirmModal etc.) stay narrow. */
 /* biome-ignore lint/style/noDescendingSpecificity: no background here; the earlier higher-specificity rule sets background only — disjoint properties, see the audit note at the top */
 dialog.settings-modal .modal-frame {
-    width: clamp(460px, 66vw, 820px);
+    width: min(clamp(460px, 66vw, 820px), calc(100vw - 2 * var(--space-3)));
     /* 95vh (not the base 80vh / prior 85vh): the App + Updates + Service
        sections together are tall enough that 85vh forced an inner scrollbar on
        smaller viewports. 95vh leaves a ~2.5% margin top/bottom so the frame
        doesn't kiss the screen edges; long sections still scroll inside. */
-    max-height: 95vh;
+    max-height: min(95vh, calc(100vh - 2 * var(--space-3)));
 }
 
 /*
@@ -599,16 +739,16 @@ dialog.settings-modal .settings-tab {
     padding: 0.5rem 0.9rem;
     font: inherit;
     font-size: 13px;
-    color: var(--text-color-light, #888);
+    color: var(--text-secondary);
     cursor: pointer;
 }
 
 dialog.settings-modal .settings-tab:hover {
-    color: var(--text-color, #ddd);
+    color: var(--text-primary);
 }
 
 dialog.settings-modal .settings-tab--active {
-    color: var(--text-color, #ddd);
+    color: var(--text-primary);
     border-bottom-color: var(--accent-color);
     font-weight: 600;
 }
@@ -791,7 +931,7 @@ dialog.settings-modal .settings-row:has(.settings-status-error) {
 
 dialog.settings-modal .settings-label {
     grid-column: labels;
-    color: var(--text-color-light, #888);
+    color: var(--text-secondary);
     font-size: 13px;
     /* Equal row heights across the whole modal — sets the visual rhythm.
        Long labels (status messages, descriptive notes) wrap within the
@@ -832,7 +972,7 @@ dialog.settings-modal .settings-control .settings-radio-label {
     display: flex;
     align-items: center;
     gap: 0.4rem;
-    color: var(--text-color, #ddd);
+    color: var(--text-primary);
     font-size: 13px;
     cursor: pointer;
     margin: 0;
@@ -877,10 +1017,10 @@ dialog.modal .settings-btn.settings-btn-ready:hover {
 
 dialog.settings-modal .settings-input {
     box-sizing: border-box;
-    background: var(--stream-bg-color, #1a1a2e);
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: var(--input-bg);
+    border: 1px solid var(--border-overlay);
     border-radius: 6px;
-    color: var(--text-color, #ddd);
+    color: var(--text-primary);
     padding: 4px 8px;
     width: 100%;
     max-width: 240px;
@@ -893,8 +1033,8 @@ dialog.settings-modal .settings-input:focus {
 }
 
 [data-theme="light"] dialog.settings-modal .settings-input {
-    background: #fff;
-    border-color: rgba(0, 0, 0, 0.15);
+    background: var(--input-bg);
+    border-color: var(--input-border);
 }
 
 /*
@@ -909,10 +1049,10 @@ dialog.settings-modal .settings-input:disabled {
 }
 
 dialog.modal .settings-btn {
-    border: 0.5px solid var(--text-color, #ddd);
+    border: 0.5px solid var(--text-primary);
     border-radius: 6px;
     background: transparent;
-    color: var(--text-color, #ddd);
+    color: var(--text-primary);
     padding: 6px 14px;
     cursor: pointer;
     font: inherit;
@@ -947,7 +1087,7 @@ dialog.settings-modal .settings-status {
        (.settings-status-error / -warning, layered on top, so they inherit this
        indent and style). */
     padding-left: 1.25rem;
-    color: var(--text-color-light, #888);
+    color: var(--text-secondary);
     font-size: 13px;
     min-height: 1em;
     font-style: italic;
@@ -1144,7 +1284,7 @@ dialog.settings-modal .settings-combo-list {
     list-style: none;
     max-height: 12rem;
     overflow-y: auto;
-    background: var(--stream-bg-color);
+    background: var(--input-bg);
     border: 1px solid var(--device-border-color);
     border-radius: 6px;
     box-shadow: var(--settings-popup-shadow);
@@ -1152,7 +1292,7 @@ dialog.settings-modal .settings-combo-list {
 
 /* The same white as the box it drops from (.settings-input's light override). */
 [data-theme="light"] dialog.settings-modal .settings-combo-list {
-    background: #fff;
+    background: var(--input-bg);
 }
 
 dialog.settings-modal .settings-combo-list[hidden] {
@@ -1198,7 +1338,7 @@ dialog.settings-modal .settings-pending-tag {
 dialog.settings-modal .settings-stub-note {
     margin: 0;
     padding-left: 1.25rem;
-    color: var(--text-color-light, #888);
+    color: var(--text-secondary);
     font-size: 13px;
     font-style: italic;
     font-weight: 400;
@@ -1237,4 +1377,151 @@ dialog.service-operation-modal .modal-body {
     to {
         transform: rotate(360deg);
     }
+}
+
+/* ── Keyboard focus rings ────────────────────────────────────────────
+ * The :focus rules above keep the border-only cue for mouse users; these
+ * higher-specificity :focus-visible rules give keyboard users the app's
+ * 2px accent ring on every control that opts out of the global outline. */
+dialog.modal .modal-controls select:focus-visible,
+dialog.modal .modal-controls input:not([type="checkbox"]):focus-visible,
+dialog.modal .modal-advanced select:focus-visible,
+dialog.modal .modal-advanced input:not([type="checkbox"]):focus-visible,
+dialog.settings-modal .settings-input:focus-visible,
+dialog.settings-modal .settings-tab:focus-visible,
+dialog.list-files-modal .list-files-filter input:focus-visible,
+dialog.modal .settings-btn:focus-visible,
+dialog.modal .modal-button:focus-visible,
+dialog.modal .connect-btn:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 2px;
+}
+
+/* ── Small-screen modal layout ───────────────────────────────────────
+ * The frame widths already clamp to the viewport via min(); these rules
+ * stack Settings rows, let the tab strip scroll horizontally, and drop the
+ * file browser's metadata columns so the name and actions keep their room. */
+@media (max-width: 560px) {
+    dialog.modal .modal-footer {
+        flex-wrap: wrap;
+    }
+
+    dialog.settings-modal .settings-tabs {
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        scrollbar-width: thin;
+    }
+
+    dialog.settings-modal .settings-tab {
+        flex: 0 0 auto;
+    }
+
+    dialog.settings-modal .settings-item {
+        grid-template-columns: 1fr;
+        gap: 0.15rem;
+    }
+
+    dialog.settings-modal .settings-label,
+    dialog.settings-modal .settings-control {
+        grid-column: 1 / -1;
+    }
+
+    dialog.settings-modal .settings-label {
+        min-height: 0;
+        padding-right: 0;
+    }
+
+    dialog.settings-modal .settings-control {
+        min-height: 0;
+    }
+
+    dialog.settings-modal .settings-input {
+        max-width: none;
+    }
+
+    dialog.settings-modal .settings-section-body {
+        grid-template-columns: 1fr;
+    }
+
+    dialog.settings-modal .settings-card {
+        padding: 4px 10px;
+    }
+
+    dialog.list-files-modal .list-files-header-size,
+    dialog.list-files-modal .list-files-header-date,
+    dialog.list-files-modal .list-files-row-size,
+    dialog.list-files-modal .list-files-row-date {
+        display: none;
+    }
+
+    dialog.list-files-modal .list-files-footer {
+        flex-wrap: wrap;
+    }
+}
+
+/* ── Docked pane (shell beside the stream) ──
+   A window that shares the stream dialog instead of opening a second modal.
+   It is shown with show() inside the stream's frame: two showModal() dialogs
+   would leave the lower one inert, so clicking the video would never reach it.
+   Because it lives in the stream dialog's top layer, it still paints above the
+   page, and both windows stay interactive. */
+dialog.modal.modal-hosted {
+    position: absolute;
+    inset: 0 0 0 auto;
+    width: clamp(340px, 34vw, 560px);
+    height: 100%;
+    max-width: none;
+    max-height: none;
+    margin: 0;
+    padding: 0;
+    border: none;
+    background: transparent;
+    overflow: hidden;
+    z-index: 6;
+}
+
+/* biome-ignore lint/style/noDescendingSpecificity: disjoint properties. The
+   higher-specificity nested-modal rules above set `background` only; this one
+   sets size/border, so no declaration is shadowed (same exemption as the base
+   `.modal-frame` rule at the top of this file). */
+dialog.modal.modal-hosted > .modal-frame {
+    width: 100%;
+    height: 100%;
+    max-width: none;
+    max-height: none;
+    min-width: 0;
+    min-height: 0;
+    border: none;
+    border-left: 1px solid var(--modal-divider);
+    border-radius: 0;
+    opacity: 1;
+    transform: none;
+    transition: none;
+}
+
+/* The pane is part of the stream window, so its top-left "window" chrome is
+   the host's; the header only needs the title and the close button. */
+dialog.modal.modal-hosted .modal-header {
+    cursor: default;
+}
+
+/* The video must not size itself to the full viewport: subtract the pane so
+   the frame can stay within the window instead of growing past it. */
+dialog.connect-modal.has-docked-pane .video-layer,
+dialog.connect-modal.has-docked-pane .touch-layer {
+    max-width: calc(100vw - var(--stream-toolbar-width, 0px) - var(--stream-pane-width, 0px));
+}
+
+/* The docked pane covers the right end of the stream header (the frame is
+   video + toolbar + pane wide, but the header spans all of it). Keep the
+   stream's own theme/close controls clear of the pane. */
+dialog.connect-modal.has-docked-pane > .modal-frame > .modal-header {
+    padding-right: calc(1rem + var(--stream-pane-width, 0px));
+}
+
+/* The stream window takes focus on click so keys go to the device (and away
+   from a docked terminal). A focus ring around the whole window would read as
+   a random blue border; the controls inside keep their own indicators. */
+dialog.modal:focus {
+    outline: none;
 }

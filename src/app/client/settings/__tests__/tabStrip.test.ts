@@ -1,7 +1,11 @@
 // @vitest-environment jsdom
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { TabStrip } from '../TabStrip';
+
+afterEach(() => {
+    document.body.innerHTML = '';
+});
 
 function makeTabs() {
     return [
@@ -86,5 +90,47 @@ describe('TabStrip', () => {
             (b) => b.getAttribute('aria-selected') === 'true',
         );
         expect(active.map((b) => b.textContent)).toEqual(['Beta']);
+    });
+
+    it('wires each tab to its panel and keeps one tab stop', () => {
+        const strip = new TabStrip(makeTabs());
+        const [a, b] = [...strip.getElement().querySelectorAll<HTMLButtonElement>('button')];
+        const panelA = strip.body('a')!;
+        const panelB = strip.body('b')!;
+
+        expect(a!.id).toBe('settings-tab-a');
+        expect(a!.getAttribute('aria-controls')).toBe(panelA.id);
+        expect(panelA.getAttribute('role')).toBe('tabpanel');
+        expect(panelA.getAttribute('aria-labelledby')).toBe(a!.id);
+        expect(a!.tabIndex).toBe(0);
+        expect(b!.tabIndex).toBe(-1);
+
+        strip.activate('b');
+        expect(a!.tabIndex).toBe(-1);
+        expect(b!.tabIndex).toBe(0);
+        expect(panelB.hidden).toBe(false);
+        expect(panelA.hidden).toBe(true);
+    });
+
+    it('moves between tabs with ArrowRight, ArrowLeft, Home and End', () => {
+        const strip = new TabStrip(makeTabs());
+        document.body.appendChild(strip.getElement());
+        const [a, b] = [...strip.getElement().querySelectorAll<HTMLButtonElement>('button')];
+
+        a!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+        expect(strip.activeId()).toBe('b');
+        expect(b!.getAttribute('aria-selected')).toBe('true');
+
+        b!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+        expect(strip.activeId()).toBe('a');
+
+        a!.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+        expect(strip.activeId()).toBe('b');
+
+        b!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+        expect(strip.activeId()).toBe('a');
+
+        a!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+        expect(strip.activeId()).toBe('b');
     });
 });
