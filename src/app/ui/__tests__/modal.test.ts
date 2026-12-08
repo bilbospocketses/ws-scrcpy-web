@@ -321,3 +321,43 @@ describe('Modal closes once', () => {
         expect(onClose).toHaveBeenCalledTimes(1);
     });
 });
+
+// Subclass that, like the stream viewer, forwards its keys to page-level
+// handlers instead of consuming them.
+class KeyForwardingModal extends Modal {
+    protected buildBody(container: HTMLElement): void {
+        container.textContent = 'stream';
+    }
+
+    protected override ownsKeyboard(): boolean {
+        return false;
+    }
+}
+
+describe('Modal keyboard ownership', () => {
+    it('stops keys typed into a dialog from reaching body-level handlers', () => {
+        const pageHandler = vi.fn();
+        document.body.addEventListener('keydown', pageHandler);
+        const modal = new TestModal({ title: 'shell' });
+        const inside = document.querySelector('dialog.modal .modal-body') as HTMLElement;
+
+        inside.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+
+        expect(pageHandler, 'the stream key handler must not see shell keys').not.toHaveBeenCalled();
+        document.body.removeEventListener('keydown', pageHandler);
+        modal.close();
+    });
+
+    it('lets the stream viewer forward its keys to page-level handlers', () => {
+        const pageHandler = vi.fn();
+        document.body.addEventListener('keydown', pageHandler);
+        const modal = new KeyForwardingModal({ title: 'stream' });
+        const inside = document.querySelector('dialog.modal .modal-body') as HTMLElement;
+
+        inside.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+
+        expect(pageHandler).toHaveBeenCalledTimes(1);
+        document.body.removeEventListener('keydown', pageHandler);
+        modal.close();
+    });
+});

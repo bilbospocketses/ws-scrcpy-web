@@ -157,6 +157,12 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         // Empty — content is built after super() completes
     }
 
+    // The file browser is a workspace window like the shell: long paths and
+    // large listings benefit from more room.
+    protected override isResizable(): boolean {
+        return true;
+    }
+
     protected override buildFooter(): HTMLElement | null {
         const footer = document.createElement('div');
         footer.className = 'list-files-footer';

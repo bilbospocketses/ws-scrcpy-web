@@ -48,8 +48,14 @@ export class ShellModal extends Modal {
             pathname?: string | undefined;
         },
         onClose?: () => void,
+        /** Docked beside a stream: shown non-modally inside the stream's frame. */
+        host?: HTMLElement,
     ) {
-        super({ title: deviceName, ...(onClose ? { onClose } : {}) });
+        super({
+            title: deviceName,
+            ...(onClose ? { onClose } : {}),
+            ...(host ? { host } : {}),
+        });
 
         // Add shell-modal class for sizing overrides
         this.dialog.classList.add('shell-modal');
@@ -57,12 +63,6 @@ export class ShellModal extends Modal {
         // Store instance fields after super()
         this.udid = udid;
         this.params = params;
-
-        // Insert resize warning between header and body
-        const warning = document.createElement('div');
-        warning.className = 'shell-warning';
-        warning.textContent = 'resizing the browser window after starting a session may cause display issues';
-        this.frameEl.insertBefore(warning, this.bodyEl);
 
         // Get the terminal container created by buildBody
         const terminalContainer = this.bodyEl.querySelector('.terminal-container') as HTMLElement;
@@ -75,6 +75,12 @@ export class ShellModal extends Modal {
         const terminalContainer = document.createElement('div');
         terminalContainer.className = 'terminal-container';
         container.appendChild(terminalContainer);
+    }
+
+    // The shell is a workspace window: the terminal refits itself when the
+    // frame is resized (its ResizeObserver sends the new rows/cols to the device).
+    protected override isResizable(): boolean {
+        return true;
     }
 
     protected override onEscapeKey(_event: Event): void {

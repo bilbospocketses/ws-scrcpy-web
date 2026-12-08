@@ -762,6 +762,13 @@ export class StreamClientScrcpy
         try {
             const { ShellModal } = await import('./ShellModal');
             if (!this.deviceView) return;
+            // Inside the stream window, dock the shell as a pane *in the same
+            // dialog*. A second modal would make the stream inert: clicks could
+            // not reach the video, which defeats keeping both open. Narrow
+            // screens have no room for a side-by-side pane, so they keep the
+            // standalone modal.
+            const frame = this.deviceView.closest('.modal-frame');
+            const host = frame instanceof HTMLElement && window.innerWidth >= 900 ? frame : undefined;
             this.shellModal = new ShellModal(
                 this.params.udid,
                 this.getDeviceName() || this.params.udid,
@@ -769,6 +776,7 @@ export class StreamClientScrcpy
                 () => {
                     this.shellModal = undefined;
                 },
+                host,
             );
         } finally {
             this.shellOpening = false;

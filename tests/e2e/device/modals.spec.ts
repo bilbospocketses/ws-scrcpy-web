@@ -200,9 +200,9 @@ test.describe('device modals (smoke §9.1, §9.2, §9.3)', () => {
 
             const modal = page.locator('dialog.shell-modal[open]');
             await expect(modal).toBeVisible();
-            await expect(modal.locator('.shell-warning')).toHaveText(
-                'resizing the browser window after starting a session may cause display issues',
-            );
+            // The shell is a resizable window: the grip is its affordance, and
+            // the terminal refits itself (and tells the device) on every resize.
+            await expect(modal.locator('.modal-resize-handle')).toBeVisible();
             await expect(modal.locator('.terminal-container .xterm')).toBeVisible();
 
             // An open dialog is not a running session: ShellModal starts the shell

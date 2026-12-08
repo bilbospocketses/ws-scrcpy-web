@@ -15,6 +15,7 @@ export class ConnectModal extends Modal {
     private readonly deviceKind?: 'phone' | 'tablet' | 'tv' | undefined;
     private fitObserver?: ResizeObserver | undefined;
     private findStreamObserver?: MutationObserver | undefined;
+    private paneObserver?: MutationObserver | undefined;
 
     constructor(
         params: ParamsStreamScrcpy,
@@ -29,6 +30,21 @@ export class ConnectModal extends Modal {
         // Which device this stream is, for a stream link entered again while it is open (#995).
         this.dialog.dataset['udid'] = params.udid;
 
+        // A docked shell keeps focus on xterm's hidden textarea, and its dialog
+        // stops keys from reaching the page. Clicking the stream (video or HUD)
+        // must hand the keyboard back, or typing would still go to the shell.
+        this.dialog.addEventListener('pointerdown', (event) => {
+            const target = event.target;
+            if (!(target instanceof Element) || target.closest('dialog.modal-hosted')) {
+                return;
+            }
+            const active = document.activeElement;
+            if (active instanceof HTMLElement && active.closest('dialog.modal-hosted')) {
+                active.blur();
+            }
+            this.dialog.focus({ preventScroll: true });
+        });
+
         this.params = params;
         this.player = player;
         this.fitToScreen = fitToScreen;
@@ -36,6 +52,12 @@ export class ConnectModal extends Modal {
         this.deviceLabel = deviceLabel;
         this.deviceKind = deviceKind;
         this.start();
+    }
+
+    // The stream viewer is the one dialog that does not consume its own keys:
+    // they are forwarded to the device by the stream's keyboard handlers.
+    protected override ownsKeyboard(): boolean {
+        return false;
     }
 
     private start(): void {
@@ -90,15 +112,36 @@ export class ConnectModal extends Modal {
      * the video and shrink it repeatedly.
      */
     private watchStreamWidth(): void {
+        // Windows docked beside the stream (the shell pane) are children of the
+        // frame, not of the body, so the frame must grow by their width too.
+        const dockedPanes = (): HTMLElement[] =>
+            Array.from(this.frameEl.querySelectorAll<HTMLElement>('dialog.modal-hosted[open]'));
+
         const apply = (): void => {
-            const frame = this.dialog.querySelector('.modal-frame') as HTMLElement | null;
             const canvas = this.bodyEl.querySelector('canvas.video-layer') as HTMLCanvasElement | null;
             const toolbar = this.bodyEl.querySelector('.control-buttons-list') as HTMLElement | null;
-            if (!frame || !canvas || !toolbar) return;
-            const width = canvas.clientWidth + toolbar.clientWidth;
+            if (!canvas || !toolbar) return;
+            const paneWidth = dockedPanes().reduce((total, pane) => total + pane.offsetWidth, 0);
+            this.dialog.classList.toggle('has-docked-pane', paneWidth > 0);
+            this.dialog.style.setProperty('--stream-pane-width', `${paneWidth}px`);
+            const width = canvas.clientWidth + toolbar.clientWidth + paneWidth;
             if (width > 0) {
-                frame.style.width = `${width}px`;
+                this.frameEl.style.width = `${width}px`;
             }
+        };
+
+        const observe = (): void => {
+            this.fitObserver?.disconnect();
+            this.fitObserver = undefined;
+            const canvas = this.bodyEl.querySelector('canvas.video-layer') as HTMLCanvasElement | null;
+            if (canvas && typeof ResizeObserver !== 'undefined') {
+                this.fitObserver = new ResizeObserver(apply);
+                this.fitObserver.observe(canvas);
+                const toolbar = this.bodyEl.querySelector('.control-buttons-list');
+                if (toolbar) this.fitObserver.observe(toolbar);
+                for (const pane of dockedPanes()) this.fitObserver.observe(pane);
+            }
+            apply();
         };
 
         apply();
@@ -108,12 +151,12 @@ export class ConnectModal extends Modal {
             if (!canvas) return;
             this.findStreamObserver?.disconnect();
             this.findStreamObserver = undefined;
-            apply();
-            if (typeof ResizeObserver === 'undefined') return;
-            this.fitObserver = new ResizeObserver(apply);
-            this.fitObserver.observe(canvas);
-            const toolbar = this.bodyEl.querySelector('.control-buttons-list');
-            if (toolbar) this.fitObserver.observe(toolbar);
+            observe();
+            // Panes are opened and closed long after the stream starts: a
+            // direct-children observer catches both, without watching the
+            // terminal's own output churn.
+            this.paneObserver = new MutationObserver(() => observe());
+            this.paneObserver.observe(this.frameEl, { childList: true });
         });
         this.findStreamObserver.observe(this.bodyEl, { childList: true, subtree: true });
     }
@@ -172,6 +215,8 @@ export class ConnectModal extends Modal {
     protected override onBeforeClose(): void {
         this.findStreamObserver?.disconnect();
         this.findStreamObserver = undefined;
+        this.paneObserver?.disconnect();
+        this.paneObserver = undefined;
         this.fitObserver?.disconnect();
         this.fitObserver = undefined;
         this.handle?.stop();
