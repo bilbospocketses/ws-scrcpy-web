@@ -52,6 +52,23 @@ describe('serializeOptions — scid + base fields still work', () => {
     });
 });
 
+describe('serializeOptions — stay_awake', () => {
+    it('omits stay_awake at its desktop-scrcpy default (false)', () => {
+        const args = serializeOptions({ scid: 's', stayAwake: false });
+        expect(args.some((a) => a.startsWith('stay_awake'))).toBe(false);
+        expect(args).toEqual(['scid=s']);
+    });
+
+    it('emits stay_awake=true when the dialog enables it', () => {
+        expect(serializeOptions({ scid: 's', stayAwake: true })).toContain('stay_awake=true');
+    });
+
+    it('shows the opt-in in the effective-config log', () => {
+        expect(describeEffectiveOptions({ scid: 's', stayAwake: true })).toContain('stay_awake=true*');
+        expect(describeEffectiveOptions({ scid: 's' })).toContain('stay_awake=false');
+    });
+});
+
 // #703: the effective-configuration line. `serializeOptions` deliberately omits
 // anything left at its default, which is right for the argument list and wrong
 // for a log meant to answer "do our settings differ from desktop scrcpy?" —

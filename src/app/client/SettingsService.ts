@@ -52,6 +52,12 @@ async function deviceRequest(key: string, init?: RequestInit): Promise<Response>
 export interface StoredVideo {
     settings?: Record<string, unknown> | undefined; // raw VideoSettings JSON
     fit?: boolean | undefined;
+    /**
+     * Keep the device awake while on USB power for the stream. Opt-in, like
+     * scrcpy's `--stay-awake`; saved with the rest of the config-stream
+     * settings so the card's connect button honors it too.
+     */
+    stayAwake?: boolean | undefined;
 }
 
 // Scope 'audio' is typed as Record<string,unknown> at the service boundary to
@@ -191,13 +197,23 @@ export class SettingsService {
      * PATCH. Cache update is unconditional so a subsequent sync read reflects the
      * write even if the network is slow/offline. PATCH errors are logged, never
      * thrown (callers are sync/void).
+     *
+     * Merged with the current value rather than replacing it: BasePlayer writes
+     * settings + fit during a session and the dialog writes stay-awake too. The
+     * server replaces the whole scope value on PATCH, so replacing client-side
+     * would drop whichever fields the caller did not pass.
      */
     setDeviceVideo(udid: string, video: StoredVideo): void {
         const key = this.keyFor(udid);
         const cur = this.deviceCache.get(key) ?? {};
-        cur['video'] = video;
+        const previous = (cur['video'] as StoredVideo | undefined) ?? {};
+        const merged: StoredVideo = { ...previous };
+        if (video.settings !== undefined) merged.settings = video.settings;
+        if (video.fit !== undefined) merged.fit = video.fit;
+        if (video.stayAwake !== undefined) merged.stayAwake = video.stayAwake;
+        cur['video'] = merged;
         this.deviceCache.set(key, cur);
-        void this.sendDevicePatch(key, { video }).catch((e) =>
+        void this.sendDevicePatch(key, { video: merged }).catch((e) =>
             console.error('[SettingsService] setDeviceVideo PATCH failed', e),
         );
     }
