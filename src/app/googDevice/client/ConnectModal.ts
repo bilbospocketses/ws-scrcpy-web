@@ -46,6 +46,7 @@ export class ConnectModal extends Modal {
             audio: params.audioEnabled,
             audioSource: params.audioSource,
             audioCodec: params.audioCodec as 'opus' | 'aac' | 'flac' | 'raw' | undefined,
+            stayAwake: params.stayAwake,
             keyboard: true,
             deviceKind,
             onDisconnect: () => this.close(),

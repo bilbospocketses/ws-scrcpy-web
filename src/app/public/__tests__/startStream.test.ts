@@ -179,4 +179,18 @@ describe('startStream', () => {
         const args = (StreamClientScrcpy.start as ReturnType<typeof vi.fn>).mock.calls[0]!;
         expect(args[0].audioCodec).toBe('aac');
     });
+
+    it('propagates stayAwake only when enabled', async () => {
+        const { StreamClientScrcpy } = await import('../../googDevice/client/StreamClientScrcpy');
+        startStream(container, 'abc123', { stayAwake: true });
+        let args = (StreamClientScrcpy.start as ReturnType<typeof vi.fn>).mock.calls[0]!;
+        expect(args[0].stayAwake).toBe(true);
+
+        const other = document.createElement('div');
+        document.body.appendChild(other);
+        startStream(other, 'abc123');
+        args = (StreamClientScrcpy.start as ReturnType<typeof vi.fn>).mock.calls[1]!;
+        expect(args[0].stayAwake).toBeUndefined();
+        other.remove();
+    });
 });

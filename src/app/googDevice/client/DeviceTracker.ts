@@ -474,6 +474,13 @@ export class DeviceTracker extends BaseDeviceTracker<GoogDeviceDescriptor, never
             // audioCodec left unset → server uses scrcpy's opus default
         }
 
+        // Apply the saved stay-awake choice too; the direct connect button
+        // bypasses the dialog that owns the checkbox.
+        const storedVideo = settingsService.getDeviceVideo(device.udid);
+        if (storedVideo?.stayAwake === true) {
+            params.stayAwake = true;
+        }
+
         // Get device label from the card
         const nameEl = link.closest('.device')?.querySelector('.device-name-text');
         const label = nameEl?.textContent || device['ro.product.model'] || device.udid;

@@ -59,6 +59,21 @@ describe('scrcpyOptionsFromQuery — audioSource param', () => {
     });
 });
 
+describe('scrcpyOptionsFromQuery — stayAwake param', () => {
+    it('defaults stayAwake to false, like desktop scrcpy', () => {
+        expect(scrcpyOptionsFromQuery(qp({}), 's').stayAwake).toBe(false);
+    });
+
+    it('sets stayAwake=true when the query asks for it', () => {
+        expect(scrcpyOptionsFromQuery(qp({ stayAwake: 'true' }), 's').stayAwake).toBe(true);
+    });
+
+    it('treats any other value as false', () => {
+        expect(scrcpyOptionsFromQuery(qp({ stayAwake: 'yes' }), 's').stayAwake).toBe(false);
+        expect(scrcpyOptionsFromQuery(qp({ stayAwake: 'false' }), 's').stayAwake).toBe(false);
+    });
+});
+
 describe('scrcpyOptionsFromQuery — other params carry over', () => {
     it('attaches the scid', () => {
         const opts = scrcpyOptionsFromQuery(qp({}), 'abc123');

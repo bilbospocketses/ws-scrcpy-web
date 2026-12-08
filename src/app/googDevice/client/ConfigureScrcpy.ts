@@ -48,6 +48,7 @@ export class ConfigureScrcpy extends Modal {
     private displayInfo?: DisplayInfo;
     private connectButton?: HTMLButtonElement;
     private fitToScreenCheckbox?: HTMLInputElement;
+    private stayAwakeCheckbox?: HTMLInputElement;
     private saveSettingsButton?: HTMLButtonElement;
     private displayIdSelectElement?: HTMLSelectElement;
     private encoderSelectElement?: HTMLSelectElement;
@@ -350,14 +351,22 @@ export class ConfigureScrcpy extends Modal {
             const storedOrPreferred = player.loadVideoSettings(this.udid, this.displayInfo);
             const fitToScreen = player.getFitToScreenStatus(this.udid, this.displayInfo);
             this.fillInputsFromVideoSettings(storedOrPreferred, fitToScreen);
+            this.applyStayAwakeFromStorage();
             return;
         }
         // No player registered. On an insecure origin that is not a transient
         // state — the browser withheld the decoder — and the modal used to sit
         // there with empty video inputs and a connect button that did nothing.
+        this.applyStayAwakeFromStorage();
         const notice = insecureOriginNotice(window);
         if (notice) {
             this.setStatus(notice, 'error');
+        }
+    }
+
+    private applyStayAwakeFromStorage(): void {
+        if (this.stayAwakeCheckbox) {
+            this.stayAwakeCheckbox.checked = settingsService.getDeviceVideo(this.udid)?.stayAwake === true;
         }
     }
 
@@ -721,6 +730,19 @@ export class ConfigureScrcpy extends Modal {
         });
         advancedSection.appendChild(fitCheckbox);
 
+        // Keep the device awake while it is on USB power. Off by default, like
+        // desktop scrcpy's --stay-awake.
+        const stayAwakeLabel = document.createElement('label');
+        stayAwakeLabel.textContent = 'stay awake';
+        stayAwakeLabel.classList.add('label');
+        stayAwakeLabel.title = 'Keep the device awake while it is on USB power for this stream';
+        advancedSection.appendChild(stayAwakeLabel);
+        const stayAwakeCheckbox = (this.stayAwakeCheckbox = document.createElement('input'));
+        stayAwakeCheckbox.type = 'checkbox';
+        stayAwakeCheckbox.id = stayAwakeLabel.htmlFor = `stayAwake_${this.escapedUdid}`;
+        stayAwakeCheckbox.checked = settingsService.getDeviceVideo(this.udid)?.stayAwake === true;
+        advancedSection.appendChild(stayAwakeCheckbox);
+
         // Max width / Max height
         this.appendBasicInput(advancedSection, { label: 'max width', id: 'maxWidth' });
         this.appendBasicInput(advancedSection, { label: 'max height', id: 'maxHeight' });
@@ -788,10 +810,15 @@ export class ConfigureScrcpy extends Modal {
 
     private saveSettings = (): void => {
         const videoSettings = this.buildVideoSettings();
-        const player = this.getPlayer();
-        if (videoSettings && player) {
-            const fitToScreen = this.getFitToScreenValue();
-            player.saveVideoSettings(this.udid, videoSettings, fitToScreen, this.displayInfo);
+        if (videoSettings) {
+            // One write keeps settings, fit and stay-awake together. The server
+            // replaces the whole scope on PATCH, so separate writes could drop
+            // whichever field landed first.
+            settingsService.setDeviceVideo(this.udid, {
+                settings: JSON.parse(JSON.stringify(videoSettings)) as Record<string, unknown>,
+                fit: this.getFitToScreenValue(),
+                stayAwake: this.stayAwakeCheckbox?.checked ?? false,
+            });
         }
         // Persist the audio group (enable / source / codec) alongside video.
         // ConnectModal.connect-button flow loads these on click via AudioSettingsStore.
@@ -836,6 +863,7 @@ export class ConfigureScrcpy extends Modal {
         const audioSource =
             (this.audioSourceSelect?.value as AudioSource | undefined) ?? defaultAudioSourceForSdk(this.sdkInt);
         const encoderName = this.encoderSelectElement?.value || undefined;
+        const stayAwake = this.stayAwakeCheckbox?.checked ?? false;
 
         // Get the device label from the modal header before closing (close() removes dialog from DOM)
         const titleEl = this.dialog.querySelector('.modal-title');
@@ -857,6 +885,7 @@ export class ConfigureScrcpy extends Modal {
             audioEnabled,
             audioSource,
             encoderName,
+            stayAwake,
         };
         const { ConnectModal } = await import('./ConnectModal');
         const deviceKind = this.tracker.getDescriptorByUdid(this.udid)?.deviceKind;
