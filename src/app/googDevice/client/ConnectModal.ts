@@ -13,6 +13,8 @@ export class ConnectModal extends Modal {
     private readonly videoSettings: VideoSettings;
     private readonly deviceLabel: string;
     private readonly deviceKind?: 'phone' | 'tablet' | 'tv' | undefined;
+    private fitObserver?: ResizeObserver | undefined;
+    private findStreamObserver?: MutationObserver | undefined;
 
     constructor(
         params: ParamsStreamScrcpy,
@@ -70,6 +72,49 @@ export class ConnectModal extends Modal {
                 this.showError(err);
             },
         });
+
+        this.watchStreamWidth();
+    }
+
+    /**
+     * The connect frame is `width: fit-content`, so a header minimum (title +
+     * theme/close controls) can make it wider than the video + toolbar. The
+     * extra width is the body's black background: a black bar to the right of
+     * the mirror. The CSS `contain` fix handles browsers that support it; this
+     * measures the real stream width after layout and pins the frame to it, so
+     * short windows and long labels behave the same everywhere.
+     *
+     * clientWidth, not getBoundingClientRect(): the modal's entry transform
+     * scales the rect for 200ms, which would otherwise pin the frame to 96% of
+     * the video and shrink it repeatedly.
+     */
+    private watchStreamWidth(): void {
+        const apply = (): void => {
+            const frame = this.dialog.querySelector('.modal-frame') as HTMLElement | null;
+            const canvas = this.bodyEl.querySelector('canvas.video-layer') as HTMLCanvasElement | null;
+            const toolbar = this.bodyEl.querySelector('.control-buttons-list') as HTMLElement | null;
+            if (!frame || !canvas || !toolbar) return;
+            const width = canvas.clientWidth + toolbar.clientWidth;
+            if (width > 0) {
+                frame.style.width = `${width}px`;
+            }
+        };
+
+        apply();
+        if (typeof MutationObserver === 'undefined') return;
+        this.findStreamObserver = new MutationObserver(() => {
+            const canvas = this.bodyEl.querySelector('canvas.video-layer');
+            if (!canvas) return;
+            this.findStreamObserver?.disconnect();
+            this.findStreamObserver = undefined;
+            apply();
+            if (typeof ResizeObserver === 'undefined') return;
+            this.fitObserver = new ResizeObserver(apply);
+            this.fitObserver.observe(canvas);
+            const toolbar = this.bodyEl.querySelector('.control-buttons-list');
+            if (toolbar) this.fitObserver.observe(toolbar);
+        });
+        this.findStreamObserver.observe(this.bodyEl, { childList: true, subtree: true });
     }
 
     private showError(err: Error): void {
@@ -124,6 +169,10 @@ export class ConnectModal extends Modal {
     }
 
     protected override onBeforeClose(): void {
+        this.findStreamObserver?.disconnect();
+        this.findStreamObserver = undefined;
+        this.fitObserver?.disconnect();
+        this.fitObserver = undefined;
         this.handle?.stop();
         this.handle = undefined;
     }
