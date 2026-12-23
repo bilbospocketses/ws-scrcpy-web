@@ -236,6 +236,51 @@ describe('SettingsService.setDeviceVideo()', () => {
         expect(consoleSpy).toHaveBeenCalled();
         consoleSpy.mockRestore();
     });
+
+    it('keeps a previously saved codec when BasePlayer writes settings + fit', async () => {
+        const svc = new SettingsService();
+        const patchBodies: string[] = [];
+        vi.stubGlobal(
+            'fetch',
+            vi.fn((_url: string, init?: RequestInit) => {
+                if (init?.method === 'PATCH') patchBodies.push(init.body as string);
+                return Promise.resolve(
+                    makeOkResponse({ video: { codec: 'vp9', settings: { bitrate: 1 }, fit: true } }),
+                );
+            }),
+        );
+
+        await svc.hydrateDevice('udid-codec');
+
+        // What BasePlayer.putVideoSettingsToStorage sends: no codec field.
+        svc.setDeviceVideo('udid-codec', { settings: { bitrate: 2 }, fit: false });
+
+        expect(svc.getDeviceVideo('udid-codec')).toEqual({
+            codec: 'vp9',
+            settings: { bitrate: 2 },
+            fit: false,
+        });
+        await new Promise((r) => setTimeout(r, 0));
+        const body = JSON.parse(patchBodies[0]!) as Record<string, unknown>;
+        expect(body).toMatchObject({ video: { codec: 'vp9', settings: { bitrate: 2 }, fit: false } });
+    });
+
+    it('a codec-only write keeps the stored settings and fit', async () => {
+        const svc = new SettingsService();
+        vi.stubGlobal(
+            'fetch',
+            makeFetchStub(() => makeOkResponse({ video: { settings: { bitrate: 7 }, fit: true } })),
+        );
+
+        await svc.hydrateDevice('udid-codec-2');
+        svc.setDeviceVideo('udid-codec-2', { codec: 'h265' });
+
+        expect(svc.getDeviceVideo('udid-codec-2')).toEqual({
+            settings: { bitrate: 7 },
+            fit: true,
+            codec: 'h265',
+        });
+    });
 });
 
 describe('SettingsService.setDeviceAudio()', () => {

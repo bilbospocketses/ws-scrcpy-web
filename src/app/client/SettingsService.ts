@@ -52,6 +52,13 @@ async function deviceRequest(key: string, init?: RequestInit): Promise<Response>
 export interface StoredVideo {
     settings?: Record<string, unknown> | undefined; // raw VideoSettings JSON
     fit?: boolean | undefined;
+    /**
+     * The explicitly chosen video codec (h264/h265/av1/vp8/vp9). Kept beside
+     * `settings` because VideoSettings has no codec field of its own, so
+     * without it a saved vp8/vp9 choice was lost and the next dialog reset to
+     * the first available codec.
+     */
+    codec?: string | undefined;
 }
 
 // Scope 'audio' is typed as Record<string,unknown> at the service boundary to
@@ -191,13 +198,25 @@ export class SettingsService {
      * PATCH. Cache update is unconditional so a subsequent sync read reflects the
      * write even if the network is slow/offline. PATCH errors are logged, never
      * thrown (callers are sync/void).
+     *
+     * The stored object is merged with the current one rather than replaced:
+     * both BasePlayer (settings + fit) and ConfigureScrcpy (settings + fit +
+     * codec) write this scope, and the server replaces the whole scope value on
+     * PATCH. Replacing client-side would drop whichever fields the caller did
+     * not pass — which is how saving video settings used to lose the codec.
+     * Undefined fields are ignored so a partial write cannot erase a value.
      */
     setDeviceVideo(udid: string, video: StoredVideo): void {
         const key = this.keyFor(udid);
         const cur = this.deviceCache.get(key) ?? {};
-        cur['video'] = video;
+        const previous = (cur['video'] as StoredVideo | undefined) ?? {};
+        const merged: StoredVideo = { ...previous };
+        if (video.settings !== undefined) merged.settings = video.settings;
+        if (video.fit !== undefined) merged.fit = video.fit;
+        if (video.codec !== undefined) merged.codec = video.codec;
+        cur['video'] = merged;
         this.deviceCache.set(key, cur);
-        void this.sendDevicePatch(key, { video }).catch((e) =>
+        void this.sendDevicePatch(key, { video: merged }).catch((e) =>
             console.error('[SettingsService] setDeviceVideo PATCH failed', e),
         );
     }
