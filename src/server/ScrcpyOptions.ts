@@ -10,6 +10,8 @@ export interface ScrcpyOptions {
     maxFps?: number;
     audio?: boolean;
     control?: boolean;
+    /** Keep the device awake while it is on USB power for the session. */
+    stayAwake?: boolean;
     displayId?: number;
     sendDeviceMeta?: boolean;
     sendCodecMeta?: boolean;
@@ -35,6 +37,7 @@ const DEFAULTS: Omit<Required<ScrcpyOptions>, 'scid' | 'videoEncoder' | 'videoCo
     maxFps: 0,
     audio: true,
     control: true,
+    stayAwake: false,
     displayId: 0,
     sendDeviceMeta: true,
     sendCodecMeta: true,

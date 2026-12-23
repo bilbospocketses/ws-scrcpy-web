@@ -45,6 +45,7 @@ import { HttpServer } from './services/HttpServer';
 import type { Service, ServiceClass } from './services/Service';
 import { WebSocketServer } from './services/WebSocketServer';
 import { runGracefulShutdown } from './shutdownHelpers';
+import { restoreAllSavedStayAwake } from './stayAwake';
 import { getCertService } from './tls/createCertService';
 import { UpdateService } from './UpdateService';
 import { forceBlockingStdio } from './util/forceBlockingStdio';
@@ -227,6 +228,10 @@ if (__ssArgs) {
         try {
             await adbDaemon.ensureReady();
             log.info('daemon pre-warmed at startup');
+            const restored = await restoreAllSavedStayAwake(config.db.appSettings, scanAdb);
+            if (restored > 0) {
+                log.info(`restored stay-awake on ${restored} device(s) after an unclean stop`);
+            }
         } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             log.warn(`startup pre-warm failed: ${msg}; scan-time defense will retry`);
