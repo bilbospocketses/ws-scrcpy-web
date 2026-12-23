@@ -508,6 +508,10 @@ export abstract class BasePlayer extends TypedEmitter<PlayerEvents> {
         if (this.videoSettings.bitrate) {
             newStats.push(`Bitrate:     ${Util.prettyBytes(this.videoSettings.bitrate)}/s`);
         }
+        const latency = this.getLatencyMs();
+        if (latency !== undefined) {
+            newStats.push(`Latency:     ${latency.toFixed(0)} ms`);
+        }
         // Per-frame stats
         if (this.perSecondQualityStats && this.momentumQualityStats) {
             const { decodedFrames, droppedFrames, inputBytes, inputFrames } = this.momentumQualityStats;
@@ -582,6 +586,14 @@ export abstract class BasePlayer extends TypedEmitter<PlayerEvents> {
 
     public getShowQualityStats(): boolean {
         return this.showQualityStats;
+    }
+
+    /**
+     * Client-side decode latency in milliseconds, when the player can measure
+     * it. The base player cannot; WebCodecsPlayer overrides this.
+     */
+    public getLatencyMs(): number | undefined {
+        return undefined;
     }
 
     public setSessionInfo(videoCodec: string, audioCodec: string, encoder?: string): void {

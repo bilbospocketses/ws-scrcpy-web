@@ -87,6 +87,33 @@ describe('manual-add port default', () => {
         expect(fetchMock).not.toHaveBeenCalled();
     });
 
+    it('refuses a non-numeric port before reaching the server', async () => {
+        const panel = new NetworkDiscoveryPanel();
+        innards(panel).toggleManualForm(true);
+        input(panel, 'discovery-manual-address').value = '192.168.86.50';
+        input(panel, 'discovery-manual-port').value = 'abc';
+
+        await innards(panel).manualConnect();
+
+        expect(manualResult(panel).textContent).toMatch(/whole number between 1 and 65535/i);
+        expect(manualResult(panel).classList.contains('error')).toBe(true);
+        expect(input(panel, 'discovery-manual-port').getAttribute('aria-invalid')).toBe('true');
+        expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('refuses an address that already includes a port', async () => {
+        const panel = new NetworkDiscoveryPanel();
+        innards(panel).toggleManualForm(true);
+        input(panel, 'discovery-manual-address').value = '192.168.86.50:5555';
+
+        await innards(panel).manualConnect();
+
+        expect(manualResult(panel).textContent).toMatch(/without a port/i);
+        expect(manualResult(panel).classList.contains('error')).toBe(true);
+        expect(input(panel, 'discovery-manual-address').getAttribute('aria-invalid')).toBe('true');
+        expect(fetchMock).not.toHaveBeenCalled();
+    });
+
     it('still defaults a blank port to 5555 on the ordinary path', async () => {
         const panel = new NetworkDiscoveryPanel();
         innards(panel).toggleManualForm(true);

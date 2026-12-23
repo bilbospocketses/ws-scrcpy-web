@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { openSettings } from './support/auth';
 import { gotoHome } from './support/consent';
 import {
     cssVar,
@@ -243,6 +244,49 @@ test.describe('accessibility and theming', () => {
         // alone (a login page, for instance). The embed page must be its own
         // document, not the shell served under another path.
         expect(html).not.toBe(await shellRes.text());
+    });
+
+    test('16.7 the Settings dialog is named and its tabs support arrow navigation', async ({ page }) => {
+        await gotoHome(page);
+        await waitForThemeSettled(page);
+        const settings = await openSettings(page);
+
+        const labelledBy = await settings.getAttribute('aria-labelledby');
+        expect(labelledBy, 'the dialog must be named by its title').toBeTruthy();
+        await expect(settings.locator(`#${labelledBy}`)).toHaveCount(1);
+
+        const tabs = settings.getByRole('tab');
+        const first = tabs.first();
+        const second = tabs.nth(1);
+        await expect(first).toHaveAttribute('aria-selected', 'true');
+        await expect(first).toHaveAttribute('tabindex', '0');
+        await expect(second).toHaveAttribute('tabindex', '-1');
+
+        await first.focus();
+        await page.keyboard.press('ArrowRight');
+        await expect(second).toHaveAttribute('aria-selected', 'true');
+        await expect(second).toHaveAttribute('tabindex', '0');
+        await expect(first).toHaveAttribute('tabindex', '-1');
+
+        const controls = await second.getAttribute('aria-controls');
+        expect(controls, 'the active tab must name its panel').toBeTruthy();
+        await expect(settings.locator(`#${controls}`)).toBeVisible();
+
+        await settings.getByRole('button', { name: 'Close', exact: true }).click();
+    });
+
+    test('16.8 embed status is a live region and both documents opt into safe-area viewports', async ({ request }) => {
+        const [embedRes, shellRes] = await Promise.all([request.get('/embed.html'), request.get('/')]);
+        expect(embedRes.ok()).toBe(true);
+        expect(shellRes.ok()).toBe(true);
+        const embed = await embedRes.text();
+        const shell = await shellRes.text();
+
+        for (const html of [embed, shell]) {
+            expect(html).toMatch(/<meta[^>]*name="viewport"[^>]*viewport-fit=cover/i);
+        }
+        expect(embed).toMatch(/<div[^>]*id="status"[^>]*role="status"/i);
+        expect(embed).toMatch(/<div[^>]*id="status"[^>]*aria-live="polite"/i);
     });
 
     for (const scheme of ['dark', 'light'] as const) {

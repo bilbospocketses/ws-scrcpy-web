@@ -1,13 +1,16 @@
 import { CommandControlMessage } from '../../controlMessage/CommandControlMessage';
 import { KeyCodeControlMessage } from '../../controlMessage/KeyCodeControlMessage';
+import { TextControlMessage } from '../../controlMessage/TextControlMessage';
 import type { BasePlayer } from '../../player/BasePlayer';
-import { ToolBox } from '../../toolbox/ToolBox';
+import { ToolBox, type ToolBoxGroup } from '../../toolbox/ToolBox';
 import { ToolBoxButton } from '../../toolbox/ToolBoxButton';
 import { ToolBoxCheckbox } from '../../toolbox/ToolBoxCheckbox';
 import type { ToolBoxElement } from '../../toolbox/ToolBoxElement';
 import SvgImage from '../../ui/SvgImage';
 import KeyEvent from '../android/KeyEvent';
+import { SendTextModal } from '../client/SendTextModal';
 import type { StreamClientScrcpy } from '../client/StreamClientScrcpy';
+import { captureFullResolutionScreenshot } from './fullResScreenshot';
 
 const BUTTONS = [
     {
@@ -43,7 +46,7 @@ const BUTTONS = [
 ];
 
 export class GoogToolBox extends ToolBox {
-    protected constructor(list: ToolBoxElement<any>[]) {
+    protected constructor(list: ToolBoxElement<any>[] | ToolBoxGroup[]) {
         super(list);
     }
 
@@ -52,9 +55,9 @@ export class GoogToolBox extends ToolBox {
         player: BasePlayer,
         client: StreamClientScrcpy,
         deviceKind?: 'phone' | 'tablet' | 'tv',
+        showDeviceTools = false,
     ): GoogToolBox {
         const playerName = player.getName();
-        const list = BUTTONS.slice();
         const handler = <K extends keyof HTMLElementEventMap, T extends HTMLElement>(
             type: K,
             element: ToolBoxElement<T>,
@@ -67,7 +70,8 @@ export class GoogToolBox extends ToolBox {
             const event = new KeyCodeControlMessage(action, code, 0, 0);
             client.sendMessage(event);
         };
-        const elements: ToolBoxElement<any>[] = list.map((item) => {
+
+        const navigation: ToolBoxElement<any>[] = BUTTONS.map((item) => {
             const button = new ToolBoxButton(item.title, item.icon, {
                 code: item.code,
             });
@@ -75,13 +79,7 @@ export class GoogToolBox extends ToolBox {
             button.addEventListener('mouseup', handler);
             return button;
         });
-        if (player.supportsScreenshot) {
-            const screenshot = new ToolBoxButton('Take screenshot', SvgImage.Icon.CAMERA);
-            screenshot.addEventListener('click', () => {
-                player.createScreenshot(client.getDeviceName());
-            });
-            elements.push(screenshot);
-        }
+        const input: ToolBoxElement<any>[] = [];
 
         const keyboard = new ToolBoxCheckbox(
             'Capture keyboard',
@@ -93,7 +91,7 @@ export class GoogToolBox extends ToolBox {
             const element = el.getElement();
             client.setHandleKeyboardEvents(element.checked);
         });
-        elements.push(keyboard);
+        input.push(keyboard);
 
         const uhid = new ToolBoxCheckbox(
             'UHID Input (keyboard + mouse)',
@@ -104,17 +102,7 @@ export class GoogToolBox extends ToolBox {
             const element = el.getElement();
             client.toggleUhid(element.checked);
         });
-        elements.push(uhid);
-
-        const stats = new ToolBoxCheckbox(
-            'Display quality stats',
-            SvgImage.Icon.BAR_CHART,
-            `quality_stats_${udid}_${playerName}`,
-        );
-        stats.addEventListener('click', (_, el) => {
-            player.setShowQualityStats(el.getElement().checked);
-        });
-        elements.push(stats);
+        input.push(uhid);
 
         // D-pad mode (default/unchecked) vs Touch mode (checked)
         const DPAD_TITLE = 'D-pad mode (click for Touch mode)';
@@ -139,13 +127,50 @@ export class GoogToolBox extends ToolBox {
             client.setDpadMode(!touchMode);
             inputModeLabel.title = touchMode ? TOUCH_TITLE : DPAD_TITLE;
         });
-        elements.push(inputMode);
+        input.push(inputMode);
 
-        const refresh = new ToolBoxButton('Refresh stream', SvgImage.Icon.REFRESH);
-        refresh.addEventListener('click', () => {
-            client.refreshStream();
-        });
-        elements.push(refresh);
+        const capture: ToolBoxElement<any>[] = [];
+
+        if (player.supportsScreenshot) {
+            const screenshot = new ToolBoxButton(
+                'Take screenshot (right-click: full resolution)',
+                SvgImage.Icon.CAMERA,
+            );
+            screenshot.addEventListener('click', () => {
+                player.createScreenshot(client.getDeviceName());
+            });
+            const button = screenshot.getElement();
+            button.addEventListener('contextmenu', (event) => {
+                event.preventDefault();
+                const originalTitle = button.title;
+                button.disabled = true;
+                button.title = 'Capturing full-resolution screenshot…';
+                void captureFullResolutionScreenshot(
+                    udid,
+                    client.getDeviceName() || 'device',
+                    player.getDisplayInfo()?.displayId,
+                )
+                    .catch((err: Error) => {
+                        console.error('[GoogToolBox] full-resolution screenshot failed:', err);
+                        button.title = `Full-resolution screenshot failed: ${err.message}`;
+                        setTimeout(() => {
+                            if (button.title.startsWith('Full-resolution screenshot failed')) {
+                                button.title = originalTitle;
+                            }
+                        }, 5000);
+                    })
+                    .finally(() => {
+                        button.disabled = false;
+                        if (
+                            button.title !== originalTitle &&
+                            !button.title.startsWith('Full-resolution screenshot failed')
+                        ) {
+                            button.title = originalTitle;
+                        }
+                    });
+            });
+            capture.push(screenshot);
+        }
 
         // GET: copy the device's selection to the host clipboard. This is what
         // upstream scrcpy sends for its MOD+c shortcut (input_manager.c,
@@ -164,7 +189,7 @@ export class GoogToolBox extends ToolBox {
         clipGet.addEventListener('click', () => {
             client.sendMessage(CommandControlMessage.createGetClipboardCommand(CommandControlMessage.COPY_KEY_COPY));
         });
-        elements.push(clipGet);
+        capture.push(clipGet);
 
         // SET: push host clipboard to device
         const clipSet = new ToolBoxButton('push host clipboard to device', SvgImage.Icon.CLIPBOARD_SET);
@@ -182,8 +207,66 @@ export class GoogToolBox extends ToolBox {
                 console.error('[GoogToolBox] clipboard read failed:', err);
             }
         });
-        elements.push(clipSet);
+        capture.push(clipSet);
 
-        return new GoogToolBox(elements);
+        const sendText = new ToolBoxButton('Send text as key presses', SvgImage.Icon.SEND_TEXT);
+        sendText.addEventListener('click', () => {
+            new SendTextModal((text) => {
+                client.sendMessage(new TextControlMessage(text));
+            });
+        });
+        input.push(sendText);
+
+        const view: ToolBoxElement<any>[] = [];
+
+        const stats = new ToolBoxCheckbox(
+            'Display quality stats',
+            SvgImage.Icon.BAR_CHART,
+            `quality_stats_${udid}_${playerName}`,
+        );
+        stats.addEventListener('click', (_, el) => {
+            player.setShowQualityStats(el.getElement().checked);
+        });
+        view.push(stats);
+
+        const mute = new ToolBoxCheckbox(
+            'Mute audio',
+            { off: SvgImage.Icon.VOLUME_UP, on: SvgImage.Icon.VOLUME_MUTE },
+            `mute_audio_${udid}_${playerName}`,
+        );
+        mute.addEventListener('click', (_, el) => {
+            client.setAudioVolume(el.getElement().checked ? 0 : 1);
+        });
+        view.push(mute);
+
+        const refresh = new ToolBoxButton('Refresh stream', SvgImage.Icon.REFRESH);
+        refresh.addEventListener('click', () => {
+            client.refreshStream();
+        });
+        view.push(refresh);
+
+        const fullscreen = new ToolBoxButton('Fullscreen', SvgImage.Icon.FULLSCREEN);
+        fullscreen.addEventListener('click', () => {
+            client.toggleFullscreen();
+        });
+        view.push(fullscreen);
+
+        if (showDeviceTools) {
+            const shell = new ToolBoxButton('Open shell', SvgImage.Icon.TERMINAL);
+            shell.addEventListener('click', () => void client.openShell());
+            view.push(shell);
+
+            const files = new ToolBoxButton('Show device files', SvgImage.Icon.FOLDER);
+            files.addEventListener('click', () => void client.openFiles());
+            view.push(files);
+        }
+
+        const groups: ToolBoxGroup[] = [
+            { label: 'Navigation', items: navigation },
+            { label: 'Input', items: input },
+            { label: 'Capture', items: capture },
+            { label: 'View', items: view },
+        ];
+        return new GoogToolBox(groups);
     }
 }

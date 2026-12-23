@@ -39,7 +39,7 @@
 .list-files-breadcrumb-segment {
     background: rgba(var(--accent-rgb), 0.15);
     padding: 2px 8px;
-    border-radius: 4px;
+    border-radius: var(--radius-xs);
     cursor: pointer;
     white-space: nowrap;
     font-size: 13px;
@@ -68,9 +68,9 @@
 
 .list-files-filter input {
     background: transparent;
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    border-radius: 4px;
-    color: var(--text-color, #ddd);
+    border: 1px solid var(--border-overlay);
+    border-radius: var(--radius-xs);
+    color: var(--text-primary);
     padding: 2px 8px;
     font-family: var(--font-mono);
     font-size: 12px;
@@ -83,8 +83,8 @@
 }
 
 [data-theme="light"] .list-files-filter input {
-    border-color: rgba(0, 0, 0, 0.15);
-    color: #333;
+    border-color: var(--input-border);
+    color: var(--input-text);
 }
 
 /* ── Column headers ──
@@ -97,18 +97,18 @@
     padding: 6px 12px;
     border-bottom: 1px solid var(--modal-divider);
     font-size: 11px;
-    color: rgba(255, 255, 255, 0.4);
+    color: var(--text-placeholder);
     flex-shrink: 0;
     gap: 8px;
     position: sticky;
     top: 0;
     z-index: 1;
-    background: rgb(30, 35, 45);
+    background: var(--surface-sunken);
 }
 
 [data-theme="light"] .list-files-header {
-    color: rgba(0, 0, 0, 0.4);
-    background: rgb(245, 248, 252);
+    color: var(--text-placeholder);
+    background: var(--surface-sunken);
 }
 
 .list-files-header-icon-spacer {
@@ -152,7 +152,7 @@
 .list-files-header-name:hover,
 .list-files-header-size:hover,
 .list-files-header-date:hover {
-    color: var(--text-color, #ddd);
+    color: var(--text-primary);
 }
 
 /* ── File list (scrollable) ── */
@@ -168,13 +168,13 @@
     align-items: center;
     padding: 4px 12px;
     gap: 8px;
-    border-bottom: 1px solid rgba(255, 255, 255, 0.02);
+    border-bottom: 1px solid var(--border-faint);
     font-size: 13px;
     position: relative;
 }
 
 .list-files-row:hover {
-    background: rgba(255, 255, 255, 0.04);
+    background: var(--surface-hover-subtle);
 }
 
 .list-files-row.selected {
@@ -302,8 +302,8 @@
 }
 
 .list-files-footer-btn {
-    border: 0.5px solid var(--text-color, #ddd);
-    border-radius: 4px;
+    border: 0.5px solid var(--text-primary);
+    border-radius: var(--radius-xs);
     background: transparent;
     color: var(--accent-color);
     padding: 4px 12px;
@@ -374,13 +374,13 @@
 }
 
 .list-files-size-option {
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    border-radius: 8px;
+    border: 1px solid var(--border-overlay);
+    border-radius: var(--radius-md);
     padding: 12px 16px;
     cursor: pointer;
     text-align: center;
     min-width: 60px;
-    transition: border-color 0.15s;
+    transition: border-color var(--dur-fast) var(--ease-standard);
 }
 
 .list-files-size-option:hover {

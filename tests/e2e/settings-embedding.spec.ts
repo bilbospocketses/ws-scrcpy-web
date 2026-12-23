@@ -191,7 +191,7 @@ test.describe('settings / embedding', () => {
         await row.address.fill('localhost');
         await row.port.fill('5159');
         await row.add.click();
-        await settings.getByRole('button', { name: '×', exact: true }).click();
+        await settings.getByRole('button', { name: 'Close', exact: true }).click();
         const prompt = unsavedDialog(page);
         await expect(prompt).toBeVisible();
         await prompt.getByRole('button', { name: 'discard', exact: true }).click();
@@ -306,7 +306,7 @@ test.describe('settings / embedding', () => {
         await expect(row.allPending).toHaveCount(4);
 
         // Leave nothing behind on the shared server.
-        await settings.getByRole('button', { name: '×', exact: true }).click();
+        await settings.getByRole('button', { name: 'Close', exact: true }).click();
         await unsavedDialog(page).getByRole('button', { name: 'discard', exact: true }).click();
         expect(readServerConfig().frameAncestors).toEqual([ORIGIN]);
     });

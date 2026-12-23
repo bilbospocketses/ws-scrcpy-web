@@ -22,26 +22,26 @@ export class ScanProgressChip {
     constructor(private readonly opts: ScanProgressChipOptions) {
         this.el = document.createElement('div');
         this.el.className = 'scan-progress-chip';
-        this.el.style.cssText =
-            'display: flex; align-items: center; gap: 12px; padding: 4px 12px; ' +
-            'width: 100%; min-height: 32px; box-sizing: border-box; ' +
-            'background: rgba(88,166,255,0.12); border: 1px solid #58a6ff; border-radius: 16px; ' +
-            'font-size: 13px; font-family: var(--font-mono, monospace); color: var(--text-color);';
 
         this.label = document.createElement('span');
+        this.label.className = 'scan-progress-label';
+        this.label.setAttribute('role', 'status');
+        this.label.setAttribute('aria-live', 'polite');
+        this.label.setAttribute('aria-atomic', 'true');
         this.el.appendChild(this.label);
 
         this.cancelBtn = document.createElement('button');
+        this.cancelBtn.type = 'button';
+        this.cancelBtn.className = 'scan-progress-cancel';
         this.cancelBtn.textContent = 'cancel';
-        this.cancelBtn.style.cssText = 'margin-left: auto;';
         this.cancelBtn.addEventListener('click', () => this.opts.onCancel());
         this.el.appendChild(this.cancelBtn);
 
         this.dismissBtn = document.createElement('button');
+        this.dismissBtn.type = 'button';
+        this.dismissBtn.className = 'scan-progress-dismiss';
         this.dismissBtn.textContent = '×';
         this.dismissBtn.setAttribute('aria-label', 'dismiss');
-        this.dismissBtn.style.cssText =
-            'margin-left: auto; background: none; border: none; color: var(--text-color-light); cursor: pointer;';
         this.dismissBtn.addEventListener('click', () => this.dismiss());
         this.dismissBtn.hidden = true;
         this.el.appendChild(this.dismissBtn);

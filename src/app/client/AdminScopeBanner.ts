@@ -50,6 +50,8 @@ export class AdminScopeBanner {
     constructor() {
         this.container = document.createElement('div');
         this.container.className = 'admin-scope-banner';
+        this.container.setAttribute('role', 'region');
+        this.container.setAttribute('aria-label', 'Admin access');
         this.container.style.display = 'none';
     }
 

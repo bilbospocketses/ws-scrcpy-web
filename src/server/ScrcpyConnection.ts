@@ -9,6 +9,7 @@ import { AUDIO_DISABLED, AUDIO_ERROR, codecName } from '../common/ScrcpyCodec';
 import { AdbClient } from './AdbClient';
 import { chooseAudioCodec, parseAudioEncodersFromDumpsys } from './audioCodecFallback';
 import { Config } from './Config';
+import type { AppSettingsStore } from './db/AppSettingsStore';
 import { ensureScrcpyServerPushed } from './ensureScrcpyServerPushed';
 import { FrameReader } from './FrameReader';
 import { ControlCenter } from './goog-device/services/ControlCenter';
@@ -25,6 +26,7 @@ import {
     createAudioDisabledSocket,
     expectedTunnelSocketCount,
 } from './scrcpyTunnelSockets';
+import { captureStayAwakeOriginal, restoreSavedStayAwake, restoreStayAwakeOriginal } from './stayAwake';
 import { closeReason } from './util/closeReason';
 import { watchForStuckClosing } from './util/closingWatchdog';
 
@@ -78,6 +80,10 @@ export class ScrcpyConnection extends Mw {
     private readonly diagnostics = new StreamDiagnostics();
     private stallTimer?: NodeJS.Timeout | undefined;
     private keyframeTimer?: NodeJS.Timeout | undefined;
+    private firstConfigTimer?: NodeJS.Timeout | undefined;
+    private keyframeRequestStarted = false;
+    /** The device's stay_on_while_plugged_in value before a stay-awake session. */
+    private stayAwakeOriginal?: string | undefined;
     /** Item 151: stops the stuck-CLOSING watch; see util/closingWatchdog.ts. */
     private stopClosingWatch?: () => void;
     /** Sheds media when the browser falls behind, so the server's buffer is bounded. */
@@ -233,6 +239,12 @@ export class ScrcpyConnection extends Mw {
         await ensureScrcpyServerPushed(this.adbClient, this.serial, serverFile());
         this.abandonIfReleased();
 
+        // Capture the device's stay-awake setting before scrcpy-server changes
+        // it. If a previous session leaked it, restore the saved value now even
+        // when this session does not ask for stay_awake.
+        await this.prepareStayAwake(options);
+        this.abandonIfReleased();
+
         // 2. Set up tunnel + launch scrcpy-server + collect 3 sockets.
         const sockets = useTunnelForward
             ? await this.startWithForwardTunnel(options)
@@ -259,6 +271,25 @@ export class ScrcpyConnection extends Mw {
 
         // 5. Start forwarding
         this.startForwarding();
+
+        // 5b. Some encoders (the SM-A515F's Exynos HEVC/AVC among them) emit a
+        //     media frame without EVER sending the config packet, so the browser
+        //     has nothing to configure its decoder with. The decode watchdog
+        //     eventually asks for a keyframe, but only after 5 s; desktop scrcpy
+        //     users see a picture almost immediately. Ask sooner: a reset makes
+        //     scrcpy-server emit a fresh config packet WITH the keyframe (see
+        //     requestKeyframeIfConfigMissing). One second is long enough for a
+        //     healthy device to deliver its normal startup config, and short
+        //     enough that this does not add a visible wait.
+        this.firstConfigTimer = setTimeout(() => {
+            if (!this.diagnostics.canRecoverWithKeyframeRequest()) return;
+            log.info(
+                `${this.serial}: no config packet ${ScrcpyConnection.FIRST_CONFIG_GRACE_MS}ms after the session ` +
+                    'started — requesting an initial keyframe (TYPE_RESET_VIDEO).',
+            );
+            this.requestKeyframeIfConfigMissing(1);
+        }, ScrcpyConnection.FIRST_CONFIG_GRACE_MS);
+        this.firstConfigTimer.unref?.();
 
         // 6. #703 watchdog. A black screen is silent by nature: the session is
         //    up, the sockets are connected, and nothing says the picture never
@@ -300,6 +331,8 @@ export class ScrcpyConnection extends Mw {
      */
     private requestKeyframeIfConfigMissing(attempt: number): void {
         if (this.released) return;
+        if (this.keyframeTimer) return;
+        if (attempt === 1 && this.keyframeRequestStarted) return;
         if (!this.diagnostics.canRecoverWithKeyframeRequest()) return;
         if (attempt > ScrcpyConnection.KEYFRAME_REQUEST_ATTEMPTS) {
             log.warn(
@@ -308,6 +341,7 @@ export class ScrcpyConnection extends Mw {
             );
             return;
         }
+        this.keyframeRequestStarted = true;
         const socket = this.controlSocket;
         if (!socket || socket.destroyed) {
             // control=false is a legitimate configuration, not a fault — say so
@@ -328,10 +362,10 @@ export class ScrcpyConnection extends Mw {
             log.warn(`${this.serial}: keyframe request failed: ${(err as Error).message}`);
             return;
         }
-        const timer = setTimeout(
-            () => this.requestKeyframeIfConfigMissing(attempt + 1),
-            ScrcpyConnection.KEYFRAME_RETRY_MS,
-        );
+        const timer = setTimeout(() => {
+            this.keyframeTimer = undefined;
+            this.requestKeyframeIfConfigMissing(attempt + 1);
+        }, ScrcpyConnection.KEYFRAME_RETRY_MS);
         timer.unref?.();
         this.keyframeTimer = timer;
     }
@@ -684,6 +718,13 @@ export class ScrcpyConnection extends Mw {
     private static readonly STALL_AFTER_MS = 8000;
 
     /**
+     * Grace period before asking for a keyframe when no config packet arrived.
+     * A healthy session sends config within a frame or two of metadata; this
+     * only fires for encoders that start without it (see step 5b in start()).
+     */
+    private static readonly FIRST_CONFIG_GRACE_MS = 1000;
+
+    /**
      * scrcpy's `SC_CONTROL_MSG_TYPE_RESET_VIDEO`, matching the browser's
      * `ControlMessage.TYPE_RESET_VIDEO`. The message is the type byte alone —
      * it carries no payload.
@@ -700,6 +741,26 @@ export class ScrcpyConnection extends Mw {
      */
     private static readonly KEYFRAME_RETRY_MS = 2000;
 
+    private async prepareStayAwake(options: ScrcpyOptions): Promise<void> {
+        const settings = this.getAppSettings();
+        if (!settings) return;
+        if (options.stayAwake === true) {
+            this.stayAwakeOriginal = await captureStayAwakeOriginal(settings, this.adbClient, this.serial);
+            return;
+        }
+        // A previous session may have been killed before scrcpy restored its
+        // setting. Put the saved original back before starting this one.
+        await restoreSavedStayAwake(settings, this.adbClient, this.serial);
+    }
+
+    private getAppSettings(): AppSettingsStore | undefined {
+        try {
+            return Config.getInstance().db?.appSettings;
+        } catch {
+            return undefined;
+        }
+    }
+
     private startForwarding(): void {
         // Video: TCP → channel 0 → WS
         this.videoReader = new FrameReader(this.videoSocket!);
@@ -709,6 +770,15 @@ export class ScrcpyConnection extends Mw {
             // first paint, and per-frame logging would bury them.
             const line = this.diagnostics.noteFrame(frame.type, frame.data.length);
             if (line) log.info(line);
+            // A device that starts without a config packet also starts with
+            // media frames. That first non-config frame is a better signal than
+            // any timer: ask for a keyframe right away (the reset brings config
+            // with it), and a healthy device whose first packet IS config never
+            // triggers this. The 1 s timer below stays as the fallback for a
+            // device that sends neither.
+            if (frame.type !== 'config' && this.diagnostics.snapshot().config === 0) {
+                this.requestKeyframeIfConfigMissing(1);
+            }
             // Counted above as produced; gated here on what the browser can take.
             const decision = this.congestion.video(frame.type, this.ws.bufferedAmount);
             if (decision.event) this.logCongestion(decision.event);
@@ -877,9 +947,18 @@ export class ScrcpyConnection extends Mw {
             clearTimeout(this.stallTimer);
             this.stallTimer = undefined;
         }
+        if (this.firstConfigTimer) {
+            clearTimeout(this.firstConfigTimer);
+            this.firstConfigTimer = undefined;
+        }
         if (this.keyframeTimer) {
             clearTimeout(this.keyframeTimer);
             this.keyframeTimer = undefined;
+        }
+        if (this.stayAwakeOriginal !== undefined) {
+            const original = this.stayAwakeOriginal;
+            this.stayAwakeOriginal = undefined;
+            void restoreStayAwakeOriginal(this.getAppSettings(), this.adbClient, this.serial, original);
         }
         log.info(`${this.serial}: ${this.diagnostics.summary()}`);
 

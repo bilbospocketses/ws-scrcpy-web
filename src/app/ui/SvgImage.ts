@@ -10,6 +10,7 @@ import DpadSVG from '../../public/images/buttons/dpad.svg';
 import MenuSVG from '../../public/images/buttons/menu.svg';
 import OfflineSVG from '../../public/images/buttons/offline.svg';
 import RefreshSVG from '../../public/images/buttons/refresh.svg';
+import SendTextSVG from '../../public/images/buttons/send_text.svg';
 import SettingsSVG from '../../public/images/buttons/settings.svg';
 import ToggleOffSVG from '../../public/images/buttons/toggle_off.svg';
 import ToggleOnSVG from '../../public/images/buttons/toggle_on.svg';
@@ -24,6 +25,17 @@ import BackSVG from '../../public/images/skin-light/System_Back_678.svg';
 import HomeSVG from '../../public/images/skin-light/System_Home_678.svg';
 import OverviewSVG from '../../public/images/skin-light/System_Overview_678.svg';
 import { removeSvgTitles } from './svgTitles';
+
+/* Dock-only glyphs. They are inline strings rather than new asset files because
+ * they are tiny, need no per-theme variants, and inherit currentColor. */
+const VolumeMuteSVG =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3 2.5 2.5-1.5 1.5L15 13.5 12.5 16 11 14.5 13.5 12 11 9.5 12.5 8 15 10.5 17.5 8 19 9.5 16.5 12z"/></svg>';
+const FullscreenSVG =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M5 5h5v2H7v3H5V5zm9 0h5v5h-2V7h-3V5zM5 14h2v3h3v2H5v-5zm12 3v-3h2v5h-5v-2h3z"/></svg>';
+const TerminalSVG =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M3 5h18v14H3V5zm2 2v10h14V7H5zm2 1.5 3 2.5-3 2.5V8.5zm5 4h4v1.5h-4V12.5z"/></svg>';
+const FolderSVG =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor"><path d="M10 4H3v16h18V8h-9l-2-4z"/></svg>';
 
 export enum Icon {
     BACK = 0,
@@ -51,6 +63,11 @@ export enum Icon {
     DEVICE_TV = 22,
     DEVICE_TABLET = 23,
     DEVICE_PHONE = 24,
+    VOLUME_MUTE = 25,
+    FULLSCREEN = 26,
+    TERMINAL = 27,
+    FOLDER = 28,
+    SEND_TEXT = 29,
 }
 
 export default class SvgImage {
@@ -69,6 +86,14 @@ export default class SvgImage {
                 return VolumeDownSVG;
             case Icon.VOLUME_UP:
                 return VolumeUpSVG;
+            case Icon.VOLUME_MUTE:
+                return VolumeMuteSVG;
+            case Icon.FULLSCREEN:
+                return FullscreenSVG;
+            case Icon.TERMINAL:
+                return TerminalSVG;
+            case Icon.FOLDER:
+                return FolderSVG;
             case Icon.BACK:
                 return BackSVG;
             case Icon.HOME:
@@ -107,6 +132,8 @@ export default class SvgImage {
                 return DeviceTabletSVG;
             case Icon.DEVICE_PHONE:
                 return DevicePhoneSVG;
+            case Icon.SEND_TEXT:
+                return SendTextSVG;
             default:
                 return '';
         }

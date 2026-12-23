@@ -191,6 +191,8 @@ export class WelcomeModal extends Modal {
         this.statusEl = document.createElement('p');
         this.statusEl.style.cssText =
             'margin: 0 0 12px; color: var(--text-color-light); font-size: 13px; min-height: 1em;';
+        this.statusEl.setAttribute('role', 'status');
+        this.statusEl.setAttribute('aria-live', 'polite');
         container.appendChild(this.statusEl);
         if (this.opts.notice) this.setStatus(this.opts.notice, true);
 
@@ -235,7 +237,7 @@ export class WelcomeModal extends Modal {
 
     private setStatus(msg: string, isError = false): void {
         this.statusEl.textContent = msg;
-        this.statusEl.style.color = isError ? 'var(--error-color, #ff6b6b)' : 'var(--text-color-light)';
+        this.statusEl.style.color = isError ? 'var(--status-danger)' : 'var(--text-color-light)';
     }
 
     private setBusy(busy: boolean): void {

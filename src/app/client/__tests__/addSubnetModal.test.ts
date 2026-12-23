@@ -44,6 +44,28 @@ describe('AddSubnetModal — add mode (default)', () => {
     });
 });
 
+describe('AddSubnetModal — inline validation', () => {
+    it('marks an invalid subnet and clears the mark once it parses', async () => {
+        new AddSubnetModal({ onSubmit: vi.fn() });
+        await flush();
+        const dialog = document.querySelector('dialog.add-subnet-modal') as HTMLElement;
+        const input = inputOf(dialog)!;
+        const status = dialog.querySelector('.add-subnet-status') as HTMLElement;
+
+        input.value = 'not a subnet';
+        input.dispatchEvent(new Event('input'));
+        expect(input.getAttribute('aria-invalid')).toBe('true');
+        expect(status.classList.contains('error')).toBe(true);
+        expect(submitBtnOf(dialog)?.disabled).toBe(true);
+
+        input.value = '192.168.1.0/24';
+        input.dispatchEvent(new Event('input'));
+        expect(input.hasAttribute('aria-invalid')).toBe(false);
+        expect(status.classList.contains('ok')).toBe(true);
+        expect(submitBtnOf(dialog)?.disabled).toBe(false);
+    });
+});
+
 describe('AddSubnetModal — edit mode', () => {
     it('renders with "Edit Subnet" title and "save" button', async () => {
         new AddSubnetModal({

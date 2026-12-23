@@ -88,20 +88,24 @@ describe('Modal base class', () => {
         modal.close();
     });
 
-    it('sets the title text', () => {
+    it('sets the title text and names the dialog from it', () => {
         const modal = new TestModal({ title: 'my device' });
         const titleEl = modal['dialog'].querySelector('.modal-title');
         expect(titleEl?.textContent).toBe('my device');
+        expect(titleEl?.id).toBeTruthy();
+        expect(modal['dialog'].getAttribute('aria-labelledby')).toBe(titleEl?.id);
         modal.close();
     });
 
-    it('has a close button in the header', () => {
+    it('has a close button in the header with an accessible name', () => {
         const modal = new TestModal({ title: 'test' });
         // Close button is the last .modal-close element (theme toggle is first)
         const closeBtns = modal['dialog'].querySelectorAll('.modal-close');
         const closeBtn = closeBtns[closeBtns.length - 1];
         expect(closeBtn).not.toBeNull();
         expect(closeBtn?.textContent).toBe('\u00d7');
+        expect(closeBtn?.getAttribute('aria-label')).toBe('Close');
+        expect(closeBtn?.getAttribute('type')).toBe('button');
         modal.close();
     });
 
@@ -315,5 +319,45 @@ describe('Modal closes once', () => {
         modal.closeIn(4000);
         expect(vi.getTimerCount()).toBe(0);
         expect(onClose).toHaveBeenCalledTimes(1);
+    });
+});
+
+// Subclass that, like the stream viewer, forwards its keys to page-level
+// handlers instead of consuming them.
+class KeyForwardingModal extends Modal {
+    protected buildBody(container: HTMLElement): void {
+        container.textContent = 'stream';
+    }
+
+    protected override ownsKeyboard(): boolean {
+        return false;
+    }
+}
+
+describe('Modal keyboard ownership', () => {
+    it('stops keys typed into a dialog from reaching body-level handlers', () => {
+        const pageHandler = vi.fn();
+        document.body.addEventListener('keydown', pageHandler);
+        const modal = new TestModal({ title: 'shell' });
+        const inside = document.querySelector('dialog.modal .modal-body') as HTMLElement;
+
+        inside.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+
+        expect(pageHandler, 'the stream key handler must not see shell keys').not.toHaveBeenCalled();
+        document.body.removeEventListener('keydown', pageHandler);
+        modal.close();
+    });
+
+    it('lets the stream viewer forward its keys to page-level handlers', () => {
+        const pageHandler = vi.fn();
+        document.body.addEventListener('keydown', pageHandler);
+        const modal = new KeyForwardingModal({ title: 'stream' });
+        const inside = document.querySelector('dialog.modal .modal-body') as HTMLElement;
+
+        inside.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+
+        expect(pageHandler).toHaveBeenCalledTimes(1);
+        document.body.removeEventListener('keydown', pageHandler);
+        modal.close();
     });
 });

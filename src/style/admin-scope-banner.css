@@ -11,7 +11,7 @@
     margin: 1rem auto;
     max-width: 960px;
     padding: 0.75rem 1rem;
-    border-radius: 6px;
+    border-radius: var(--radius-sm);
     background-color: var(--header-bg-color);
     color: var(--text-color);
     border: 1px solid var(--info-color);
@@ -38,7 +38,7 @@
 
 .admin-scope-banner__actions button {
     padding: 0.35rem 0.85rem;
-    border-radius: 4px;
+    border-radius: var(--radius-xs);
     border: 1px solid var(--button-border-color);
     background: transparent;
     color: var(--button-text-color);

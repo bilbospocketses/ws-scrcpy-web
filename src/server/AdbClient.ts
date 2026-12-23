@@ -242,6 +242,82 @@ export class AdbClient {
         return output.trim();
     }
 
+    /**
+     * Run `adb exec-out <args>` and return stdout as raw bytes. `exec-out`
+     * avoids the device shell's PTY/newline mangling, which is exactly what a
+     * binary payload such as `screencap -p` needs. The output is capped at
+     * 32 MiB so a misbehaving command cannot exhaust the server's memory.
+     */
+    async execOut(serial: string, args: string[], timeoutMs: number = DEFAULT_TIMEOUT_MS.shell): Promise<Buffer> {
+        assertSerial(serial);
+        await this.daemon.ensureReady();
+        return this.spawnBuffer(['-s', serial, 'exec-out', ...args], timeoutMs);
+    }
+
+    private spawnBuffer(args: string[], timeoutMs: number): Promise<Buffer> {
+        const MAX_BUFFER = 32 * 1024 * 1024;
+        return new Promise((resolve, reject) => {
+            const child = spawn(this.adbPath, args, {
+                cwd: this.cwd,
+                stdio: ['ignore', 'pipe', 'pipe'],
+            });
+            const chunks: Buffer[] = [];
+            let size = 0;
+            let stderr = '';
+            let settled = false;
+            const finish = (fn: () => void): void => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                fn();
+            };
+            const fail = (kind: AdbExecErrorKind, cause?: unknown): void => {
+                finish(() => {
+                    child.kill('SIGKILL');
+                    reject(new AdbExecError(kind, this.adbPath, args, cause));
+                });
+            };
+            const timer = setTimeout(() => fail('timeout'), timeoutMs);
+            timer.unref?.();
+            child.stdout.on('data', (chunk: Buffer) => {
+                if (settled) return;
+                size += chunk.length;
+                if (size > MAX_BUFFER) {
+                    fail('unknown', new Error(`adb output exceeded ${MAX_BUFFER} bytes`));
+                    return;
+                }
+                chunks.push(chunk);
+            });
+            child.stderr.on('data', (chunk: Buffer) => {
+                if (stderr.length < 8192) stderr += chunk.toString();
+            });
+            child.on('error', (err) => {
+                const e = err as NodeJS.ErrnoException;
+                fail(e.code === 'ENOENT' || e.code === 'EACCES' ? 'spawn' : 'unknown', err);
+            });
+            child.on('close', (code, signal) => {
+                finish(() => {
+                    if (code === 0) {
+                        resolve(Buffer.concat(chunks));
+                        return;
+                    }
+                    if (signal === 'SIGKILL') {
+                        reject(new AdbExecError('timeout', this.adbPath, args, new Error(stderr.trim())));
+                        return;
+                    }
+                    reject(
+                        new AdbExecError(
+                            'exit',
+                            this.adbPath,
+                            args,
+                            new Error(stderr.trim() || `adb exited with code ${code}`),
+                        ),
+                    );
+                });
+            });
+        });
+    }
+
     async push(serial: string, local: string, remote: string): Promise<void> {
         await this.exec(['-s', serial, 'push', local, remote]);
     }

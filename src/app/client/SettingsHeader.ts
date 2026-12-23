@@ -19,6 +19,7 @@ const GEAR_SVG_MARKUP = [
 
 export function createSettingsHeader(): HTMLElement {
     const btn = document.createElement('button');
+    btn.type = 'button';
     btn.className = 'settings-header';
     btn.title = 'Settings';
     btn.setAttribute('aria-label', 'Open settings');

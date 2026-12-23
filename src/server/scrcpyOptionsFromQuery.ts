@@ -35,6 +35,13 @@ export function scrcpyOptionsFromQuery(params: URLSearchParams, scid: string): S
     if (audio === 'true') options.audio = true;
     else if (audio === 'false') options.audio = false;
 
+    // Opt-in, like desktop scrcpy (`--stay-awake` is off by default). The config
+    // dialog's advanced "stay awake" checkbox sets this for a device; a direct
+    // link can pass `stayAwake=true` explicitly. scrcpy sets
+    // stay_on_while_plugged_in for the session and restores it on exit.
+    const stayAwake = params.get('stayAwake');
+    options.stayAwake = stayAwake === 'true';
+
     const audioSource = params.get('audioSource');
     if (audioSource === 'playback' || audioSource === 'output' || audioSource === 'mic') {
         options.audioSource = audioSource;

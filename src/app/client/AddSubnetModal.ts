@@ -33,16 +33,17 @@ export class AddSubnetModal extends Modal {
 
     private fillBody(container: HTMLElement): void {
         const help = document.createElement('p');
+        help.className = 'add-subnet-help';
         help.textContent =
             'Accepted formats: CIDR (192.168.2.0/24), single IP (192.168.2.5), or range (192.168.2.10-50).';
-        help.style.cssText = 'margin: 0 0 12px; color: var(--text-color-light); font-size: 13px;';
         container.appendChild(help);
 
         this.input = document.createElement('input');
         this.input.type = 'text';
+        this.input.className = 'add-subnet-input';
         this.input.placeholder = '192.168.2.0/24 or 192.168.2.5 or 192.168.2.10-50';
-        this.input.style.cssText =
-            'width: 100%; padding: 8px; font-family: var(--font-mono, monospace); box-sizing: border-box;';
+        this.input.setAttribute('aria-label', 'subnet to scan');
+        this.input.setAttribute('aria-describedby', 'add-subnet-status');
         this.input.addEventListener('input', () => this.revalidate());
         this.input.addEventListener('keydown', (e) => {
             if (e.key === 'Enter' && this.addBtn && !this.addBtn.disabled) this.submit();
@@ -50,7 +51,10 @@ export class AddSubnetModal extends Modal {
         container.appendChild(this.input);
 
         this.status = document.createElement('div');
-        this.status.style.cssText = 'min-height: 18px; margin-top: 8px; font-size: 13px; word-wrap: break-word;';
+        this.status.className = 'add-subnet-status';
+        this.status.id = 'add-subnet-status';
+        this.status.setAttribute('role', 'status');
+        this.status.setAttribute('aria-live', 'polite');
         container.appendChild(this.status);
 
         if (this.initialValue) {
@@ -68,9 +72,13 @@ export class AddSubnetModal extends Modal {
 
     private fillFooter(footer: HTMLElement): void {
         const cancel = document.createElement('button');
+        cancel.type = 'button';
+        cancel.className = 'btn btn--secondary';
         cancel.textContent = 'cancel';
         cancel.addEventListener('click', () => this.close());
         this.addBtn = document.createElement('button');
+        this.addBtn.type = 'button';
+        this.addBtn.className = 'btn btn--primary';
         this.addBtn.textContent = this.mode === 'edit' ? 'save' : 'add';
         this.addBtn.disabled = true;
         this.addBtn.addEventListener('click', () => this.submit());
@@ -84,13 +92,16 @@ export class AddSubnetModal extends Modal {
         if (!this.input || !this.status || !this.addBtn) return;
         const raw = this.input.value.trim();
         if (!raw) {
+            this.status.className = 'add-subnet-status';
             this.status.replaceChildren();
+            this.input.removeAttribute('aria-invalid');
             this.addBtn.disabled = true;
             return;
         }
         const r = parseSubnetInput(raw);
         if ('reason' in r) {
-            this.status.style.color = '#f06c75';
+            this.status.className = 'add-subnet-status error';
+            this.input.setAttribute('aria-invalid', 'true');
             this.renderErrorWithCheatSheetLink(r.reason);
             this.addBtn.disabled = true;
         } else {
@@ -99,7 +110,8 @@ export class AddSubnetModal extends Modal {
                 : r.normalized.includes('-')
                   ? `✓ range, ${r.hostCount} host${r.hostCount === 1 ? '' : 's'}`
                   : `✓ CIDR, ${r.hostCount} host${r.hostCount === 1 ? '' : 's'}`;
-            this.status.style.color = '#8ad67a';
+            this.status.className = 'add-subnet-status ok';
+            this.input.removeAttribute('aria-invalid');
             this.status.textContent = label;
             this.addBtn.disabled = false;
         }
@@ -130,8 +142,8 @@ export class AddSubnetModal extends Modal {
         themeHelpLink(link, SUBNETS_HELP_HREF);
         link.target = '_blank';
         link.rel = 'noopener';
+        link.className = 'add-subnet-link';
         link.textContent = 'subnet cheat sheet';
-        link.style.cssText = 'color: #58a6ff; text-decoration: underline;';
         this.status.appendChild(link);
         this.status.appendChild(document.createTextNode(' for help.'));
         if (after) this.status.appendChild(document.createTextNode(after));

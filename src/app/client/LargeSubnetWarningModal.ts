@@ -31,7 +31,7 @@ export class LargeSubnetWarningModal extends Modal {
         container.appendChild(summary);
 
         const list = document.createElement('ul');
-        list.style.cssText = 'font-family: var(--font-mono, monospace); font-size: 13px; padding-left: 20px;';
+        list.className = 'large-subnet-list';
         for (const row of this.data.subnetBreakdown) {
             const li = document.createElement('li');
             li.textContent = `${row.normalized} — ${row.hostCount.toLocaleString()} host${row.hostCount === 1 ? '' : 's'} (${row.annotation})`;
@@ -40,17 +40,21 @@ export class LargeSubnetWarningModal extends Modal {
         container.appendChild(list);
 
         const advice = document.createElement('p');
+        advice.className = 'large-subnet-advice';
         advice.textContent = 'To narrow the scan, cancel and edit subnets. Otherwise continue.';
-        advice.style.cssText = 'margin-top: 12px; color: var(--text-color-light); font-size: 13px;';
         container.appendChild(advice);
     }
 
     protected override buildFooter(): HTMLElement | null {
         const footer = document.createElement('div');
         const cancel = document.createElement('button');
+        cancel.type = 'button';
+        cancel.className = 'btn btn--secondary';
         cancel.textContent = 'cancel';
         cancel.addEventListener('click', () => this.close());
         const cont = document.createElement('button');
+        cont.type = 'button';
+        cont.className = 'btn btn--primary';
         cont.textContent = 'continue scan';
         cont.addEventListener('click', () => {
             // Close first: onContinue closes the parent, which closes its open

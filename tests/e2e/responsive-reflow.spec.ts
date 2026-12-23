@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { openSettings } from './support/auth';
 import { gotoHome } from './support/consent';
 
 /**
@@ -40,6 +41,33 @@ test.describe('responsive reflow', () => {
             });
             expect(measured.wide, 'elements extending past the right edge of the viewport').toEqual([]);
             expect(measured.scrollWidth).toBeLessThanOrEqual(measured.vw);
+        });
+
+        test(`the Settings dialog fits the ${width} CSS px viewport`, async ({ page }) => {
+            await page.setViewportSize({ width, height: 800 });
+            await gotoHome(page);
+            const settings = await openSettings(page);
+
+            const measured = await settings.evaluate((dialog) => {
+                const vw = document.documentElement.clientWidth;
+                const frame = dialog.querySelector<HTMLElement>('.modal-frame');
+                const r = frame?.getBoundingClientRect();
+                return {
+                    vw,
+                    scrollWidth: document.documentElement.scrollWidth,
+                    frameWidth: r?.width ?? 0,
+                    frameRight: r?.right ?? 0,
+                };
+            });
+            expect(measured.scrollWidth, 'the page must not scroll sideways').toBeLessThanOrEqual(measured.vw);
+            expect(measured.frameWidth, 'the dialog frame must not be wider than the viewport').toBeLessThanOrEqual(
+                measured.vw,
+            );
+            expect(measured.frameRight, 'the dialog frame must not extend past the right edge').toBeLessThanOrEqual(
+                measured.vw + 0.5,
+            );
+
+            await settings.getByRole('button', { name: 'Close', exact: true }).click();
         });
     }
 });

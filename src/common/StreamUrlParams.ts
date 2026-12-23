@@ -5,6 +5,8 @@ export interface StreamParamsInput {
     audioEnabled?: boolean | undefined;
     audioSource?: 'playback' | 'output' | 'mic' | undefined;
     encoderName?: string | undefined;
+    /** Keep the device awake while it is on USB power for this session. */
+    stayAwake?: boolean | undefined;
 }
 
 export interface VideoSettingsInput {
@@ -120,5 +122,9 @@ export function applyStreamParams(url: URL, params: StreamParamsInput, videoSett
 
     if (params.encoderName) {
         url.searchParams.set('videoEncoder', params.encoderName);
+    }
+
+    if (params.stayAwake === true) {
+        url.searchParams.set('stayAwake', 'true');
     }
 }

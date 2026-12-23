@@ -1,18 +1,18 @@
 /* Dark theme (default) */
 :root,
 [data-theme="dark"] {
-    --device-border-color: #444444;
-    --device-list-default-color: #252525;
+    --device-border-color: var(--border-default);
+    --device-list-default-color: var(--surface-1);
     --device-list-hover-color: hsl(218, 17%, 18%);
-    --section-border-color: #5a5a5a;
+    --section-border-color: var(--border-strong);
 }
 
 /* Light theme */
 [data-theme="light"] {
-    --device-border-color: #c0c6cc;
-    --device-list-default-color: #ffffff;
+    --device-border-color: var(--border-default);
+    --device-list-default-color: var(--surface-1);
     --device-list-hover-color: hsl(218, 67%, 95%);
-    --section-border-color: #8f959d;
+    --section-border-color: var(--border-strong);
 }
 
 body.list {
@@ -30,7 +30,7 @@ body.list {
 
 body.list #devices {
     border: 1.5px solid var(--section-border-color, #5a5a5a);
-    border-radius: 8px;
+    border-radius: var(--radius-md);
     margin-top: 35px;
     margin-bottom: 35px;
 }
@@ -74,7 +74,7 @@ body.list #device_list_menu {
 /* Device card */
 #devices .device-list div.device {
     border: 1px solid var(--device-border-color);
-    border-radius: 8px;
+    border-radius: var(--radius-md);
     /* Symmetric horizontal padding so the dark-grey content area sits
        equidistant from the left and right card borders. (The active
        device's 3px green / not-active 3px red left border is outside
@@ -83,13 +83,13 @@ body.list #device_list_menu {
     padding: 8px 14px;
     background: var(--device-list-default-color);
     transition:
-        border-color 0.15s,
-        box-shadow 0.15s;
+        border-color var(--dur-fast) var(--ease-standard),
+        box-shadow var(--dur-fast) var(--ease-standard);
 }
 
 #devices .device-list div.device:hover {
     border-color: var(--device-list-hover-color);
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
+    box-shadow: var(--shadow-2);
 }
 
 #devices .device-list div.device.active {
@@ -115,15 +115,10 @@ body.list #device_list_menu {
 }
 
 #devices .device-info td.device-label {
-    color: var(--text-color-light, #888);
+    color: var(--text-secondary);
     padding-right: 24px;
     white-space: nowrap;
     width: 1%;
-}
-
-#devices .device-info tr:first-child td:last-child {
-    font-size: 15px;
-    font-weight: 600;
 }
 
 #devices .device-serial {
@@ -131,40 +126,21 @@ body.list #device_list_menu {
     font-size: 12px;
 }
 
-/* Device action buttons (disconnect + sleep/wake) — sibling row to the
-   device-info table. 2-column grid with outer borders on all four sides;
-   border-top is the row divider shared with the services grid above.
-   Inner vertical divider is drawn as a border-right on the first
-   .action-cell (an element edge → integer pixel → crisp rendering, no
-   sub-pixel AA artifacts). */
+/* Device action buttons (disconnect + sleep/wake) — a quiet, wrapping row
+   beneath the primary and secondary actions. */
 #devices .device-list div.device .device-actions {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    grid-template-rows: auto;
-    gap: 0;
-    border-top: 1px solid var(--device-border-color);
-    border-left: 1px solid var(--device-border-color);
-    border-right: 1px solid var(--device-border-color);
-    border-bottom: 1px solid var(--device-border-color);
-    padding: 0;
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    margin-top: var(--space-2);
 }
 
-/* Each action button lives inside an .action-cell that stretches to
-   fill its grid cell. The cell's right border (first cell only) is
-   the inner vertical divider. */
+/* Each action button keeps its .action-cell wrapper, but the row is now
+   quiet beneath the primary connect action rather than a bordered grid. */
 #devices .device-list div.device .device-actions > .action-cell {
-    justify-self: stretch;
-    align-self: stretch;
     display: flex;
     align-items: center;
-    justify-content: flex-start;
-    padding: 0 8px;
-    height: 36px;
-    box-sizing: border-box;
-}
-
-#devices .device-list div.device .device-actions > .action-cell:nth-child(1) {
-    border-right: 1px solid var(--device-border-color);
+    padding: 0;
 }
 
 #devices .device-list div.device .device-actions:empty {
@@ -173,7 +149,7 @@ body.list #device_list_menu {
 
 #devices .device-list .disconnect-btn {
     border: 0.5px solid var(--danger-color);
-    border-radius: 6px;
+    border-radius: var(--radius-sm);
     background: transparent;
     color: var(--danger-color);
     padding: 2px 8px;
@@ -195,7 +171,7 @@ body.list #device_list_menu {
 
 /* Sleep/wake button */
 #devices .device-list .sleep-wake-btn {
-    border-radius: 6px;
+    border-radius: var(--radius-sm);
     background: transparent;
     padding: 2px 8px;
     font-size: var(--font-size);
@@ -216,8 +192,8 @@ body.list #device_list_menu {
 }
 
 #devices .device-list .sleep-wake-btn.state-unknown {
-    border: 0.5px solid var(--text-color-light, #888);
-    color: var(--text-color-light, #888);
+    border: 0.5px solid var(--text-secondary);
+    color: var(--text-secondary);
 }
 
 #devices .device-list .sleep-wake-btn.state-off:hover:not(:disabled) {
@@ -233,94 +209,14 @@ body.list #device_list_menu {
     cursor: not-allowed;
 }
 
-/* Modal-launch buttons — 2x2 grid filled column-first:
-   left col = [shell][list files], right col = [connect][configure stream].
-   Outer borders on left/right; border-top is the row divider shared with
-   the device-info table above. Inner cross dividers are drawn as
-   border-right / border-bottom on the cells (the .desc-block items
-   themselves stretch to fill their cell). Borders sit at element edges
-   (integer pixels) so they render crisply, unlike 1px grid-track
-   dividers which can land on sub-pixel positions and anti-alias. */
-#devices .device-list div.device .services {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    grid-template-rows: auto auto;
-    grid-auto-flow: column;
-    gap: 0;
-    border-top: 1px solid var(--device-border-color);
-    border-left: 1px solid var(--device-border-color);
-    border-right: 1px solid var(--device-border-color);
-    padding: 0;
-}
-
-/* Each .desc-block (modal-launch cell) stretches to fill its grid cell.
-   Padding gives breathing room around the inner button (which carries
-   the blue border — moved off .desc-block so .desc-block can act as
-   the gray-bordered cell). */
-#devices .device-list div.device .services > .desc-block {
-    justify-self: stretch;
-    align-self: stretch;
-    display: flex;
-    align-items: center;
-    justify-content: flex-start;
-    padding: 0 8px;
-    margin: 0;
-    border: none;
-    border-radius: 0;
-    overflow: visible;
-    height: 36px;
-    box-sizing: border-box;
-}
-
-/* Cross dividers via cell borders. With grid-auto-flow: column over 2
-   rows: nth-child(1)=top-left, (2)=bottom-left, (3)=top-right,
-   (4)=bottom-right. Top-left gets right + bottom; bottom-left gets
-   right; top-right gets bottom; bottom-right gets none. For inactive
-   devices (3 buttons, no `connect`), nth-child(3) is `config stream`
-   sitting at top-right with border-bottom — that's fine; the line
-   ends at the cell boundary regardless of whether anything below
-   occupies the empty bottom-right cell. */
-#devices .device-list div.device .services > .desc-block:nth-child(1) {
-    border-right: 1px solid var(--device-border-color);
-    border-bottom: 1px solid var(--device-border-color);
-}
-#devices .device-list div.device .services > .desc-block:nth-child(2) {
-    border-right: 1px solid var(--device-border-color);
-}
-#devices .device-list div.device .services > .desc-block:nth-child(3) {
-    border-bottom: 1px solid var(--device-border-color);
-}
-
-/* Insecure-origin notice — spans both columns beneath the modal-launch grid.
-   WebCodecs is secure-context-only, so at http://<lan-ip> no player registers
-   and the `connect` cell is absent entirely. Without this the card just looked
-   like it had one fewer button, with nothing to explain the missing stream. */
-#devices .device-list div.device .services > .insecure-origin-notice {
-    grid-column: 1 / -1;
-    padding: 8px;
-    border-top: 1px solid var(--device-border-color);
-    color: var(--warning-color);
-    font-size: 12px;
-    line-height: 1.4;
-    text-align: left;
-}
-
-#devices .device-list div.device .services:last-child {
-    padding-bottom: 0;
-}
-
-#devices .device-list div.device .services:first-of-type {
-    margin-top: 8px;
-}
-
-/* .desc-block default styles for places OUTSIDE the services grid
-   (kept for any other consumer). Inside the services grid, .desc-block
-   acts as a cell; the blue border is moved to the inner button/link. */
+/* .desc-block default styles. The device-card rules below override these per
+   section: the primary connect is a filled button, tools are neutral outlined
+   buttons, and the action row keeps its own button styling. */
 #devices .device-list div.desc-block {
     margin: 0;
     display: inline-flex;
     align-items: center;
-    border-radius: 6px;
+    border-radius: var(--radius-sm);
     overflow: hidden;
     white-space: nowrap;
 }
@@ -348,12 +244,12 @@ body.list #device_list_menu {
 
 /* Action buttons and links styled as buttons. Blue border moved here
    from .desc-block so the parent .desc-block can act as a grid cell
-   (with gray cell borders) without an outer blue border around it. */
+   without an outer blue border around it. */
 /* biome-ignore-start lint/style/noDescendingSpecificity: intentional source order; reordering would change the cascade */
 #devices .device-list div.desc-block .action-button,
 #devices .device-list div.desc-block a {
     border: 0.5px solid var(--accent-color);
-    border-radius: 6px;
+    border-radius: var(--radius-sm);
     background-color: transparent;
     color: var(--accent-color);
     text-decoration: none;
@@ -370,6 +266,205 @@ body.list #device_list_menu {
     background-color: var(--device-list-hover-color);
 }
 
+/* Card actions — primary connect, then a quiet row of secondary tools, then
+   the existing disconnect/sleep actions. The old 2x2 equal-weight grid is
+   gone, but every cell keeps its original class and link/button contract. */
+#devices .device-list div.device .device-head {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+#devices .device-list div.device .device-name-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+}
+
+#devices .device-list div.device .device-head-meta {
+    color: var(--text-secondary);
+    font-size: 12px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+#devices .device-list div.device .device-hint:empty {
+    display: none;
+}
+
+#devices .device-list div.device .device-hint {
+    color: var(--warning-color);
+    font-size: 12px;
+    line-height: 1.4;
+}
+
+#devices .device-list div.device .device-status {
+    flex: 0 0 auto;
+    padding: 2px 8px;
+    border: 1px solid currentColor;
+    border-radius: var(--radius-pill);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+}
+
+#devices .device-list div.device .device-status--online {
+    color: var(--success-color);
+    background: var(--success-hover-bg);
+}
+
+#devices .device-list div.device .device-status--authorizing,
+#devices .device-list div.device .device-status--connecting {
+    color: var(--warning-color);
+    background: var(--status-warning-bg);
+}
+
+#devices .device-list div.device .device-status--offline {
+    color: var(--text-secondary);
+    background: transparent;
+}
+
+#devices .device-list div.device .services {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    margin-top: var(--space-2);
+}
+
+#devices .device-list div.device .device-primary {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+#devices .device-list div.device .device-primary:empty {
+    display: none;
+}
+
+#devices .device-list div.device .device-primary .desc-block {
+    display: block;
+    margin: 0;
+    overflow: visible;
+}
+
+#devices .device-list div.device .device-primary .desc-block a.link-stream {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    box-sizing: border-box;
+    width: 100%;
+    min-height: 38px;
+    padding: 0 var(--space-3);
+    border: 1px solid var(--accent-color);
+    border-radius: var(--radius-sm);
+    background: var(--accent-color);
+    color: var(--text-on-accent);
+    font-family: var(--font-sans);
+    font-size: var(--text-md);
+    font-weight: 600;
+    text-decoration: none;
+}
+
+#devices .device-list div.device .device-primary .desc-block a.link-stream:hover {
+    border-color: var(--accent-hover);
+    background: var(--accent-hover);
+}
+
+#devices .device-list div.device .device-tools {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+#devices .device-list div.device .device-tools:empty {
+    display: none;
+}
+
+#devices .device-list div.device .device-tools > .desc-block {
+    margin: 0;
+    height: auto;
+    overflow: visible;
+}
+
+#devices .device-list div.device .device-tools .desc-block a,
+#devices .device-list div.device .device-tools .desc-block .action-button {
+    display: inline-flex;
+    align-items: center;
+    min-height: 30px;
+    padding: 0 var(--space-2);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    font-size: var(--text-sm);
+    text-decoration: none;
+    cursor: pointer;
+}
+
+#devices .device-list div.device .device-tools .desc-block a:hover,
+#devices .device-list div.device .device-tools .desc-block .action-button:hover {
+    border-color: var(--border-strong);
+    background: var(--surface-3);
+    color: var(--text-primary);
+}
+
+#devices .device-list div.device .device-meta {
+    margin-top: var(--space-1);
+    padding-top: var(--space-2);
+    border-top: 1px solid var(--border-subtle);
+}
+
+#devices .device-list div.device .device-meta summary {
+    color: var(--text-secondary);
+    font-size: 12px;
+    cursor: pointer;
+}
+
+#devices .device-list div.device .device-meta .device-info {
+    width: 100%;
+    margin-top: var(--space-2);
+    border-collapse: collapse;
+    font-size: 12px;
+}
+
+#devices .device-list div.device .device-meta .device-info td {
+    padding: 2px 0;
+    vertical-align: top;
+}
+
+#devices .device-list div.device .device-meta .device-info td.device-label {
+    width: 1%;
+    padding-right: var(--space-4);
+    color: var(--text-secondary);
+    white-space: nowrap;
+}
+
+#devices .device-list div.device .device-meta .device-serial {
+    font-family: var(--font-mono);
+    font-size: 11px;
+}
+
+/* The connect cell is absent on insecure origins (WebCodecs is
+   secure-context-only), so say why instead of silently showing fewer
+   buttons. */
+#devices .device-list div.device .insecure-origin-notice {
+    padding: 8px;
+    border: 1px solid var(--warning-color);
+    border-radius: var(--radius-sm);
+    color: var(--warning-color);
+    font-size: 12px;
+    line-height: 1.4;
+    text-align: left;
+}
+
+/* The .desc-block defaults and inactive aliases are declared above the
+   device-card action rules so the more specific card selectors win. */
+
 /* Tracker block — inherits grid layout so device cards flow correctly.
    The column floor is clamped to the container: a bare 340px floor held a
    column wider than a phone, and the whole page scrolled sideways below ~383px. */
@@ -384,7 +479,7 @@ body.list #device_list_menu {
     padding: 0 0 8px 0;
     font-size: 18px;
     font-weight: 600;
-    color: var(--text-color, #eee);
+    color: var(--text-primary);
     grid-column: 1 / -1;
 }
 
@@ -398,13 +493,19 @@ body.list #device_list_menu {
 /* Device name row — inline label editor */
 #devices .device-name-cell {
     position: relative;
+    flex: 1 1 auto;
+    min-width: 0;
     /* biome-ignore lint/complexity/noImportantStyles: targeted override of the row's base padding for the inline name-editor affordance */
     padding-right: 28px !important;
 }
 
 #devices .device-name-text {
+    display: block;
+    overflow: hidden;
     font-size: 15px;
     font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 #devices .device-name-text.unnamed {
@@ -421,7 +522,7 @@ body.list #device_list_menu {
     background: transparent;
     border: none;
     cursor: pointer;
-    color: var(--text-color-light, #888);
+    color: var(--text-secondary);
     padding: 2px;
     line-height: 1;
     opacity: 0.6;
@@ -429,15 +530,15 @@ body.list #device_list_menu {
 
 #devices .device-name-edit-btn:hover {
     opacity: 1;
-    color: var(--text-color, #ddd);
+    color: var(--text-primary);
 }
 
 #devices .device-name-input {
     width: calc(100% - 24px);
-    background: var(--stream-bg-color, #333);
-    border: 1px solid var(--text-color-light, #888);
-    border-radius: 4px;
-    color: var(--text-color, #ddd);
+    background: var(--stream-bg);
+    border: 1px solid var(--text-secondary);
+    border-radius: var(--radius-xs);
+    color: var(--text-primary);
     font-size: 14px;
     padding: 2px 6px;
 }
@@ -451,5 +552,6 @@ a.link-stream .kind-icon {
     margin-left: 6px;
     width: 14px;
     height: 14px;
+    fill: currentColor;
     vertical-align: middle;
 }

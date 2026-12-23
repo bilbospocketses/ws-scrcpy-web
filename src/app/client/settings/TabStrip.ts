@@ -51,15 +51,20 @@ export class TabStrip {
         this.strip = document.createElement('div');
         this.strip.className = 'settings-tabs';
         this.strip.setAttribute('role', 'tablist');
+        this.strip.setAttribute('aria-label', 'Settings sections');
         this.panel = document.createElement('div');
         this.panel.className = 'settings-tab-panel';
 
         for (const tab of tabs) {
+            const panelId = this.panelId(tab.id);
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.className = 'settings-tab';
+            btn.id = this.tabId(tab.id);
             btn.textContent = tab.label;
             btn.setAttribute('role', 'tab');
+            btn.setAttribute('aria-controls', panelId);
+            btn.tabIndex = -1;
             btn.addEventListener('click', () => this.activate(tab.id));
             this.buttons.set(tab.id, btn);
             this.strip.appendChild(btn);
@@ -68,13 +73,59 @@ export class TabStrip {
             // now, hidden until its tab is active. `built` still exists so
             // `activate()` has an O(1) lookup instead of re-finding tabs' DOM.
             const body = tab.build();
+            this.decoratePanel(body, tab.id);
             body.hidden = true;
             this.built.set(tab.id, body);
             this.panel.appendChild(body);
         }
 
+        this.strip.addEventListener('keydown', this.onKeyDown);
         if (tabs.length > 0) this.activate(tabs[0]!.id);
     }
+
+    private tabId(id: string): string {
+        return `settings-tab-${id}`;
+    }
+
+    private panelId(id: string): string {
+        return `settings-panel-${id}`;
+    }
+
+    private decoratePanel(body: HTMLElement, id: string): void {
+        body.id = this.panelId(id);
+        body.setAttribute('role', 'tabpanel');
+        body.setAttribute('aria-labelledby', this.tabId(id));
+    }
+
+    private onKeyDown = (event: KeyboardEvent): void => {
+        const target = event.target as HTMLElement | null;
+        if (target?.getAttribute('role') !== 'tab') return;
+        const ids = this.tabs.map((tab) => tab.id);
+        const current = ids.indexOf(this.active);
+        if (current === -1) return;
+        let next = current;
+        switch (event.key) {
+            case 'ArrowRight':
+                next = (current + 1) % ids.length;
+                break;
+            case 'ArrowLeft':
+                next = (current - 1 + ids.length) % ids.length;
+                break;
+            case 'Home':
+                next = 0;
+                break;
+            case 'End':
+                next = ids.length - 1;
+                break;
+            default:
+                return;
+        }
+        const nextId = ids[next];
+        if (!nextId) return;
+        event.preventDefault();
+        this.activate(nextId);
+        this.buttons.get(nextId)?.focus();
+    };
 
     getElement(): HTMLElement {
         return this.strip;
@@ -101,8 +152,12 @@ export class TabStrip {
             body.hidden = tabId !== id;
         }
         for (const [tabId, btn] of this.buttons) {
-            btn.setAttribute('aria-selected', tabId === id ? 'true' : 'false');
-            btn.classList.toggle('settings-tab--active', tabId === id);
+            const selected = tabId === id;
+            btn.setAttribute('aria-selected', selected ? 'true' : 'false');
+            btn.classList.toggle('settings-tab--active', selected);
+            // Roving tabindex: one stop for the whole strip; Arrow/Home/End
+            // move between the buttons inside it.
+            btn.tabIndex = selected ? 0 : -1;
         }
     }
 
@@ -122,6 +177,7 @@ export class TabStrip {
     replaceTabBody(id: string, body: HTMLElement): void {
         const old = this.built.get(id);
         if (!old) return;
+        this.decoratePanel(body, id);
         body.hidden = id !== this.active;
         old.replaceWith(body);
         this.built.set(id, body);

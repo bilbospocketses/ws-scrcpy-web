@@ -6,7 +6,7 @@
     margin: 1rem auto;
     max-width: 960px;
     padding: 0.75rem 1rem;
-    border-radius: 6px;
+    border-radius: var(--radius-sm);
     background-color: rgba(var(--accent-rgb), 0.08);
     border: 1px solid var(--border-muted);
     border-left: 3px solid var(--accent-color);
@@ -40,7 +40,7 @@
 .bookmark-reminder-got-it,
 .bookmark-reminder-never {
     padding: 0.35rem 0.85rem;
-    border-radius: 4px;
+    border-radius: var(--radius-xs);
     border: 1px solid var(--text-color);
     background: transparent;
     color: var(--text-color);

@@ -24,6 +24,28 @@ describe('document language (WCAG 3.1.1)', () => {
     });
 });
 
+describe('mobile viewport and safe areas', () => {
+    it('both documents opt into viewport-fit=cover', () => {
+        for (const file of ['public/index.html', 'public/embed.html']) {
+            expect(read(file), file).toMatch(/name="viewport"[^>]*viewport-fit=cover/i);
+        }
+    });
+
+    it('the home page has a narrow-screen gutter overridden inside the safe area', () => {
+        const home = read('src/style/home.css');
+        expect(home).toMatch(/@media\s*\(max-width:\s*640px\)/);
+        expect(home).toMatch(/env\(safe-area-inset-left\)/);
+    });
+});
+
+describe('keyboard focus on the Settings tabs', () => {
+    it('paints the app accent ring on a focused tab', () => {
+        const modal = read('src/style/modal.css');
+        expect(modal).toMatch(/dialog\.settings-modal \.settings-tab:focus-visible/);
+        expect(modal).toMatch(/outline:\s*2px solid var\(--accent-color\)/);
+    });
+});
+
 describe('reflow (WCAG 1.4.10)', () => {
     it('no auto-fill grid holds a fixed minimum column wider than a phone', () => {
         // `repeat(auto-fill, minmax(340px, 1fr))` never lays a column narrower than
