@@ -1,5 +1,6 @@
 import { CommandControlMessage } from '../../controlMessage/CommandControlMessage';
 import { KeyCodeControlMessage } from '../../controlMessage/KeyCodeControlMessage';
+import { TextControlMessage } from '../../controlMessage/TextControlMessage';
 import type { BasePlayer } from '../../player/BasePlayer';
 import { ToolBox } from '../../toolbox/ToolBox';
 import { ToolBoxButton } from '../../toolbox/ToolBoxButton';
@@ -7,6 +8,7 @@ import { ToolBoxCheckbox } from '../../toolbox/ToolBoxCheckbox';
 import type { ToolBoxElement } from '../../toolbox/ToolBoxElement';
 import SvgImage from '../../ui/SvgImage';
 import KeyEvent from '../android/KeyEvent';
+import { SendTextModal } from '../client/SendTextModal';
 import type { StreamClientScrcpy } from '../client/StreamClientScrcpy';
 
 const BUTTONS = [
@@ -183,6 +185,14 @@ export class GoogToolBox extends ToolBox {
             }
         });
         elements.push(clipSet);
+
+        const sendText = new ToolBoxButton('Send text as key presses', SvgImage.Icon.SEND_TEXT);
+        sendText.addEventListener('click', () => {
+            new SendTextModal((text) => {
+                client.sendMessage(new TextControlMessage(text));
+            });
+        });
+        elements.push(sendText);
 
         return new GoogToolBox(elements);
     }
