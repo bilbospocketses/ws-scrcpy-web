@@ -121,7 +121,8 @@ export function parseAudioEncodersFromDumpsys(output: string): string[] {
     while ((match = regex.exec(output)) !== null) {
         const name = match[1];
         if (name === undefined) continue;
-        if (encoderNameHasPart(name, ['opus', 'aac', 'flac'])) {
+        // dumpsys prints an encoder once per media type it supports: list it once.
+        if (encoderNameHasPart(name, ['opus', 'aac', 'flac']) && !found.includes(name)) {
             found.push(name);
         }
     }

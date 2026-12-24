@@ -108,6 +108,13 @@ describe('parseAudioEncodersFromDumpsys', () => {
         ]);
     });
 
+    it('lists an encoder once, where it first appears, when dumpsys repeats it', () => {
+        const out = ['c2.b.aac.encoder', 'c2.a.opus.encoder', 'c2.b.aac.encoder', 'c2.a.opus.encoder']
+            .map((name) => `Encoder "${name}" supports `)
+            .join('\n');
+        expect(parseAudioEncodersFromDumpsys(out)).toEqual(['c2.b.aac.encoder', 'c2.a.opus.encoder']);
+    });
+
     it('returns an empty list for output with no encoder lines', () => {
         expect(parseAudioEncodersFromDumpsys('nothing here')).toEqual([]);
     });

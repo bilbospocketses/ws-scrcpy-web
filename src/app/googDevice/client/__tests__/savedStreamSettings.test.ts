@@ -22,10 +22,17 @@ import { WebCodecsPlayer } from '../../../player/WebCodecsPlayer';
  * URL is what the server would be asked for.
  */
 
-const { probeMock, sockets, undecodable } = vi.hoisted(() => ({
+const { probeMock, sockets, undecodable, touchRelease, stream } = vi.hoisted(() => ({
     probeMock: vi.fn(),
     sockets: [] as string[],
     undecodable: new Set<string>(),
+    touchRelease: vi.fn(),
+    stream: {
+        /** The stream the toolbar was built for, as its buttons hold it. */
+        client: undefined as { refreshStream(): void } | undefined,
+        /** Thrown instead of answering whether the browser decodes a codec. */
+        decodeError: undefined as Error | undefined,
+    },
 }));
 
 vi.mock('../../../client/DeviceProbeClient', () => ({ DeviceProbeClient: { probe: probeMock } }));
@@ -48,7 +55,8 @@ vi.mock('../../../ScrcpyDemuxer', () => ({
 
 vi.mock('../../toolbox/GoogToolBox', () => ({
     GoogToolBox: {
-        createToolBox: () => {
+        createToolBox: (_udid: string, _player: unknown, client: { refreshStream(): void }) => {
+            stream.client = client;
             const holder = document.createElement('div');
             return { getHolderElement: () => holder };
         },
@@ -57,14 +65,19 @@ vi.mock('../../toolbox/GoogToolBox', () => ({
 
 vi.mock('../../../interactionHandler/FeaturedInteractionHandler', () => ({
     FeaturedInteractionHandler: class {
-        release(): void {}
+        release(): void {
+            touchRelease();
+        }
         setDpadMode(): void {}
     },
 }));
 
 vi.mock('../../../player/webCodecsConfig', async (importOriginal) => ({
     ...(await importOriginal<typeof import('../../../player/webCodecsConfig')>()),
-    probeDecodeSupport: async (codec: string) => !undecodable.has(codec),
+    probeDecodeSupport: async (codec: string) => {
+        if (stream.decodeError) throw stream.decodeError;
+        return !undecodable.has(codec);
+    },
 }));
 
 import { startStream } from '../../../public/startStream';
@@ -150,10 +163,35 @@ function choose(name: string, value: string): void {
     select.dispatchEvent(new Event('change'));
 }
 
-function turnAudioOff(): void {
-    const box = field<HTMLInputElement>('audioEnabled');
-    box.checked = false;
+function tick(name: string, checked: boolean): void {
+    const box = field<HTMLInputElement>(name);
+    box.checked = checked;
     box.dispatchEvent(new Event('change'));
+}
+
+const turnAudioOff = () => tick('audioEnabled', false);
+const turnAudioOn = () => tick('audioEnabled', true);
+
+/** The audio group as it stands: enabled, source, codec. */
+const audioChoice = () => [
+    field<HTMLInputElement>('audioEnabled').checked,
+    field<HTMLSelectElement>('audioSource').value,
+    field<HTMLSelectElement>('audioCodec').value,
+];
+
+/** Every field of the dialog, by id, with whether it can be edited. */
+function formState(): Record<string, unknown> {
+    const fields = document.querySelectorAll<HTMLInputElement | HTMLSelectElement>('dialog input, dialog select');
+    return Object.fromEntries(
+        Array.from(fields, (f) => [f.id, `${f.type === 'checkbox' ? f.checked : f.value}/${f.disabled}`]),
+    );
+}
+
+/** Like openDialog, also where no player is registered and the status is not `ready`. */
+async function openSettled(): Promise<ConfigureScrcpy> {
+    const dialog = newDialog();
+    await waitFor(() => expect(settingsButton('save')?.disabled).toBe(false));
+    return dialog;
 }
 
 /** The settings row's buttons by position: save renames itself for a moment after a click. */
@@ -228,6 +266,9 @@ beforeEach(() => {
     rows = {};
     sockets.length = 0;
     undecodable.clear();
+    touchRelease.mockClear();
+    stream.client = undefined;
+    stream.decodeError = undefined;
     probeMock.mockReset();
     probeMock.mockResolvedValue(PROBE);
     reloadPage();
@@ -323,6 +364,136 @@ describe('the load button', () => {
         choose('videoCodec', 'h264');
         settingsButton('load').click();
         expect(videoCodec()).toBe('h264');
+        expect(encoder()).toBe(AVC);
+    });
+
+    it('brings back the saved audio settings', async () => {
+        rows[SERIAL] = { audio: { enabled: false, source: 'mic', codec: 'aac' } };
+        await openDialog();
+        const saved = formState();
+        turnAudioOn();
+        choose('audioSource', 'output');
+        choose('audioCodec', 'flac');
+        settingsButton('load').click();
+        expect(formState()).toEqual(saved);
+        expect(audioChoice()).toEqual([false, 'mic', 'aac']);
+    });
+
+    it('brings back what was saved since the dialog opened', async () => {
+        await openDialog();
+        choose('audioSource', 'mic');
+        choose('audioCodec', 'aac');
+        settingsButton('save').click();
+        choose('audioSource', 'output');
+        choose('audioCodec', 'flac');
+        settingsButton('load').click();
+        expect(audioChoice()).toEqual([true, 'mic', 'aac']);
+    });
+
+    it('leaves the audio choices alone when none were saved', async () => {
+        await openDialog();
+        choose('audioCodec', 'flac');
+        settingsButton('load').click();
+        expect(audioChoice()).toEqual([true, 'output', 'flac']);
+    });
+
+    it('brings back a saved max size after fit to screen was ticked over another one', async () => {
+        const video = videoRow('h264', AVC);
+        rows[SERIAL] = {
+            video: { ...video, settings: { ...(video['settings'] as object), bounds: { width: 800, height: 600 } } },
+        };
+        await openDialog();
+        field<HTMLInputElement>('maxWidth').value = '111';
+        field<HTMLInputElement>('maxHeight').value = '222';
+        tick('fit_to_screen', true);
+        settingsButton('load').click();
+        expect(field<HTMLInputElement>('maxWidth').value).toBe('800');
+        expect(field<HTMLInputElement>('maxHeight').value).toBe('600');
+    });
+});
+
+describe('the reset button', () => {
+    /** A saved row in which every field differs from its default. */
+    const changedRow = (): Row => ({
+        video: {
+            codec: 'vp8',
+            settings: {
+                bitrate: 1048576,
+                maxFps: 42,
+                iFrameInterval: 9,
+                bounds: { width: 800, height: 600 },
+                codecOptions: 'profile:int=1',
+                encoderName: VP8,
+            },
+            fit: true,
+        },
+        audio: { enabled: false, source: 'mic', codec: 'aac' },
+    });
+
+    /** The whole form of a dialog opened for a device with nothing saved. */
+    async function defaultForm(): Promise<Record<string, unknown>> {
+        const dialog = await openSettled();
+        const state = formState();
+        await closeDialog(dialog);
+        reloadPage();
+        return state;
+    }
+
+    it.each([
+        ['a registered player', () => [WebCodecsPlayer]],
+        ['no player registered', () => []],
+    ])('puts every field back to its default and saves nothing, with %s', async (_what, players) => {
+        vi.mocked(StreamClientScrcpy.getPlayers).mockReturnValue(players());
+        const defaults = await defaultForm();
+        rows[SERIAL] = changedRow();
+        await openSettled();
+        const saved = formState();
+        for (const [name, value] of Object.entries(defaults)) {
+            // The display is the one field with a single choice.
+            if (!name.startsWith('displayId_')) expect(saved[name], name).not.toEqual(value);
+        }
+
+        settingsButton('reset').click();
+        expect(formState()).toEqual(defaults);
+        expect(rows[SERIAL]).toEqual(changedRow());
+    });
+
+    it('picks the hardware encoder of the default codec', async () => {
+        probeMock.mockResolvedValue({ ...PROBE, videoEncoders: [AVC, HEVC, HW_HEVC] });
+        rows[SERIAL] = { video: videoRow('h264', AVC) };
+        await openDialog();
+        settingsButton('reset').click();
+        expect([videoCodec(), encoder()]).toEqual(['h265', HW_HEVC]);
+    });
+
+    it('is not undone by a probe that answers after it', async () => {
+        const defaults = await defaultForm();
+        rows[SERIAL] = changedRow();
+        const answer = holdProbe();
+        newDialog();
+        await waitFor(() => expect(status()).toBe('probing...'));
+        settingsButton('reset').click();
+        answer(PROBE);
+        await waitFor(() => expect(status()).toBe('ready'));
+        expect(formState()).toEqual(defaults);
+    });
+});
+
+describe('a dialog whose probe failed', () => {
+    it('still shows the saved video and audio values', async () => {
+        const video = videoRow('h264', AVC);
+        rows[SERIAL] = {
+            video: { ...video, fit: true },
+            audio: { enabled: false, source: 'mic', codec: 'aac' },
+        };
+        probeMock.mockRejectedValue(new Error('down'));
+        newDialog();
+        await waitFor(() => expect(status()).toBe('probe failed: down'));
+        expect(field<HTMLInputElement>('maxFps').value).toBe('30');
+        expect(field<HTMLInputElement>('bitrate').value).toBe('1048576');
+        expect(field<HTMLInputElement>('fit_to_screen').checked).toBe(true);
+        expect(field<HTMLInputElement>('audioEnabled').checked).toBe(false);
+        expect(field<HTMLSelectElement>('audioSource').value).toBe('mic');
     });
 });
 
@@ -491,6 +662,69 @@ describe('the card connect button (DeviceTracker.openConnectModal)', () => {
         // Everything startStream was going to do after the probe has now run.
         await started.mock.results[0]!.value;
         expect(sockets).toHaveLength(0);
+        // No close event is coming, so the touch handler has to go with the window.
+        expect(touchRelease).toHaveBeenCalledOnce();
+    });
+
+    it('opens one stream, with the saved codec, when refresh is pressed while the probe is out', async () => {
+        rows[SERIAL] = { video: videoRow('vp8', VP8) };
+        const started = vi.spyOn(StreamClientScrcpy.prototype, 'startStream');
+        const answer = holdProbe();
+        await pressConnect();
+        await waitFor(() => expect(probeMock).toHaveBeenCalledOnce());
+
+        stream.client!.refreshStream();
+        expect(sockets).toHaveLength(0);
+        answer(PROBE);
+        await started.mock.results[0]!.value;
+        expect(sockets.map(asked)).toMatchObject([{ videoCodec: 'vp8', encoderName: VP8 }]);
+    });
+
+    it('starts nothing when refresh reaches a stream that was stopped', async () => {
+        await connectFromCard();
+        Array.from(document.querySelectorAll<HTMLElement>('dialog.connect-modal .modal-close')).at(-1)!.click();
+        stream.client!.refreshStream();
+        expect(sockets).toHaveLength(1);
+        expect(touchRelease).toHaveBeenCalledOnce();
+    });
+});
+
+describe('stopping a stream before it has connected', () => {
+    function start(onError = vi.fn()) {
+        const started = vi.spyOn(StreamClientScrcpy.prototype, 'startStream');
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const handle = startStream(container, UDID, { onError });
+        return { container, handle, onError, done: () => started.mock.results[0]!.value as Promise<void> };
+    }
+
+    it('starts nothing when the saved settings have not loaded yet', async () => {
+        const { container, handle, onError, done } = start();
+        handle.stop();
+        await done();
+        expect(container.querySelector('.device-view')).toBeNull();
+        expect(probeMock).not.toHaveBeenCalled();
+        expect(sockets).toHaveLength(0);
+        expect(onError).not.toHaveBeenCalled();
+    });
+
+    it('reports no error when choosing a codec fails after the stop', async () => {
+        const answer = holdProbe();
+        const { handle, onError, done } = start();
+        await waitFor(() => expect(probeMock).toHaveBeenCalledOnce());
+        handle.stop();
+        stream.decodeError = new Error('decoder gone');
+        answer(PROBE);
+        await done();
+        expect(onError).not.toHaveBeenCalled();
+        expect(sockets).toHaveLength(0);
+    });
+
+    it('still reports that error to a stream that was not stopped', async () => {
+        const { onError, done } = start();
+        stream.decodeError = new Error('decoder gone');
+        await expect(done()).rejects.toThrow('decoder gone');
+        expect(onError).toHaveBeenCalledExactlyOnceWith(stream.decodeError);
     });
 });
 

@@ -404,6 +404,7 @@ export class StreamClientScrcpy
     };
 
     private isRefreshing = false;
+    /** Set once, by a stop, and never cleared: an instance runs one stream. */
     private isStopping = false;
 
     public onDisconnected = (ev?: CloseEvent): void => {
@@ -443,7 +444,6 @@ export class StreamClientScrcpy
         fitToScreen,
         deviceKind,
     }: StartParams): Promise<void> {
-        this.isStopping = false;
         if (!udid) {
             throw Error(`Invalid udid value: "${udid}"`);
         }
@@ -454,6 +454,8 @@ export class StreamClientScrcpy
         // ConfigureScrcpy.init / DeviceTracker handler) and self-sufficient on a
         // direct deep-link where no modal precedes startStream.
         await settingsService.hydrateDevice(udid);
+        // Stopped before there was anything on the page to take down.
+        if (this.isStopping) return;
 
         this.fitToScreen = fitToScreen;
         if (!player) {
@@ -504,6 +506,10 @@ export class StreamClientScrcpy
             this.audioPlayer = undefined;
             if (this.player) this.player.stop();
             this.clipboardPrompt.dispose();
+            // onDisconnected releases it too, but a stream stopped before its
+            // socket exists gets no close event.
+            this.touchHandler?.release();
+            this.touchHandler = undefined;
         };
 
         this.stopFn = () => stop();
@@ -574,6 +580,7 @@ export class StreamClientScrcpy
                     this.params.encoderName = detected.encoderName;
                 }
             } catch (err) {
+                if (this.isStopping) return;
                 const e = err instanceof Error ? err : new Error(String(err));
                 this.onErrorReceived?.(e);
                 throw e;
@@ -601,6 +608,9 @@ export class StreamClientScrcpy
     }
 
     public stopStream(): void {
+        // Here as well as in stopFn, which does not exist until startStream has
+        // loaded the device's settings.
+        this.isStopping = true;
         if (this.stopFn) {
             this.stopFn();
             this.stopFn = undefined;
@@ -679,6 +689,10 @@ export class StreamClientScrcpy
     }
 
     public refreshStream(): void {
+        // The toolbar is on the page before the first connection: until the
+        // probe has answered there is no codec to reconnect with, and
+        // startStream opens the socket itself. A stopped stream stays stopped.
+        if (this.isStopping || !this.demuxer) return;
         console.log(TAG, 'Refreshing stream (reconnect for fresh keyframe)');
         this.frameSizes.clear();
         this.frameSampleCount = 0;
