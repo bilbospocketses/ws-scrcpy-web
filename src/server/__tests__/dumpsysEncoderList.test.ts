@@ -56,6 +56,38 @@ describe('parseDumpsysEncoders', () => {
         expect(parseDumpsysEncoders(output).videoEncoders).toEqual(['OMX.Exynos.AVC.Encoder']);
     });
 
+    it('keeps names that end with the codec, and names that put the vendor elsewhere', () => {
+        const videoEncoders = [
+            'OMX.qcom.video.encoder.avc',
+            'OMX.qcom.video.encoder.hevc',
+            'OMX.qcom.video.encoder.vp8',
+            'OMX.MTK.VIDEO.ENCODER.AVC',
+            'c2.mtk.hevc.encoder',
+            'OMX.google.h264.encoder',
+        ];
+        const audioEncoders = ['OMX.vendor.audio.encoder.aac'];
+        const output = [...videoEncoders, ...audioEncoders].map((n) => `  Encoder "${n}" supports\n`).join('');
+        expect(parseDumpsysEncoders(output)).toEqual({ videoEncoders, audioEncoders });
+    });
+
+    it('does not take a longer word that contains a codec for the codec', () => {
+        expect(parseDumpsysEncoders('  Encoder "OMX.vendor.avcx.encoder" supports\n').videoEncoders).toEqual([]);
+        expect(parseDumpsysEncoders('  Encoder "OMX.SEC.naac.enc" supports\n').audioEncoders).toEqual([]);
+    });
+
+    it('lists an encoder once when dumpsys names it under two media types', () => {
+        const output = `
+  Encoder "c2.vendor.hevc.encoder" supports
+  Encoder "c2.android.aac.encoder" supports
+  Encoder "c2.vendor.hevc.encoder" supports
+  Encoder "c2.android.aac.encoder" supports
+`;
+        expect(parseDumpsysEncoders(output)).toEqual({
+            videoEncoders: ['c2.vendor.hevc.encoder'],
+            audioEncoders: ['c2.android.aac.encoder'],
+        });
+    });
+
     it('returns empty arrays when the output has no encoder lines', () => {
         expect(parseDumpsysEncoders('')).toEqual({ videoEncoders: [], audioEncoders: [] });
         expect(parseDumpsysEncoders('garbage')).toEqual({ videoEncoders: [], audioEncoders: [] });

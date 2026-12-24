@@ -8,28 +8,32 @@
  */
 
 /**
- * Substrings that identify a codec inside an Android encoder name.
+ * What identifies a codec inside an Android encoder name: one whole
+ * dot-separated part of it, in any case. The part can sit anywhere, the end
+ * included: `c2.mtk.hevc.encoder`, `OMX.Exynos.AVC.Encoder`, but also
+ * `OMX.qcom.video.encoder.avc`, which a match on `.avc.` never saw.
+ * `src/server/dumpsysEncoderList.ts` matches the same way.
  *
  * H.264 and H.265 each have two spellings in the wild, and the difference is
  * not cosmetic: this Pixel 10a reports **both** `c2.android.avc.encoder` (the
- * software one) and `c2.exynos.h264.encoder` (hardware). Matching only `.avc.`
+ * software one) and `c2.exynos.h264.encoder` (hardware). Matching only `avc`
  * hid the hardware encoder completely and quietly forced every h264 session
  * onto the software path.
  */
 export const CODEC_ENCODER_PATTERNS: Record<string, readonly string[]> = {
-    h264: ['.avc.', '.h264.'],
-    h265: ['.hevc.', '.h265.'],
-    av1: ['.av1.'],
-    vp8: ['.vp8.'],
-    vp9: ['.vp9.'],
+    h264: ['avc', 'h264'],
+    h265: ['hevc', 'h265'],
+    av1: ['av1'],
+    vp8: ['vp8'],
+    vp9: ['vp9'],
 };
 
 /** Does this encoder name belong to `codec`, under any of its spellings? */
 export function encoderMatchesCodec(encoderName: string, codec: string): boolean {
     const patterns = CODEC_ENCODER_PATTERNS[codec];
     if (!patterns) return false;
-    const lower = encoderName.toLowerCase();
-    return patterns.some((p) => lower.includes(p));
+    const parts = encoderName.toLowerCase().split('.');
+    return patterns.some((p) => parts.includes(p));
 }
 
 /**
@@ -92,6 +96,56 @@ export function deviceHasEncoderFor(videoEncoders: readonly string[], codec: str
 export function pickEncoderForCodec(videoEncoders: readonly string[], codec: string): string | undefined {
     const matching = videoEncoders.filter((e) => encoderMatchesCodec(e, codec));
     return matching.find((e) => !isSoftwareEncoder(e)) ?? matching[0];
+}
+
+/** The part of a device's saved video settings that says what to encode with. */
+export interface SavedVideo {
+    codec?: string | undefined;
+    settings?: Record<string, unknown> | undefined;
+}
+
+function savedEncoderOf(saved: SavedVideo | undefined): string | undefined {
+    const name = saved?.settings?.['encoderName'];
+    return typeof name === 'string' && name ? name : undefined;
+}
+
+/**
+ * The codec a saved video row means. Rows written up to 0.5.13 have no codec of
+ * their own, only the encoder that was chosen, so there it is the codec that
+ * encoder belongs to.
+ */
+export function savedCodecOf(saved: SavedVideo | undefined): string | undefined {
+    if (saved?.codec) return saved.codec;
+    const encoderName = savedEncoderOf(saved);
+    if (!encoderName) return undefined;
+    return CODEC_PREFERENCE.find((codec) => encoderMatchesCodec(encoderName, codec));
+}
+
+/**
+ * What to stream with for a saved row, given the encoders the device has now.
+ * scrcpy refuses an encoder name the device does not know ("Unknown encoder"),
+ * so a name is only ever sent when this device just listed it.
+ *
+ * - The codec has no encoder on the device: undefined, for automatic selection.
+ * - The saved encoder is gone or is another codec's: the best one for the codec.
+ * - No encoder was saved ("device default"): the codec alone.
+ * - The device's encoders are unknown (no answer, or an answer that lists
+ *   none): the codec alone.
+ */
+export function resolveSavedChoice(
+    saved: SavedVideo | undefined,
+    videoEncoders: readonly string[] | undefined,
+): CodecChoice | undefined {
+    const videoCodec = savedCodecOf(saved);
+    if (!videoCodec) return undefined;
+    if (!videoEncoders?.length) return { videoCodec };
+    if (!deviceHasEncoderFor(videoEncoders, videoCodec)) return undefined;
+    const encoderName = savedEncoderOf(saved);
+    if (!encoderName) return { videoCodec };
+    if (videoEncoders.includes(encoderName) && encoderMatchesCodec(encoderName, videoCodec)) {
+        return { videoCodec, encoderName };
+    }
+    return { videoCodec, encoderName: pickEncoderForCodec(videoEncoders, videoCodec) };
 }
 
 /**

@@ -21,7 +21,12 @@ import { insecureOriginNotice, statusAfterProbe } from '../../secureContext';
 import Util from '../../Util';
 import { Modal } from '../../ui/Modal';
 import VideoSettings from '../../VideoSettings';
-import { CODEC_ENCODER_PATTERNS, encoderMatchesCodec as matchesCodec } from './codecSelection';
+import {
+    CODEC_ENCODER_PATTERNS,
+    encoderMatchesCodec as matchesCodec,
+    pickEncoderForCodec,
+    savedCodecOf,
+} from './codecSelection';
 import type { DeviceTracker } from './DeviceTracker';
 import { StreamClientScrcpy } from './StreamClientScrcpy';
 
@@ -129,10 +134,7 @@ export class ConfigureScrcpy extends Modal {
         this.populateEncoderDropdown('');
         let child;
 
-        // Populate video codec dropdown, preferring H.265 (hardware) then AV1.
-        // Restore the codec the user saved for this device first: the probe
-        // used to always re-pick a default here, which silently discarded a
-        // saved vp8/vp9 (or even h264) choice.
+        // Populate video codec dropdown; applyInitialVideoCodec below selects one
         if (this.videoCodecSelect) {
             while ((child = this.videoCodecSelect.firstChild)) {
                 this.videoCodecSelect.removeChild(child);
@@ -144,7 +146,6 @@ export class ConfigureScrcpy extends Modal {
                 opt.textContent = codec;
                 this.videoCodecSelect!.appendChild(opt);
             });
-            this.applyInitialVideoCodec(videoCodecs);
         }
 
         // Populate audio codec dropdown
@@ -183,18 +184,8 @@ export class ConfigureScrcpy extends Modal {
         // Apply player video settings (may reset dropdowns from stored prefs)
         this.updateVideoSettingsForPlayer();
 
-        // Now that the codec is settled (stored prefs or default), filter encoders to match
-        this.populateEncoderDropdown(this.videoCodecSelect?.value || '');
-        if (this.encoderSelectElement) {
-            const currentEncoder = this.encoderSelectElement.value;
-            if (!currentEncoder) {
-                const opts = Array.from(this.encoderSelectElement.options);
-                const hevcHw = opts.find((o) => /\.mtk\.hevc\.|\.qcom\.hevc\.|\.exynos\.hevc\./i.test(o.value));
-                if (hevcHw) {
-                    this.encoderSelectElement.selectedIndex = hevcHw.index;
-                }
-            }
-        }
+        // Settle the codec (saved or default), and the encoder list with it
+        this.applyInitialVideoCodec();
 
         // Mark ready — unless no player registered on an insecure origin, where
         // the status keeps the notice updateVideoSettingsForPlayer just set.
@@ -202,6 +193,9 @@ export class ConfigureScrcpy extends Modal {
         this.setStatus(status.text, status.kind);
         if (this.connectButton) {
             this.connectButton.disabled = false;
+        }
+        if (this.saveSettingsButton) {
+            this.saveSettingsButton.disabled = false;
         }
     }
 
@@ -219,9 +213,9 @@ export class ConfigureScrcpy extends Modal {
         return matchesCodec(encoderName, codec);
     }
 
+    /** Offer the encoders for `codec` (all of them while it is not known yet) and select the best one. */
     private populateEncoderDropdown(codec: string): void {
         if (!this.encoderSelectElement) return;
-        const previousValue = this.encoderSelectElement.value;
         while (this.encoderSelectElement.firstChild) {
             this.encoderSelectElement.removeChild(this.encoderSelectElement.firstChild);
         }
@@ -235,11 +229,7 @@ export class ConfigureScrcpy extends Modal {
             opt.textContent = value;
             this.encoderSelectElement!.appendChild(opt);
         });
-        if (previousValue && options.includes(previousValue)) {
-            this.encoderSelectElement.value = previousValue;
-        } else if (matching.length > 0) {
-            this.encoderSelectElement.value = matching[0]!;
-        }
+        this.encoderSelectElement.value = pickEncoderForCodec(matching, codec) ?? '';
     }
 
     private onVideoCodecChange = (): void => {
@@ -248,17 +238,34 @@ export class ConfigureScrcpy extends Modal {
     };
 
     /**
-     * Pick the codec the dialog opens with: the device's saved choice when the
-     * browser/device can still use it, otherwise the historical H.265-first
-     * default (H.264 when H.265 is not decodable).
+     * Select the codec saved for this device and the encoder saved with it.
+     * False, changing nothing, when no codec was saved or the device/browser
+     * pair no longer offers it. A saved blank encoder ("device default") stays
+     * blank; one the device no longer has is replaced by the best for the codec.
      */
-    private applyInitialVideoCodec(available: string[]): void {
-        if (!this.videoCodecSelect) return;
-        const savedCodec = settingsService.getDeviceVideo(this.udid)?.codec;
-        if (savedCodec && available.includes(savedCodec)) {
-            this.videoCodecSelect.value = savedCodec;
-            return;
+    private restoreSavedCodec(): boolean {
+        const saved = settingsService.getDeviceVideo(this.udid);
+        const codec = savedCodecOf(saved);
+        if (!codec || !this.videoCodecSelect) return false;
+        if (!Array.from(this.videoCodecSelect.options).some((o) => o.value === codec)) return false;
+        this.videoCodecSelect.value = codec;
+        this.populateEncoderDropdown(codec);
+        const encoderName = saved?.settings?.['encoderName'] || '';
+        const offered = Array.from(this.encoderSelectElement?.options ?? []).find((o) => o.value === encoderName);
+        if (this.encoderSelectElement && offered) {
+            this.encoderSelectElement.selectedIndex = offered.index;
         }
+        return true;
+    }
+
+    /**
+     * Pick the codec the dialog opens with, and the encoder list that goes with
+     * it: the device's saved choice when the browser/device can still use it,
+     * otherwise the historical H.265-first default (H.264 when H.265 is not
+     * decodable).
+     */
+    private applyInitialVideoCodec(): void {
+        if (!this.videoCodecSelect || this.restoreSavedCodec()) return;
         const currentCodec = this.videoCodecSelect.value;
         if (!currentCodec || currentCodec === 'h264') {
             const opts = Array.from(this.videoCodecSelect.options);
@@ -268,6 +275,7 @@ export class ConfigureScrcpy extends Modal {
             }
             // H.264 stays as default if H.265 unavailable; AV1 is software-only and slow
         }
+        this.populateEncoderDropdown(this.videoCodecSelect.value);
     }
 
     /**
@@ -768,6 +776,10 @@ export class ConfigureScrcpy extends Modal {
         const saveSettingsButton = (this.saveSettingsButton = document.createElement('button'));
         saveSettingsButton.classList.add('button');
         saveSettingsButton.textContent = 'save';
+        // Until the probe answers, the codec and encoder lists are empty: a
+        // save then would store blanks over a good row. onProbeResult enables
+        // it; after a failed probe it stays disabled, like connect.
+        saveSettingsButton.disabled = true;
         saveSettingsButton.addEventListener('click', this.saveSettings);
         settingsRow.appendChild(saveSettingsButton);
 
@@ -805,6 +817,7 @@ export class ConfigureScrcpy extends Modal {
 
     private loadSettings = (): void => {
         this.updateVideoSettingsForPlayer();
+        this.restoreSavedCodec();
     };
 
     private saveSettings = (): void => {

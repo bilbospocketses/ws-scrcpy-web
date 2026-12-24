@@ -8,13 +8,14 @@ import type GoogDeviceDescriptor from '../../../types/GoogDeviceDescriptor';
 import type { ParamsStreamScrcpy } from '../../../types/ParamsStreamScrcpy';
 import { AudioSettingsStore } from '../../client/AudioSettingsStore';
 import { BaseDeviceTracker } from '../../client/BaseDeviceTracker';
+import { DeviceProbeClient } from '../../client/DeviceProbeClient';
 import { settingsService } from '../../client/SettingsService';
 import type { Tool } from '../../client/Tool';
 import { insecureOriginNotice } from '../../secureContext';
 import Util from '../../Util';
 import { html } from '../../ui/HtmlTag';
 import SvgImage from '../../ui/SvgImage';
-import { encoderMatchesCodec } from './codecSelection';
+import { resolveSavedChoice, savedCodecOf } from './codecSelection';
 import { bindDeviceSettings } from './deviceSettingsBinding';
 import { StreamClientScrcpy } from './StreamClientScrcpy';
 import { devicePropertiesRead, pageStreamDeepLink } from './streamDeepLink';
@@ -79,10 +80,27 @@ getCapabilities();
 
 // ---------- end capability gating ----------
 
+/** The video encoders the device lists now, or undefined when it cannot be asked. */
+async function probeVideoEncoders(params: ParamsStreamScrcpy): Promise<string[] | undefined> {
+    try {
+        const result = await DeviceProbeClient.probe(params.udid, {
+            hostname: params.hostname || window.location.hostname,
+            port: params.port || Number.parseInt(window.location.port, 10) || 80,
+            secure: params.secure || false,
+        });
+        return result.videoEncoders;
+    } catch (err) {
+        console.warn('[DeviceTracker] device probe failed, connecting without an encoder name:', err);
+        return undefined;
+    }
+}
+
 export class DeviceTracker extends BaseDeviceTracker<GoogDeviceDescriptor, never> {
     public static override readonly ACTION = ACTION.GOOG_DEVICE_LIST;
     public static readonly CREATE_DIRECT_LINKS = true;
     private static instancesByUrl: Map<string, DeviceTracker> = new Map();
+    /** Devices whose connect button is waiting for a probe before it opens the stream. */
+    private static readonly probingForConnect: Set<string> = new Set();
     protected static override tools: Set<Tool> = new Set();
     protected override tableId = 'goog_device_list';
 
@@ -475,14 +493,6 @@ export class DeviceTracker extends BaseDeviceTracker<GoogDeviceDescriptor, never
             // audioCodec left unset → server uses scrcpy's opus default
         }
 
-        // Apply the saved video codec too. Without this the direct connect
-        // button re-ran automatic codec selection and quietly ignored what the
-        // config-stream dialog had saved.
-        const storedVideo = settingsService.getDeviceVideo(device.udid);
-        if (storedVideo?.codec) {
-            params.videoCodec = storedVideo.codec;
-        }
-
         // Get device label from the card
         const nameEl = link.closest('.device')?.querySelector('.device-name-text');
         const label = nameEl?.textContent || device['ro.product.model'] || device.udid;
@@ -495,14 +505,25 @@ export class DeviceTracker extends BaseDeviceTracker<GoogDeviceDescriptor, never
 
         const videoSettings = player.getVideoSettings();
         const fitToScreen = playerClass.getFitToScreenStatus(device.udid);
-        // Only reuse the saved encoder when it belongs to the saved codec; a
-        // stale pair would otherwise ask the device for a codec/encoder
-        // combination it cannot open.
-        const savedEncoder = videoSettings.encoderName;
-        if (savedEncoder && params.videoCodec && encoderMatchesCodec(savedEncoder, params.videoCodec)) {
-            params.encoderName = savedEncoder;
-        }
         player.setVideoSettings(videoSettings, fitToScreen, false);
+
+        // Apply the saved video codec and encoder too, as far as the device
+        // still has them. With no saved codec both stay unset, and the stream
+        // probes the device and picks by itself (detectBestCodecAndEncoder).
+        const savedVideo = settingsService.getDeviceVideo(device.udid);
+        if (savedCodecOf(savedVideo)) {
+            // The probe takes a moment, and nothing is on screen until it
+            // answers: a second click meanwhile must not open a second stream.
+            if (DeviceTracker.probingForConnect.has(device.udid)) return;
+            DeviceTracker.probingForConnect.add(device.udid);
+            try {
+                const choice = resolveSavedChoice(savedVideo, await probeVideoEncoders(params));
+                params.videoCodec = choice?.videoCodec;
+                params.encoderName = choice?.encoderName;
+            } finally {
+                DeviceTracker.probingForConnect.delete(device.udid);
+            }
+        }
 
         const { ConnectModal } = await import('./ConnectModal');
         new ConnectModal(params, player, fitToScreen, videoSettings, label, device.deviceKind);

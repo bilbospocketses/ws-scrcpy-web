@@ -82,6 +82,20 @@ describe('AudioSettingsStore.load', () => {
         expect(AudioSettingsStore.load('dev1')).toBeNull();
     });
 
+    it('reads the empty codec 0.5.13 could store as opus, keeping the rest of the row', () => {
+        _cache.set('dev1', { audio: { enabled: false, source: 'mic', codec: '' } });
+        expect(AudioSettingsStore.load('dev1')).toEqual({ enabled: false, source: 'mic', codec: 'opus' });
+        // Reading does not rewrite what is stored.
+        expect(_cache.get('dev1')?.['audio']).toEqual({ enabled: false, source: 'mic', codec: '' });
+    });
+
+    it('returns null when the stored codec is missing or unknown', () => {
+        _cache.set('dev1', { audio: { enabled: false, source: 'mic' } });
+        expect(AudioSettingsStore.load('dev1')).toBeNull();
+        _cache.set('dev1', { audio: { enabled: false, source: 'mic', codec: 'mp3' } });
+        expect(AudioSettingsStore.load('dev1')).toBeNull();
+    });
+
     it('returns null when the cached audio value is not an object', () => {
         const cur = _cache.get('dev1') ?? {};
         cur['audio'] = 'not-an-object';

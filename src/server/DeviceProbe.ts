@@ -79,13 +79,14 @@ export class DeviceProbe extends Mw {
     private async probe(): Promise<void> {
         log.info(`Probing ${this.serial}`);
 
-        // `dumpsys media.player` on pre-Android 10 devices doesn't emit encoder
-        // entries (and can take a minute+ to respond on older hardware like the
-        // SM-T550). Query scrcpy-server's own MediaCodecList enumeration
+        // `dumpsys media.player` below SDK 28 doesn't emit encoder entries (and
+        // can take a minute+ to respond on older hardware like the SM-T550).
+        // Query scrcpy-server's own MediaCodecList enumeration
         // (`list_encoders=true`) in that case. It runs server-side Java so it
         // bootstraps scrcpy-server once, but with cleanup=false the JAR stays
         // on the device — the subsequent stream session reuses the warm dex
-        // cache instead of rebuilding it.
+        // cache instead of rebuilding it. From SDK 28 up dumpsys is asked
+        // first, and scrcpy-server only when dumpsys lists no video encoder.
         const sdkInt = this.getCachedSdkInt();
         const useScrcpyList = sdkInt > 0 && sdkInt < 28;
 
@@ -125,7 +126,19 @@ export class DeviceProbe extends Mw {
 
     private async listEncodersViaDumpsys(): Promise<{ videoEncoders: string[]; audioEncoders: string[] }> {
         const output = await this.adbClient.shell(this.serial, 'dumpsys media.player');
-        return parseDumpsysEncoders(output);
+        const encoders = parseDumpsysEncoders(output);
+        if (encoders.videoEncoders.length > 0) return encoders;
+        // Every device has a video encoder, so none listed means dumpsys does
+        // not print them here (Android 9 and 10 can do this). A failure of this
+        // second source keeps the probe's other answers rather than losing them.
+        try {
+            log.info(`dumpsys lists no video encoders on ${this.serial}; asking scrcpy-server`);
+            const listed = await this.listEncodersViaScrcpyServer();
+            return listed.videoEncoders.length > 0 ? listed : encoders;
+        } catch (err) {
+            log.warn(`could not list encoders via scrcpy-server on ${this.serial}:`, (err as Error).message);
+            return encoders;
+        }
     }
 
     private async listEncodersViaScrcpyServer(): Promise<{ videoEncoders: string[]; audioEncoders: string[] }> {
