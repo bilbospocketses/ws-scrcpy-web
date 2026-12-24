@@ -16,6 +16,8 @@ import { CODEC_ID } from '../../common/ScrcpyCodec';
  * on the device sockets to the bytes on the control socket.
  */
 
+const h = vi.hoisted(() => ({ logged: [] as string[] }));
+
 vi.mock('../AdbClient', () => ({
     AdbClient: class {
         shell = async (_serial: string, cmd: string) => (cmd.startsWith('getprop') ? '34' : '');
@@ -45,8 +47,9 @@ vi.mock('../goog-device/services/ControlCenter', () => ({
 vi.mock('../scrcpyServerVersion', () => ({ getInstalledScrcpyServerVersion: () => '5.0' }));
 
 vi.mock('../Logger', () => {
-    const quiet = { info() {}, warn() {}, error() {}, debug() {} };
-    return { Logger: { for: () => quiet } };
+    const note = (...args: unknown[]) => void h.logged.push(args.map(String).join(' '));
+    const logger = { info: note, warn: note, error: note, debug() {} };
+    return { Logger: { for: () => logger } };
 });
 
 import { isConfiglessCodec, WEBCODECS_CODEC_STRING } from '../../app/player/webCodecsConfig';
@@ -131,6 +134,43 @@ describe('ScrcpyConnection: when the server asks for the missing config packet',
         video.feed(mediaPacket('frame'));
         await vi.advanceTimersByTimeAsync(30_000);
         expect(control.writes).toEqual([RESET_VIDEO]);
+    });
+
+    it('an encoder that never sends its config is asked three times, 2 s apart, and then left alone', async () => {
+        const { video, control } = await open('H264');
+        const askedAt: number[] = [];
+        const opened = Date.now();
+        control.onWrite = () => askedAt.push(Date.now() - opened);
+
+        // It goes on sending frames, past the 8 s check too.
+        for (let second = 0; second < 30; second++) {
+            video.feed(mediaPacket('frame'));
+            await vi.advanceTimersByTimeAsync(1000);
+        }
+
+        expect(control.writes).toEqual([RESET_VIDEO, RESET_VIDEO, RESET_VIDEO]);
+        expect(askedAt).toEqual([0, 2000, 4000]);
+    });
+
+    it.each([
+        ['before it sent anything, with the 8 s check pending', false],
+        ['after the first request, with a retry and the 8 s check pending', true],
+    ])('a session released %s leaves no timer, and nothing is sent or logged afterwards', async (_when, asked) => {
+        const { video, control } = await open('H264');
+        if (asked) video.feed(mediaPacket('frame'));
+        const written = asked ? [RESET_VIDEO] : [];
+        expect(control.writes).toEqual(written);
+        expect(vi.getTimerCount()).toBeGreaterThan(0);
+
+        connection!.release();
+
+        // The count, because a write after a release would be refused by the
+        // destroyed socket and so prove nothing.
+        expect(vi.getTimerCount()).toBe(0);
+        h.logged.length = 0;
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(control.writes).toEqual(written);
+        expect(h.logged).toEqual([]);
     });
 
     it('a slow encoder that sends its config after 2.5 s is never reset', async () => {

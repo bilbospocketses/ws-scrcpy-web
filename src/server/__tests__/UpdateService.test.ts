@@ -6,12 +6,14 @@ import type { UpdateInfo, UpdateOptions, VelopackAsset } from 'velopack';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { waitFor } from '../../testSupport/waitFor';
 import { AdbClient } from '../AdbClient';
+import { _resetPendingLabelsForTest, applyPendingLabels } from '../api/pendingLabels';
 import { getAppVersion } from '../appVersion';
 import { Config } from '../Config';
 import { EnvName } from '../EnvName';
 import { liveStreams } from '../liveStreams';
 import { PkexecDeclinedError } from '../service/SystemdClient';
 import { stageSystemHelper } from '../service/systemHelper';
+import { stayAwake, stayAwakeKey } from '../stayAwake';
 import { type UpdateManagerLike, UpdateService, type UpdateServiceOptions } from '../UpdateService';
 import { GithubReleaseFeedResolver, RELEASES_PER_PAGE, type ResolvedReleaseFeed } from '../updateFeedResolver';
 import { betas, type FakeGithubApi, fakeGithubApi, release } from './helpers/fakeGithubReleases';
@@ -2370,6 +2372,116 @@ describe('UpdateService', () => {
         // The process exits next, so a stream opened now is refused (1001).
         expect(liveStreams.isStopping()).toBe(true);
         liveStreams.cancelStop();
+    });
+
+    /**
+     * An open stream that keeps its phone awake (#1020), closed as
+     * ScrcpyConnection is. `restore` stands for the write that puts the phone's
+     * own value back; it is pushed to `order` when it is done.
+     */
+    async function stayAwakeStream(order: string[], restore: () => Promise<void>) {
+        const serial = 'R58N336CRYD';
+        applyPendingLabels({} as never, serial, serial);
+        let on = false;
+        const shellSpy = vi.spyOn(AdbClient.prototype, 'shell').mockImplementation(async (_address, cmd) => {
+            if (cmd.startsWith('settings get')) return '0';
+            if (cmd.endsWith(' 7')) {
+                on = true;
+            } else {
+                await restore();
+                order.push('restore');
+            }
+            return '';
+        });
+        const hold = stayAwake.acquire(serial);
+        await waitFor(() => expect(on).toBe(true));
+        const stream = {
+            closeForShutdown: () => {
+                hold.release();
+                liveStreams.remove(stream);
+            },
+        };
+        liveStreams.add(stream);
+        return {
+            saved: () => Config.getInstance().db.appSettings.get(stayAwakeKey(serial)),
+            async [Symbol.asyncDispose](): Promise<void> {
+                stream.closeForShutdown();
+                await stayAwake.drain(120_000);
+                shellSpy.mockRestore();
+                _resetPendingLabelsForTest();
+            },
+        };
+    }
+
+    async function readyToApply(reapOwnAdbFn: (adbPath: string) => Promise<number>): Promise<UpdateService> {
+        Config.getInstance().updateAppConfig({ autoUpdate: false });
+        const svc = new UpdateService({
+            platform: 'win32',
+            installRoot: '/fake',
+            existsSync: () => true,
+            updateManagerFactory: () => fakeMgr({ checkForUpdatesAsync: async () => fakeUpdateInfo('0.2.0') }),
+            setIntervalFn: () => 0 as unknown as NodeJS.Timeout,
+            clearIntervalFn: () => undefined,
+            reapOwnAdbFn,
+        });
+        svc.init();
+        await svc.checkForUpdates();
+        return svc;
+    }
+
+    it('applyUpdate: a phone kept awake by an open stream gets its setting back before adb kill-server', async () => {
+        const order: string[] = [];
+        // An adb round trip, so work that does not wait for it runs first.
+        await using phone = await stayAwakeStream(order, () => new Promise((resolve) => setImmediate(resolve)));
+        using probe = hygieneProbe(order);
+        const svc = await readyToApply(probe.reapOwnAdbFn);
+
+        await svc.applyUpdate();
+
+        expect(order).toEqual(['close stream', 'restore', 'kill-server', 'reap']);
+        expect(phone.saved()).toBeNull();
+    });
+
+    it('applyUpdate: a phone that does not answer holds the update up for a bounded time, and never fails it', async () => {
+        const order: string[] = [];
+        let answer!: () => void;
+        const answered = new Promise<void>((resolve) => (answer = resolve));
+        await using phone = await stayAwakeStream(order, () => answered);
+        using probe = hygieneProbe(order);
+        const svc = await readyToApply(probe.reapOwnAdbFn);
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        try {
+            let applied = false;
+            const applying = svc.applyUpdate().then(() => (applied = true));
+            // The clock moves only here, so the wait ends by its own bound.
+            while (!applied) {
+                await vi.advanceTimersByTimeAsync(100);
+                await new Promise((resolve) => setImmediate(resolve));
+            }
+            await applying;
+        } finally {
+            vi.useRealTimers();
+        }
+
+        expect(order).toEqual(['close stream', 'kill-server', 'reap']);
+        // Still saved, so it goes back when the phone is next seen.
+        expect(phone.saved()).toBe('0');
+        answer();
+    });
+
+    it('applyUpdate: a failure while waiting for the phones does not fail the update', async () => {
+        const order: string[] = [];
+        using probe = hygieneProbe(order);
+        const svc = await readyToApply(probe.reapOwnAdbFn);
+        const drainSpy = vi.spyOn(stayAwake, 'drain').mockRejectedValue(new Error('boom'));
+        try {
+            await svc.applyUpdate();
+            expect(drainSpy).toHaveBeenCalledTimes(1);
+        } finally {
+            drainSpy.mockRestore();
+        }
+
+        expect(order).toEqual(['close stream', 'kill-server', 'reap']);
     });
 
     it('applyUpdate: an apply that fails after its point of no return accepts new streams again', async () => {

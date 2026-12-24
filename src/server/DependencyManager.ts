@@ -44,6 +44,7 @@ import {
     writeInstalledScrcpyServerVersion,
 } from './scrcpyServerVersion';
 import { resolveSystemTool } from './service/systemTools';
+import { closeStreamsBeforeAdbStops } from './shutdownHelpers';
 import { copyFileAtomic, copyFileAtomicSync, rmTreeSyncWithRetry, writeFileAtomicSync } from './util/atomicFile';
 import { fetchWithRetry, HttpStatusError, VERSION_CHECK_POLICY } from './util/fetchWithRetry';
 import { ensureRootOwnedTreeIfRoot } from './util/rootOwnedTree';
@@ -1300,15 +1301,36 @@ export class DependencyManager {
             await verifyPlatformToolsAuthenticode(platformToolsDir, this.checkAuthenticode);
         }
 
-        // Stop ADB server before replacing files
-        if (fs.existsSync(adbExe)) {
+        if (!fs.existsSync(adbExe)) {
+            // A first install: no adb runs yet, so no stream does either.
+            await this.replaceAdbFiles(platformToolsDir, destDir, adbExe, platform);
+            return;
+        }
+
+        // Stop ADB server before replacing files. That ends every open stream,
+        // so they are closed first, and none starts until adb is back. This
+        // server goes on running, so the stop is cancelled afterwards, unless
+        // it was already under way for another reason.
+        const startsTheStop = !liveStreams.isStopping();
+        try {
+            await closeStreamsBeforeAdbStops(log);
             try {
                 await execFileAsync(adbExe, ['kill-server'], { timeout: 5000 });
             } catch {
                 // ADB may not be running
             }
+            await this.replaceAdbFiles(platformToolsDir, destDir, adbExe, platform);
+        } finally {
+            if (startsTheStop) liveStreams.cancelStop();
         }
+    }
 
+    private async replaceAdbFiles(
+        platformToolsDir: string,
+        destDir: string,
+        adbExe: string,
+        platform: 'win32' | 'linux',
+    ): Promise<void> {
         // 2. Destructive (Windows only): rename + copy with rollback.
         if (platform === 'win32') {
             const oldExe = path.join(destDir, 'adb.exe.old');
