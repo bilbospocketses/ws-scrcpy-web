@@ -522,6 +522,151 @@ describe('a name under an advertised serial is taken back unless the device conf
         });
     }
 
+    describe('one device at two addresses, named twice before either answers', () => {
+        const C = '10.0.0.7:5555';
+
+        async function namedTwice(where: 'host' | 'container' = 'container'): Promise<void> {
+            setup(where);
+            Config.getInstance().db.devices.setLabel(IMPLICIT_ADMIN_ID, SERIAL, 'original');
+            await connect({ address: A, serial: SERIAL, label: 'one' });
+            await connect({ address: B, serial: SERIAL, label: 'two' });
+        }
+
+        for (const order of [
+            [A, B],
+            [B, A],
+        ]) {
+            it(`the name typed last stays, whichever address answers first (${order.join(', ')})`, async () => {
+                await namedTwice('host');
+                for (const address of order) {
+                    await sight(address, SERIAL);
+                    expect(nameOf(SERIAL)).toBe('two');
+                }
+                expect(await labels()).toEqual({ [SERIAL]: 'two', [MAC]: 'two' });
+            });
+        }
+
+        it('the later address is another device: the confirmed name comes back', async () => {
+            await namedTwice();
+            await sight(A, SERIAL);
+            await sight(B, OTHER);
+            expect(await labels()).toEqual({ [SERIAL]: 'one', [OTHER]: 'two' });
+        });
+
+        it('the later address never answers: the confirmed name comes back, under the MAC too (host)', async () => {
+            await namedTwice('host');
+            await sight(A, SERIAL);
+            live.set(B, new Device(B, 'unauthorized'));
+            lose(B);
+            expect(await labels()).toEqual({ [SERIAL]: 'one', [MAC]: 'one' });
+        });
+
+        it('the earlier address is another device: the later name stays once confirmed', async () => {
+            await namedTwice();
+            await sight(B, SERIAL);
+            await sight(A, OTHER);
+            expect(await labels()).toEqual({ [SERIAL]: 'two', [OTHER]: 'one' });
+        });
+
+        it('three addresses: the middle one confirms, then the last is another device', async () => {
+            await namedTwice();
+            await connect({ address: C, serial: SERIAL, label: 'three' });
+            await sight(B, SERIAL);
+            expect(nameOf(SERIAL)).toBe('three');
+            await sight(C, OTHER);
+            expect(nameOf(SERIAL)).toBe('two');
+            await sight(A, SERIAL);
+            expect(nameOf(SERIAL)).toBe('two');
+        });
+
+        for (const renamed of ['renamed', 'one', 'two', '']) {
+            for (const second of [SERIAL, OTHER]) {
+                it(`a rename after the first answer stays (${renamed || 'cleared'}; then ${second} answers)`, async () => {
+                    await namedTwice();
+                    await sight(A, SERIAL);
+                    expect((await put(SERIAL, renamed)).getStatus()).toBe(200);
+                    await sight(B, second);
+                    expect(nameOf(SERIAL)).toBe(renamed || undefined);
+                });
+            }
+        }
+
+        it('each user has their own last name', async () => {
+            await namedTwice();
+            const db = Config.getInstance().db;
+            const second = db.users.create({ username: 'second', role: 'user', passwordHash: null }).id;
+            db.devices.setLabel(second, SERIAL, 'theirs');
+            currentUser.id = second;
+            await connect({ address: B, serial: SERIAL, label: 'their one' });
+            await connect({ address: A, serial: SERIAL, label: 'their two' });
+
+            await sight(A, SERIAL);
+            expect([nameOf(SERIAL), nameOf(SERIAL, second)]).toEqual(['two', 'their two']);
+            await sight(B, OTHER);
+            expect([nameOf(SERIAL), nameOf(SERIAL, second)]).toEqual(['one', 'their two']);
+        });
+
+        it('a name typed earlier without a scan hit does not end the wait of the later one', async () => {
+            setup();
+            await connect({ address: A, label: 'one' });
+            await connect({ address: B, serial: SERIAL, label: 'two' });
+
+            await sight(A, SERIAL);
+            expect(nameOf(SERIAL)).toBe('two');
+            await sight(B, OTHER);
+
+            expect(await labels()).toEqual({ [SERIAL]: 'one', [OTHER]: 'two' });
+        });
+
+        for (const hit of [undefined, SERIAL]) {
+            it(`nor replaces it once that is confirmed (the later one from ${hit ? 'a hit' : 'no hit'})`, async () => {
+                setup('host');
+                await connect({ address: A, label: 'one' });
+                await connect({ address: B, label: 'two', ...(hit ? { serial: hit } : {}) });
+
+                await sight(B, SERIAL);
+                await sight(A, SERIAL);
+
+                expect(await labels()).toEqual({ [SERIAL]: 'two', [MAC]: 'two' });
+            });
+        }
+
+        for (const renamed of ['renamed', '']) {
+            it(`nor undoes a rename made after it was typed (${renamed || 'cleared'})`, async () => {
+                setup();
+                await sight(SERIAL, SERIAL);
+                await put(SERIAL, 'original');
+                await connect({ address: A, label: 'one' });
+                await put(SERIAL, renamed);
+
+                await sight(A, SERIAL);
+
+                expect(nameOf(SERIAL)).toBe(renamed || undefined);
+            });
+        }
+
+        it('nor does one whose serial lookup is slow', async () => {
+            setup('host');
+            serials.set(A, SERIAL);
+            let release: () => void = () => undefined;
+            const gate = new Promise<void>((r) => (release = r));
+            resolveMac.mockImplementationOnce(async () => {
+                await gate;
+                return MAC;
+            });
+            const first = connect({ address: A, label: 'one' });
+            await waitFor(() => expect(resolveMac).toHaveBeenCalled());
+            await connect({ address: B, serial: SERIAL, label: 'two' });
+            release();
+            await first;
+            expect(nameOf(SERIAL)).toBe('two');
+
+            await sight(B, SERIAL);
+
+            expect(nameOf(SERIAL)).toBe('two');
+        });
+    });
+
     it('each user gets their own name back', async () => {
         setupOther();
         const db = Config.getInstance().db;

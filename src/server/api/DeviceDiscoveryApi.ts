@@ -23,9 +23,12 @@ import { deviceKeyFor, SERIAL_RETRY_AFTER_S, SERIAL_WAIT_MS } from './deviceKeyF
 import { upsertObservedDevices } from './deviceObserved';
 import {
     applyPendingLabels,
+    confirmName,
     fileName,
     forgetPendingLabels,
     holdName,
+    nextTyped,
+    ownName,
     serialReadOn,
     transportKey,
 } from './pendingLabels';
@@ -185,8 +188,9 @@ export class DeviceDiscoveryApi {
                 // before the connect, also if that fails, and is held until the
                 // device confirms the serial. `pendingLabels` takes it back if
                 // it does not.
+                const typed = nextTyped();
                 const hold = (mac: string | null, scanAddress: string) =>
-                    holdName(db, address, userId, { label: label ?? '', mac, scanAddress, advertised });
+                    holdName(db, address, userId, { label: label ?? '', typed, mac, scanAddress, advertised });
                 let held = advertised && label ? hold(null, transportKey(address)) : undefined;
                 let result: string;
                 try {
@@ -252,18 +256,14 @@ export class DeviceDiscoveryApi {
                         if (realSerial) {
                             // A name held from an earlier connect first, so one typed now wins.
                             applyPendingLabels(db, address, realSerial);
-                            if (label && !advertised) fileName(db, userId, realSerial, label);
+                            if (label && !advertised) confirmName(db, userId, realSerial, label, typed);
                             db.devices.claimAddress(realSerial, scanAddress, Date.now());
                             if (mac) db.devices.recordMac(realSerial, mac);
                         }
                         if (label && mac) {
                             // The copy follows the serial's name, which may have
                             // been changed on the card during the lookups.
-                            const name = realSerial
-                                ? db.devices.getLabel(userId, realSerial)
-                                : settled
-                                  ? undefined
-                                  : label;
+                            const name = realSerial ? ownName(db, userId, realSerial) : settled ? undefined : label;
                             if (name) db.devices.setLabel(userId, mac, name);
                         }
                         // The tracker may have read it before the name was held.
