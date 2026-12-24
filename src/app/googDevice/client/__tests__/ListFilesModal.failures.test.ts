@@ -1,0 +1,267 @@
+// @vitest-environment jsdom
+
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { type DeviceCommand, DIR, FakeFileDevice, FILE } from '../../../../testSupport/fakeFileDevice';
+import { ListFilesModal } from '../ListFilesModal';
+
+// A saved icon size sends the modal straight to the file browser.
+vi.mock('../../../client/SettingsService', () => ({
+    settingsService: {
+        loadGlobal: async () => {},
+        getGlobalCached: () => ({ iconSize: 24 }),
+    },
+}));
+
+const TMP = '/data/local/tmp';
+const APPS = `${TMP}/apps`;
+
+let device: FakeFileDevice;
+let modal: ListFilesModal;
+
+const el = <T extends HTMLElement>(selector: string): T => modal['dialog'].querySelector<T>(selector)!;
+const texts = (selector: string): (string | null)[] =>
+    [...modal['dialog'].querySelectorAll(selector)].map((e) => e.textContent);
+const openFolder = (path: string): void => el(`[data-path="${path}"]`).click();
+const FAILED = '.list-files-loading.failed';
+const count = (): string | null => el('.lf-footer-info').textContent;
+const filter = (value: string): void => {
+    const input = el<HTMLInputElement>('.list-files-filter input');
+    input.value = value;
+    input.dispatchEvent(new Event('input'));
+};
+const sort = (field: string): void => el(`.list-files-header-${field}`).click();
+/** Take the STAT of this folder, answer that it is one, and hand over its LIST. */
+function listingOf(path: string): DeviceCommand {
+    const stat = device.take('STAT', path);
+    stat.stat(DIR);
+    stat.close();
+    return device.take('LIST', path);
+}
+
+beforeEach(async () => {
+    device = new FakeFileDevice({
+        [TMP]: [
+            ['apps', DIR],
+            ['a.txt', FILE],
+            ['b.txt', FILE],
+        ],
+        '/data/local': [['tmp', DIR]],
+    });
+    HTMLDialogElement.prototype.showModal = vi.fn();
+    HTMLDialogElement.prototype.close = vi.fn();
+    vi.stubGlobal(
+        'confirm',
+        vi.fn(() => true),
+    );
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(ListFilesModal.prototype as any, 'connectAndLoad').mockImplementation(function (this: any) {
+        this.fsChannel = device;
+        this.reloadDirectory(); // as the real one does once its channel is open
+    });
+    modal = new ListFilesModal('serial-1', 'Pixel', {});
+    await vi.dynamicImportSettled();
+    for (let i = 0; i < 10 && !modal['bodyEl'].firstChild; i++) await Promise.resolve();
+});
+
+afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    document.body.replaceChildren();
+});
+
+describe('a folder the file browser could not open', () => {
+    beforeEach(() => device.answer());
+
+    it('says so in place of its files, with nothing to select', () => {
+        openFolder(APPS);
+        const list = listingOf(APPS);
+        list.entry('partial.txt', FILE);
+        list.fail('Permission denied');
+
+        expect(texts(FAILED)).toEqual(['could not open this folder: Permission denied']);
+        expect(texts('.list-files-row')).toEqual([]);
+        expect(count()).toBe('');
+        expect(el<HTMLInputElement>('.list-files-header-check').disabled).toBe(true);
+        expect(el<HTMLButtonElement>('.lf-delete-btn').disabled).toBe(true);
+        expect(el('.list-files-breadcrumb-current').textContent).toBe('apps');
+    });
+
+    it.each<[string, () => void, string]>([
+        ['its listing is cut off', () => listingOf(APPS).close(1006), 'connection closed (1006)'],
+        ['its listing is closed with a reason', () => listingOf(APPS).close(4001, 'bad command'), 'bad command'],
+        ['it cannot be looked up', () => device.take('STAT', APPS).fail('Failed to stat'), 'Failed to stat'],
+        ['the look-up ends without an answer', () => device.take('STAT', APPS).close(), 'no answer from the device'],
+        ['the look-up is cut off', () => device.take('STAT', APPS).close(1006), 'connection closed (1006)'],
+        [
+            'it is no longer a folder',
+            () => {
+                const stat = device.take('STAT', APPS);
+                stat.stat(0o120777);
+                stat.close();
+            },
+            'not a folder',
+        ],
+    ])('says so when %s', (_what, fail, reason) => {
+        openFolder(APPS);
+        fail();
+        expect(texts(FAILED)).toEqual([`could not open this folder: ${reason}`]);
+        expect(el('.list-files-breadcrumb-current').textContent).toBe('apps');
+    });
+
+    it('says so when the command cannot be sent', () => {
+        vi.spyOn(device, 'createChannel').mockImplementation(() => {
+            throw new Error('Incorrect socket state');
+        });
+        openFolder(APPS);
+        expect(texts(FAILED)).toEqual(['could not open this folder: Incorrect socket state']);
+    });
+
+    it('shows a reason from the device as text, never as markup', () => {
+        openFolder(APPS);
+        listingOf(APPS).fail('<img src=x onerror=alert(1)>');
+        expect(el(FAILED).textContent).toBe('could not open this folder: <img src=x onerror=alert(1)>');
+        expect(el(`${FAILED} img`)).toBeNull();
+    });
+
+    it('is not turned into an empty folder by a sort or the filter', () => {
+        openFolder(APPS);
+        listingOf(APPS).fail('Permission denied');
+        sort('size');
+        filter('x');
+        filter('');
+        expect(texts('.list-files-loading')).toEqual(['could not open this folder: Permission denied']);
+        expect(count()).toBe('');
+    });
+
+    it('is left by a breadcrumb like any other', () => {
+        openFolder(APPS);
+        listingOf(APPS).fail('Permission denied');
+        [...modal['dialog'].querySelectorAll<HTMLElement>('.list-files-breadcrumb-segment')].at(-1)!.click();
+        device.answer();
+        expect(texts(FAILED)).toEqual([]);
+        expect(texts('.list-files-row-name')).toEqual(['apps', 'a.txt', 'b.txt']);
+        expect(count()).toBe('3 items');
+        expect(el<HTMLInputElement>('.list-files-header-check').disabled).toBe(false);
+    });
+
+    it('changes nothing when a later folder has overtaken it', () => {
+        openFolder(APPS);
+        const late = listingOf(APPS);
+        modal['loadDirectory']('/data/local');
+        late.fail('Permission denied');
+        expect(texts('.list-files-loading')).toEqual(['loading...']);
+        device.answer();
+        expect(texts(FAILED)).toEqual([]);
+        expect(texts('.list-files-row-name')).toEqual(['tmp']);
+    });
+
+    it('is not what a folder with nothing in it looks like', () => {
+        openFolder(APPS);
+        listingOf(APPS).close();
+        expect(texts('.list-files-loading')).toEqual(['empty directory']);
+        expect(texts(FAILED)).toEqual([]);
+        expect(count()).toBe('0 items');
+    });
+
+    it('says a long reason on as many lines as it needs', () => {
+        const css = fs.readFileSync(path.resolve('src', 'style', 'listfiles.css'), 'utf8');
+        const rule = /\.list-files-loading\.failed\s*\{([^}]*)\}/.exec(css)?.[1];
+        expect(rule).toMatch(/overflow-wrap:\s*anywhere;/);
+    });
+
+    it('says nothing when the dialog closes while a folder loads', () => {
+        openFolder(APPS);
+        modal.close();
+        expect(texts(FAILED)).toEqual([]);
+    });
+});
+
+describe('a folder still loading', () => {
+    it('stays "loading..." whatever is sorted or typed in the filter', () => {
+        device.answer();
+        openFolder(APPS);
+        sort('size');
+        filter('x');
+        expect(texts('.list-files-loading')).toEqual(['loading...']);
+        expect(count()).toBe('');
+    });
+});
+
+describe('a folder that is missing', () => {
+    const missing = (path: string): void => {
+        const stat = device.take('STAT', path);
+        stat.stat(0);
+        stat.close();
+    };
+
+    it('is replaced by the start folder', () => {
+        device.answer();
+        openFolder(APPS);
+        missing(APPS);
+        expect(device.asked()).toEqual([`STAT ${TMP}`]);
+        device.answer();
+        expect(el('.list-files-breadcrumb-current').textContent).toBe('tmp');
+        expect(texts(FAILED)).toEqual([]);
+    });
+
+    it('is not asked for again and again when it is the start folder itself', () => {
+        missing(TMP);
+        expect(device.asked()).toEqual([]);
+        expect(texts(FAILED)).toEqual(['could not open this folder: no such folder']);
+    });
+});
+
+describe('transfers and messages in the footer', () => {
+    beforeEach(() => device.answer());
+
+    const download = (name: string): DeviceCommand => {
+        el(`[data-path="${TMP}/${name}"] .list-files-action-download`).click();
+        return device.take('RECV', `${TMP}/${name}`);
+    };
+    /** Whether × asks before it closes the dialog. */
+    const asks = (): boolean => {
+        const ask = vi.fn(() => false);
+        vi.stubGlobal('confirm', ask);
+        modal['confirmClose']();
+        return ask.mock.calls.length > 0;
+    };
+
+    it.each<[string, (command: DeviceCommand) => void, string]>([
+        ['fails', (command) => command.fail('Permission denied'), 'Permission denied'],
+        ['is cut off', (command) => command.close(1006), 'connection closed (1006)'],
+        ['gets no answer', (command) => command.close(), 'no answer from the device'],
+    ])('ends a download that %s, and says why', (_what, end, reason) => {
+        const command = download('a.txt');
+        command.data('x');
+        expect(asks()).toBe(true);
+        end(command);
+        expect(asks()).toBe(false);
+        expect(count()).toBe(`download failed: a.txt: ${reason}`);
+        expect(texts('.list-files-progress')).toEqual([]);
+    });
+
+    it('does not count a download that could not be asked for', () => {
+        vi.spyOn(device, 'createChannel').mockImplementation(() => {
+            throw new Error('Incorrect socket state');
+        });
+        el(`[data-path="${TMP}/a.txt"] .list-files-action-download`).click();
+        expect(asks()).toBe(false);
+        expect(count()).toBe('download failed: a.txt: Incorrect socket state');
+    });
+
+    it('counts a download that is done once, and still asks for the other', () => {
+        vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: () => 'blob:x', revokeObjectURL: () => {} }));
+        const save = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+        const first = download('a.txt');
+        const second = download('b.txt');
+        first.done();
+        first.close();
+        expect(save).toHaveBeenCalledTimes(1);
+        expect(asks()).toBe(true);
+        second.fail('Permission denied');
+        expect(asks()).toBe(false);
+    });
+});

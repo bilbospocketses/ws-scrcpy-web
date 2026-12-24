@@ -427,3 +427,10 @@
     opacity: 0.5;
     font-size: 13px;
 }
+
+/* Why a folder did not open: adb's own words, which can be long and hold a path. */
+.list-files-loading.failed {
+    opacity: 1;
+    text-align: center;
+    overflow-wrap: anywhere;
+}

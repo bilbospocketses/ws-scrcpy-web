@@ -42,6 +42,8 @@ export class AdbkitFilePushStream extends FilePushStream {
             this.emit('response', { id, code });
             return;
         }
+        // Closed while the push was reading its file, with nothing waiting to be told.
+        if (channel && channel.readyState !== channel.OPEN) throw new Error('connection closed');
         return channel;
     }
 
@@ -80,14 +82,14 @@ export class AdbkitFilePushStream extends FilePushStream {
             this.emit('response', { id: responseId, code });
         };
         const onClose = (event: CloseEvent): void => {
-            if (!event.wasClean) {
-                const code = 4000 - event.code;
-                // this.emit('response', { id: pushId, code });
-                this.emit('error', {
-                    id: pushId,
-                    error: new Error(FilePushHandler.getErrorMessage(code, event.reason)),
-                });
-            }
+            // Also after a clean close: a push still waiting for an answer gets none
+            // any more. After a push that is done, nothing waits and this is ignored.
+            const { code, reason } = event;
+            const message =
+                code >= 4000
+                    ? FilePushHandler.getErrorMessage(4000 - code, reason)
+                    : reason || `connection closed (${code})`;
+            this.emit('error', { id: pushId, error: new Error(message) });
             channel.removeEventListener('message', onMessage);
             channel.removeEventListener('close', onClose);
         };

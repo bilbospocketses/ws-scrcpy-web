@@ -66,7 +66,8 @@ class SlowDevice extends EventTarget {
                 channel.dispatchEvent(
                     reply('DENT', [...u32(mode), ...u32(size), ...u32(1), ...u32(text(name).length), ...text(name)]),
                 ),
-            end: () => channel.dispatchEvent(new Event('close')),
+            // As the server ends one: an ordinary close, with no DONE.
+            end: () => channel.dispatchEvent(new CloseEvent('close', { code: 1000 })),
         };
     }
 
@@ -364,6 +365,8 @@ describe('the icon size picker, which takes the place of the list', () => {
             close(): void {}
         }
         vi.stubGlobal('WebSocket', DeadSocket);
+        device.readyState = 3;
+        modal['fsChannel'] = undefined; // lost
         rowCheck(`${A}/a.txt`).click();
         openPicker();
         pickerOk();
@@ -402,6 +405,37 @@ describe('the footer and the select-all box say what is true', () => {
         filter('');
         device.list(B);
         expect(footer()).toBe('2 items');
+    });
+
+    it.each([
+        ['over a filter that hides everything', () => filter('zzz')],
+        [
+            'over an empty folder',
+            () => {
+                device.folders[B] = [];
+                openFolder(B);
+                device.list(B);
+            },
+        ],
+    ])('takes select all out of use %s', (_what, empty) => {
+        empty();
+        expect(selectAll().disabled).toBe(true);
+        trySelectAll();
+        expect([selectAll().checked, selectAll().indeterminate]).toEqual([false, false]);
+    });
+
+    it('unticks only what is shown', () => {
+        rowCheck(`${A}/keep.txt`).click();
+        filter('a.txt');
+        selectAll().click();
+        selectAll().click();
+        expect(footer()).toBe('1 items');
+        filter('');
+        expect(rowCheck(`${A}/keep.txt`).checked).toBe(true);
+        expect(rowCheck(`${A}/a.txt`).checked).toBe(false);
+        expect(selectAll().indeterminate).toBe(true);
+        deleteButton().click();
+        expect(deleted).toEqual([[`${A}/keep.txt`]]);
     });
 
     it('unticks select all when the filter hides everything', () => {
