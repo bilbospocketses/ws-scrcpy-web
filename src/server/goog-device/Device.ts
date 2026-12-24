@@ -11,6 +11,7 @@ import {
     filePendingUnderTransport,
     forgetPendingLabels,
     forgetSerialReadOn,
+    nextOrder,
 } from '../api/pendingLabels';
 import { Config } from '../Config';
 import { Logger } from '../Logger';
@@ -89,7 +90,8 @@ export class Device extends TypedEmitter<DeviceEvents> {
         this.setState(state);
     }
 
-    public setState(state: string): void {
+    /** `listed`: when adb was asked for the list this state comes from (`nextOrder`). */
+    public setState(state: string, listed: number = nextOrder()): void {
         this.stateGeneration++;
         this.sighted = false;
         this.descriptor['properties.read'] = false;
@@ -111,7 +113,7 @@ export class Device extends TypedEmitter<DeviceEvents> {
             // on whatever device answers at this address next.
             if (state === DeviceState.DISCONNECTED) {
                 try {
-                    forgetPendingLabels(Config.getInstance().db, this.udid);
+                    forgetPendingLabels(Config.getInstance().db, this.udid, listed);
                 } catch {
                     /* best-effort: it may write names; never break device tracking */
                 }

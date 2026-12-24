@@ -27,8 +27,9 @@ import {
     fileName,
     forgetPendingLabels,
     holdName,
-    nextTyped,
-    ownName,
+    nextOrder,
+    noteAddress,
+    recordMacOf,
     serialReadOn,
     transportKey,
 } from './pendingLabels';
@@ -188,22 +189,31 @@ export class DeviceDiscoveryApi {
                 // before the connect, also if that fails, and is held until the
                 // device confirms the serial. `pendingLabels` takes it back if
                 // it does not.
-                const typed = nextTyped();
-                const hold = (mac: string | null, scanAddress: string) =>
-                    holdName(db, address, userId, { label: label ?? '', typed, mac, scanAddress, advertised });
-                let held = advertised && label ? hold(null, transportKey(address)) : undefined;
-                let result: string;
+                const typed = nextOrder();
+                const hold = () =>
+                    holdName(db, address, userId, {
+                        label: label ?? '',
+                        typed,
+                        mac: null,
+                        scanAddress: transportKey(address),
+                        advertised,
+                    });
+                let held = advertised && label ? hold() : undefined;
+                let result = '';
+                let success = false;
                 try {
                     result = await this.adbClient.connect(address);
-                } catch (err) {
-                    if (held) held.failed = true;
-                    throw err;
+                    success = result.includes('connected');
+                } finally {
+                    // Any other name, and the address of a hit connected with
+                    // none, is held from here on, so that a disconnect during
+                    // the lookups below ends its wait too.
+                    if (success && (label || advertised)) held ??= hold();
+                    if (held) {
+                        held.returned = nextOrder();
+                        if (!success) held.failed = true;
+                    }
                 }
-                const success = result.includes('connected');
-                // The tracker may only now have noticed that an earlier
-                // connection here was gone, which is not this one.
-                if (held?.left === 'dropped') held = hold(null, transportKey(address));
-                if (held && !success) held.failed = true;
                 log.info(`connect ${address} → ${success ? 'OK' : 'FAIL'}: ${result.trim().replace(/\s+/g, ' ')}`);
                 if (success) {
                     // Persist the label under the device's real serial AND its MAC.
@@ -234,11 +244,13 @@ export class DeviceDiscoveryApi {
                     // as read nor given the address; the tracker's read decides.
                     try {
                         let realSerial: string | undefined;
+                        let own = false;
                         if (!advertised) {
                             const lookedUp = (
                                 await this.adbClient.shell(address, 'getprop ro.serialno').catch(() => '')
                             ).trim();
                             if (isUniqueSerial(lookedUp)) realSerial = lookedUp;
+                            own = realSerial !== undefined;
                         }
                         const ip = hostOf(address);
                         // No MAC in a container: `ip neigh` is not in the image, and
@@ -246,25 +258,19 @@ export class DeviceDiscoveryApi {
                         const mac = (label || realSerial || advertised) && !inContainer() ? await resolveMac(ip) : null;
                         const scanAddress = await scanAddressFor(address, lookupIpv4);
                         // The device tracker may have read the serial while the
-                        // lookups above were awaited. Asked after the last await,
-                        // so its read cannot land between this check and the hold.
+                        // lookups above were awaited.
                         realSerial ??= serialReadOn(address);
-                        // The name was filed meanwhile, or a newer connect has its own.
-                        const settled = held?.left === 'answered' || held?.left === 'replaced';
-                        if (held && !held.left) Object.assign(held, { mac, scanAddress });
-                        else if (!settled && (advertised || (label && !realSerial))) hold(mac, scanAddress);
+                        // An entry that ended during the lookups does not come
+                        // back: its name was filed, a newer connect has its own,
+                        // or the connection is gone again.
+                        if (held && !held.left) noteAddress(db, userId, held, mac, scanAddress);
                         if (realSerial) {
-                            // A name held from an earlier connect first, so one typed now wins.
                             applyPendingLabels(db, address, realSerial);
-                            if (label && !advertised) confirmName(db, userId, realSerial, label, typed);
+                            // This device gave its serial to this connect, so the
+                            // name is its own even if the connection is gone again.
+                            if (label && own) confirmName(db, userId, realSerial, label, typed);
                             db.devices.claimAddress(realSerial, scanAddress, Date.now());
-                            if (mac) db.devices.recordMac(realSerial, mac);
-                        }
-                        if (label && mac) {
-                            // The copy follows the serial's name, which may have
-                            // been changed on the card during the lookups.
-                            const name = realSerial ? ownName(db, userId, realSerial) : settled ? undefined : label;
-                            if (name) db.devices.setLabel(userId, mac, name);
+                            if (mac) recordMacOf(db, userId, realSerial, mac, label ? typed : undefined);
                         }
                         // The tracker may have read it before the name was held.
                         const tracked = realSerial ? undefined : trackedDevice(transportKey(address));

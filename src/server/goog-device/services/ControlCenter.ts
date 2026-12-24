@@ -1,5 +1,6 @@
 import type GoogDeviceDescriptor from '../../../types/GoogDeviceDescriptor';
 import { AdbClient } from '../../AdbClient';
+import { nextOrder } from '../../api/pendingLabels';
 import { Config } from '../../Config';
 import { Logger } from '../../Logger';
 import type { Service } from '../../services/Service';
@@ -45,6 +46,9 @@ export class ControlCenter extends BaseControlCenter<GoogDeviceDescriptor> imple
 
     private pollDevices = async (): Promise<void> => {
         try {
+            // A list asked for before a connect returned cannot say that the
+            // connection it made is gone, so the loss carries when that was.
+            const listed = nextOrder();
             const devices = await this.adbClient.devices();
             const currentSerials = new Set(devices.map((d) => d.serial));
 
@@ -61,7 +65,7 @@ export class ControlCenter extends BaseControlCenter<GoogDeviceDescriptor> imple
             for (const [serial] of this.knownDevices) {
                 if (!currentSerials.has(serial)) {
                     this.knownDevices.delete(serial);
-                    this.handleConnected(serial, DeviceState.DISCONNECTED);
+                    this.handleConnected(serial, DeviceState.DISCONNECTED, listed);
                 }
             }
 
@@ -91,11 +95,11 @@ export class ControlCenter extends BaseControlCenter<GoogDeviceDescriptor> imple
         this.emit('device', descriptor);
     };
 
-    private handleConnected(udid: string, state: string): void {
+    private handleConnected(udid: string, state: string, listed?: number): void {
         if (state === DeviceState.DISCONNECTED) {
             const device = this.deviceMap.get(udid);
             if (device) {
-                device.setState(state);
+                device.setState(state, listed);
                 device.off('update', this.onDeviceUpdate);
                 this.deviceMap.delete(udid);
                 this.descriptors.delete(udid);

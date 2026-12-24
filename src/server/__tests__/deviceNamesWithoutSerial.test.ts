@@ -24,7 +24,14 @@ vi.mock('../auth/currentUser', async (original) => {
 import { waitFor } from '../../testSupport/waitFor';
 import { AdbClient } from '../AdbClient';
 import { DeviceDiscoveryApi } from '../api/DeviceDiscoveryApi';
-import { _resetPendingLabelsForTest, applyPendingLabels, serialReadOn } from '../api/pendingLabels';
+import {
+    _resetPendingLabelsForTest,
+    applyPendingLabels,
+    fileName,
+    forgetPendingLabels,
+    holdName,
+    serialReadOn,
+} from '../api/pendingLabels';
 import { SettingsApi } from '../api/SettingsApi';
 import { Config } from '../Config';
 import { IMPLICIT_ADMIN_ID } from '../db/constants';
@@ -505,6 +512,295 @@ describe('a name under an advertised serial is taken back unless the device conf
         expect(nameOf(SERIAL)).toBe('typed');
     });
 
+    // On a host the typed name is also copied under the MAC. OTHER is on record
+    // with that MAC, so what the copy replaced is OTHER's own name.
+    const macAfter: Record<string, string> = {
+        'the device answers with another serial': 'one',
+        'the device answers without one': 'other',
+        'a second connect, added by hand': 'two',
+        'a second connect, from another hit': 'two',
+        'the user disconnects it': 'other',
+        'adb loses it': 'other',
+        'ten minutes pass': 'other',
+    };
+    for (const [how, end] of Object.entries(endings)) {
+        it(`${how}: what is left under the MAC (host)`, async () => {
+            setupOther('host');
+            resolveMac.mockImplementation(async (ip) => (ip === '10.0.0.5' ? MAC : null));
+            const db = Config.getInstance().db;
+            db.devices.recordMac(OTHER, MAC);
+            db.devices.setLabel(IMPLICIT_ADMIN_ID, MAC, 'other');
+            await waiting('one');
+            expect(nameOf(MAC)).toBe('one');
+            await end();
+            expect(nameOf(MAC)).toBe(macAfter[how]);
+        });
+    }
+
+    it('a device that answers after ten minutes with another serial leaves nothing of the name (host)', async () => {
+        setupOther('host');
+        await waiting('one');
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(Date.now() + 11 * 60 * 1000);
+        await sight(A, SERIAL);
+        expect(await labels()).toEqual({ [OTHER]: 'other' });
+    });
+
+    describe('something happens while the connect is still running', () => {
+        /** `adb connect` to A returns only after `meanwhile`, in which the tracker drops an old connection there. */
+        function duringConnect(meanwhile: () => Promise<unknown>): void {
+            live.set(A, new Device(A, 'offline'));
+            vi.spyOn(AdbClient.prototype, 'connect').mockImplementationOnce(async () => {
+                lose(A);
+                await meanwhile();
+                return `connected to ${A}`;
+            });
+        }
+
+        const newer: [string, string | undefined, () => Promise<unknown>][] = [
+            ['a rename', 'renamed', () => put(SERIAL, 'renamed')],
+            ['a clear', undefined, () => put(SERIAL, '')],
+            [
+                'a newer name confirmed at another address',
+                'two',
+                async () => {
+                    await connect({ address: B, serial: SERIAL, label: 'two' });
+                    await sight(B, SERIAL);
+                },
+            ],
+        ];
+        for (const [what, name, meanwhile] of newer) {
+            it(`${what} stays, now and when a later wait on the serial ends`, async () => {
+                setup('host');
+                Config.getInstance().db.devices.setLabel(IMPLICIT_ADMIN_ID, SERIAL, 'original');
+                duringConnect(meanwhile);
+                await connect({ address: A, serial: SERIAL, label: 'one' });
+                expect(nameOf(SERIAL)).toBe(name);
+                await sight(A, SERIAL);
+                expect(nameOf(SERIAL)).toBe(name);
+                expect(nameOf(MAC)).toBe(name);
+
+                await connect({ address: '10.0.0.7:5555', serial: SERIAL, label: 'three' });
+                live.set('10.0.0.7:5555', new Device('10.0.0.7:5555', 'unauthorized'));
+                lose('10.0.0.7:5555');
+                expect(nameOf(SERIAL)).toBe(name);
+                expect(nameOf(MAC)).toBe(name);
+            });
+        }
+
+        /** Connect to A with the MAC lookup held open; returns once `adb connect` has returned. */
+        async function lookingUp(body: { serial?: string; label: string }): Promise<() => Promise<unknown>> {
+            let release: () => void = () => undefined;
+            const gate = new Promise<void>((r) => (release = r));
+            resolveMac.mockClear();
+            resolveMac.mockImplementationOnce(async () => {
+                await gate;
+                return MAC;
+            });
+            const done = connect({ address: A, ...body });
+            await waitFor(() => expect(resolveMac).toHaveBeenCalled());
+            return () => {
+                release();
+                return done;
+            };
+        }
+
+        /** The real tracker, with `adb devices` answered by the test. */
+        async function tracker() {
+            const center = new (ControlCenter as unknown as new () => ControlCenter)();
+            vi.spyOn(ControlCenter, 'getInstance').mockReturnValue(center);
+            const devices = vi.spyOn(AdbClient.prototype, 'devices');
+            const poll = async (list: Promise<string[]>, state: string) => {
+                devices.mockImplementationOnce(async () => (await list).map((serial) => ({ serial, state })));
+                await (center as unknown as { pollDevices(): Promise<void> }).pollDevices();
+            };
+            await poll(Promise.resolve([A]), 'offline');
+            expect(center.getDevice(A)).toBeDefined();
+            return { center, poll };
+        }
+
+        for (const serial of [OTHER, undefined]) {
+            const from = serial ? 'from a hit' : 'added by hand';
+            const ends: Record<string, () => Promise<unknown>> = {
+                'the user disconnects it': endings['the user disconnects it']!,
+                'ten minutes pass': endings['ten minutes pass']!,
+            };
+            for (const [how, end] of Object.entries(ends)) {
+                it(`${how} during the lookups: the name does not come back (${from})`, async () => {
+                    setupOther('host');
+                    Config.getInstance().db.devices.setLabel(IMPLICIT_ADMIN_ID, SERIAL, 'phone');
+                    const finish = await lookingUp({ label: 'one', ...(serial ? { serial } : {}) });
+                    await end();
+                    await finish();
+                    expect(nameOf(OTHER)).toBe('other');
+                    await sight(A, SERIAL);
+                    expect(nameOf(SERIAL)).toBe('phone');
+                    expect(nameOf(OTHER)).toBe('other');
+                    expect(nameOf(MAC)).not.toBe('one');
+                });
+            }
+
+            it(`adb loses the new connection during the lookups: the name does not come back (${from})`, async () => {
+                setupOther('host');
+                Config.getInstance().db.devices.setLabel(IMPLICIT_ADMIN_ID, SERIAL, 'phone');
+                const { center, poll } = await tracker();
+                const finish = await lookingUp({ label: 'one', ...(serial ? { serial } : {}) });
+                await poll(Promise.resolve([]), 'device');
+                expect(center.getDevice(A)).toBeUndefined();
+                await finish();
+                expect(nameOf(OTHER)).toBe('other');
+
+                serials.set(A, SERIAL);
+                await poll(Promise.resolve([A]), 'device');
+                await waitFor(() => expect(serialReadOn(A)).toBe(SERIAL));
+                expect(nameOf(SERIAL)).toBe('phone');
+            });
+        }
+
+        for (const serial of [SERIAL, undefined]) {
+            it(`the end of the OLD connection, noticed only during the lookups, does not lose the name (${serial ? 'from a hit' : 'added by hand'})`, async () => {
+                setup('host');
+                const { center, poll } = await tracker();
+                let list: (serials: string[]) => void = () => undefined;
+                // adb was asked for its list before the connect.
+                const late = poll(new Promise((r) => (list = r)), 'device');
+                const finish = await lookingUp({ label: 'typed', ...(serial ? { serial } : {}) });
+                list([]);
+                await late;
+                expect(center.getDevice(A)).toBeUndefined();
+                await finish();
+
+                serials.set(A, SERIAL);
+                await poll(Promise.resolve([A]), 'device');
+                await waitFor(() => expect(nameOf(SERIAL)).toBe('typed'));
+                await settle();
+                expect(await labels()).toEqual({ [SERIAL]: 'typed', [MAC]: 'typed' });
+            });
+        }
+    });
+
+    it('a name older than the one on file is neither shown nor kept waiting', () => {
+        setup();
+        const db = Config.getInstance().db;
+        const older = { label: 'one', typed: 1, advertised: SERIAL, mac: null, scanAddress: A };
+        fileName(db, IMPLICIT_ADMIN_ID, SERIAL, 'renamed', 2);
+
+        holdName(db, A, IMPLICIT_ADMIN_ID, older);
+        expect(nameOf(SERIAL)).toBe('renamed');
+        applyPendingLabels(db, A, SERIAL);
+        expect(nameOf(SERIAL)).toBe('renamed');
+
+        holdName(db, B, IMPLICIT_ADMIN_ID, { ...older, label: 'three', typed: 3, scanAddress: B });
+        expect(nameOf(SERIAL)).toBe('three');
+        forgetPendingLabels(db, B);
+        expect(nameOf(SERIAL)).toBe('renamed');
+    });
+
+    it('a connect with no name keeps the one still waiting', async () => {
+        setup('host');
+        await connect({ address: A, label: 'one' });
+        await connect({ address: A, serial: SERIAL });
+        await sight(A, SERIAL);
+        expect(await labels()).toEqual({ [SERIAL]: 'one', [MAC]: 'one' });
+    });
+
+    it('a connect that throws leaves the name shown, and it is taken back like any other', async () => {
+        setupOther();
+        vi.spyOn(AdbClient.prototype, 'connect').mockRejectedValueOnce(new Error('adb is gone'));
+        expect(await connect({ address: A, serial: OTHER, label: 'one' })).toBe(500);
+        expect(nameOf(OTHER)).toBe('one');
+        await sight(A, SERIAL);
+        expect(await labels()).toEqual({ [OTHER]: 'other' });
+    });
+
+    it('a failed connect names nobody when the device there answers nothing', async () => {
+        setupOther();
+        await connectFails({ address: A, serial: OTHER, label: 'one' });
+        await sight(A, NO_ANSWER);
+        expect(await labels()).toEqual({ [OTHER]: 'other' });
+    });
+
+    it('the name waits while the device is unauthorized and offline', async () => {
+        setup();
+        await connect({ address: A, label: 'typed' });
+        const device = new Device(A, 'unauthorized');
+        live.set(A, device);
+        device.setState('offline');
+        serials.set(A, SERIAL);
+        device.setState('device');
+        await waitFor(() => expect(nameOf(SERIAL)).toBe('typed'));
+    });
+
+    it('a restart keeps the name shown, whoever answers after it', async () => {
+        setupOther('host');
+        await waiting('one');
+        _resetPendingLabelsForTest();
+        await sight(A, SERIAL);
+        expect(await labels()).toEqual({ [OTHER]: 'one', [MAC]: 'one' });
+    });
+
+    it('a settings reset in the meantime is not undone', async () => {
+        setupOther('host');
+        await waiting('one');
+        Config.getInstance().db.devices.clearForUser(IMPLICIT_ADMIN_ID);
+        await endings['the user disconnects it']!();
+        expect(await labels()).toEqual({});
+    });
+
+    it('a device that answers without a serial after ten minutes is not named (host)', async () => {
+        setupOther('host');
+        await waiting('one');
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(Date.now() + 11 * 60 * 1000);
+        await sight(A, '');
+        expect(await labels()).toEqual({ [OTHER]: 'other' });
+    });
+
+    it('a name filed under the address after an empty answer stays there when the device goes', async () => {
+        setup('host');
+        await connect({ address: A, label: 'typed' });
+        await sight(A, NO_ANSWER);
+        lose(A);
+        expect(await labels()).toEqual({ [A]: 'typed' });
+    });
+
+    it('a name typed at connect replaces the one a serial-less device has', async () => {
+        setup();
+        await sight(A, '');
+        await put(A, 'old');
+        lose(A);
+        serials.set(A, '');
+        await connect({ address: A, label: 'new' });
+        await sight(A, '');
+        expect(await labels()).toEqual({ [A]: 'new' });
+    });
+
+    for (const hit of [SERIAL, undefined]) {
+        for (const again of [false, true]) {
+            it(`named twice before it says who it is: the last name is its own, the address keeps its earlier one (${hit ? 'a hit' : 'no hit'}${again ? ', a second empty answer' : ''})`, async () => {
+                setup();
+                await sight(A, '');
+                await put(A, 'container');
+                lose(A);
+                serials.set(A, NO_ANSWER);
+                await connect({ address: A, label: 'one' });
+                const device = await sight(A, NO_ANSWER);
+                await connect({ address: A, label: 'two', ...(hit ? { serial: hit } : {}) });
+                if (again) {
+                    device.setState('offline');
+                    device.setState('device');
+                    await waitFor(async () => expect(await device.whenSighted(10)).toBe(true));
+                }
+                device.setState('offline');
+                serials.set(A, SERIAL);
+                device.setState('device');
+                await waitFor(() => expect(serialReadOn(A)).toBe(SERIAL));
+                await settle();
+                expect(await labels()).toEqual({ [A]: 'container', [SERIAL]: 'two' });
+            });
+        }
+    }
+
     for (const [first, last] of [
         [A, B],
         [B, A],
@@ -554,11 +850,39 @@ describe('a name under an advertised serial is taken back unless the device conf
         });
 
         it('the later address never answers: the confirmed name comes back, under the MAC too (host)', async () => {
-            await namedTwice('host');
+            setup('host');
+            await connect({ address: A, serial: SERIAL, label: 'one' });
             await sight(A, SERIAL);
+            await connect({ address: B, serial: SERIAL, label: 'two' });
+            expect(await labels()).toEqual({ [SERIAL]: 'two', [MAC]: 'two' });
             live.set(B, new Device(B, 'unauthorized'));
             lose(B);
             expect(await labels()).toEqual({ [SERIAL]: 'one', [MAC]: 'one' });
+        });
+
+        for (const order of [
+            [A, B],
+            [B, A],
+        ]) {
+            it(`neither answers: nothing is left under the serial or the MAC (${order.join(', ')} lost)`, async () => {
+                setup('host');
+                await connect({ address: A, serial: SERIAL, label: 'one' });
+                await connect({ address: B, serial: SERIAL, label: 'two' });
+                for (const address of order) {
+                    live.set(address, new Device(address, 'unauthorized'));
+                    lose(address);
+                }
+                expect(await labels()).toEqual({});
+            });
+        }
+
+        it('a name cleared before the first answer is not left under the MAC by the second address (host)', async () => {
+            await namedTwice('host');
+            await put(SERIAL, '');
+            await sight(A, SERIAL);
+            live.set(B, new Device(B, 'unauthorized'));
+            lose(B);
+            expect(await labels()).toEqual({});
         });
 
         it('the earlier address is another device: the later name stays once confirmed', async () => {
@@ -779,6 +1103,30 @@ describe('settings and names never move to a different device', () => {
 
         await waitFor(async () => expect(await labels()).toEqual({ [SERIAL]: 'typed' }));
     });
+
+    for (const label of [undefined, 'typed']) {
+        for (const hit of [SERIAL, undefined]) {
+            it(`an address a serial-less device was named by keeps that name when a phone there is slow (${label ?? 'no name typed'}, ${hit ? 'a hit' : 'no hit'})`, async () => {
+                setup();
+                await sight(A, '');
+                await put(A, 'container');
+                lose(A);
+                Config.getInstance().db.devices.setLabel(IMPLICIT_ADMIN_ID, SERIAL, 'phone');
+
+                serials.set(A, NO_ANSWER);
+                await connect({ address: A, ...(hit ? { serial: hit } : {}), ...(label ? { label } : {}) });
+                const device = await sight(A, NO_ANSWER);
+                expect(await labels()).toEqual({ [A]: label ?? 'container', [SERIAL]: 'phone' });
+                device.setState('offline');
+                serials.set(A, SERIAL);
+                device.setState('device');
+                await waitFor(() => expect(serialReadOn(A)).toBe(SERIAL));
+                await settle();
+
+                expect(await labels()).toEqual({ [A]: 'container', [SERIAL]: label ?? 'phone' });
+            });
+        }
+    }
 
     for (const first of ['', 'OTHER0SERIAL']) {
         it(`a device that answers second keeps its saved name (${first || 'the first had no serial'})`, async () => {

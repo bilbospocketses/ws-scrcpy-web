@@ -22,7 +22,8 @@ import type { Db } from '../db/Db';
  * be stale. The name is shown under it at once, so that it survives a connect
  * that fails and a restart, as it always did; but it is that serial's only once
  * the device confirms it. Every other way an entry ends gives that serial its
- * own name back: entries end in `leave` and nowhere else.
+ * own name back: entries end in `leave` and nowhere else. The copy of the name
+ * under the MAC (off a container) is shown and taken back in the same way.
  *
  * Held in memory, never on disk. An entry lives until it is applied, the
  * transport disconnects, or `PENDING_LABEL_TTL_MS` passes, so it cannot later
@@ -35,7 +36,7 @@ export const PENDING_LABEL_TTL_MS = 10 * 60 * 1000;
 interface TypedName {
     /** Empty for a connect with no name, which still has an address and MAC to record. */
     label: string;
-    /** When it was typed (`nextTyped`): a later name outranks an earlier one for the same device. */
+    /** When it was typed (`nextOrder`): a later name outranks an earlier one for the same device. */
     typed: number;
     /** The serial the scan hit advertised, not confirmed by the device. */
     advertised?: string | undefined;
@@ -47,8 +48,10 @@ interface TypedName {
 
 export interface PendingLabel extends TypedName {
     expiresAt: number;
-    /** Already filed under the transport: from then on the store has the current name. */
-    underTransport?: boolean;
+    /** When `adb connect` returned (`nextOrder`); unset while it runs. */
+    returned?: number;
+    /** Already filed under the transport, over `before`: from then on the store has the current name. */
+    underTransport?: { before: string | undefined };
     /** The connect failed: the name is the advertised device's or nobody's, not whoever answers there next. */
     failed?: boolean;
     /** Set when the entry ends: a device answered, a newer connect took its place, or nobody will answer. */
@@ -58,9 +61,9 @@ export interface PendingLabel extends TypedName {
 /** adb transport serial -> user id -> the name that user typed. */
 const pending = new Map<string, Map<number, PendingLabel>>();
 
-/** What is shown under an advertised serial without the device having confirmed it. */
+/** What is shown under a key without the device having confirmed it. */
 interface ShownName {
-    /** The user's own name for that serial: from before the first entry, or confirmed since. */
+    /** The user's own name for that key: from before the first entry, or confirmed since. */
     before: string | undefined;
     /** The name in its place: the one typed last of those waiting. */
     label: string;
@@ -68,17 +71,20 @@ interface ShownName {
 }
 
 /**
- * User and advertised serial -> the name shown there. One record for all entries
- * that wait on it, since a hit can be connected twice, or be advertised at two
- * addresses.
+ * User and key -> the name shown there. The key is the serial a hit advertised,
+ * or the MAC a typed name is copied under. One record for all entries that wait
+ * on it, since a hit can be connected twice, or be advertised at two addresses.
  */
 const shown = new Map<string, ShownName>();
-const shownKey = (userId: number, serial: string): string => `${userId} ${serial}`;
+const shownKey = (userId: number, key: string): string => `${userId} ${key}`;
 
-let typedCount = 0;
-/** The order names are typed in: taken when a connect request arrives. */
-export function nextTyped(): number {
-    return ++typedCount;
+let count = 0;
+/**
+ * The order of what happens: names typed (when the connect request arrives),
+ * `adb connect` returning, and adb being asked which transports it has.
+ */
+export function nextOrder(): number {
+    return ++count;
 }
 
 /**
@@ -105,24 +111,24 @@ const filed = new Map<string, number>();
  * File `label` under `key` for good (empty clears it): the user named that
  * device, so nothing still waiting may take the name back.
  */
-export function fileName(db: Db, userId: number, key: string, label: string, typed: number = nextTyped()): void {
+export function fileName(db: Db, userId: number, key: string, label: string, typed: number = nextOrder()): void {
     shown.delete(shownKey(userId, key));
     filed.set(shownKey(userId, key), typed);
     if (label) db.devices.setLabel(userId, key, label);
     else db.devices.deleteLabel(userId, key);
 }
 
-/** Show the typed name under the serial the hit advertised, remembering the user's own. */
-function showUnderAdvertised(db: Db, userId: number, e: PendingLabel): void {
-    if (!e.advertised || !e.label) return;
-    const key = shownKey(userId, e.advertised);
-    const current = db.devices.getLabel(userId, e.advertised);
+/** Show the typed name under `at`, remembering the user's own, unless that is newer. */
+function show(db: Db, userId: number, at: string, e: PendingLabel): void {
+    const key = shownKey(userId, at);
+    if (!e.label || (filed.get(key) ?? 0) > e.typed) return;
+    const current = db.devices.getLabel(userId, at);
     let s = shown.get(key);
     // Changed since it was shown (a settings reset): what is there now is the user's.
     if (!s || current !== s.label) s = { before: current, label: e.label, waiting: new Set() };
     s.waiting.add(e);
     shown.set(key, s);
-    showLast(db, userId, e.advertised, s);
+    showLast(db, userId, at, s);
 }
 
 /** Show the name typed last of those still waiting, or the user's own when none is. */
@@ -143,49 +149,60 @@ function showLast(db: Db, userId: number, serial: string, s: ShownName): void {
  * gives way to this one if that turns out to be another device.
  */
 export function confirmName(db: Db, userId: number, serial: string, label: string, typed: number): void {
-    const key = shownKey(userId, serial);
-    if ((filed.get(key) ?? 0) > typed) return;
+    if ((filed.get(shownKey(userId, serial)) ?? 0) <= typed) fileBelowLater(db, userId, serial, label, typed);
+}
+
+/** File `label` under `key` for good, but below any name typed later that still waits there. */
+function fileBelowLater(db: Db, userId: number, at: string, label: string, typed: number): void {
+    const key = shownKey(userId, at);
     const s = shown.get(key);
     const later = [...(s?.waiting ?? [])].filter((e) => e.typed > typed);
-    if (!s || !later.length || db.devices.getLabel(userId, serial) !== s.label) {
-        fileName(db, userId, serial, label, typed);
+    if (!s || !later.length || db.devices.getLabel(userId, at) !== s.label) {
+        fileName(db, userId, at, label, typed);
         return;
     }
     filed.set(key, typed);
-    s.before = label;
+    s.before = label || undefined;
     s.waiting = new Set(later);
-    showLast(db, userId, serial, s);
+    showLast(db, userId, at, s);
 }
 
 /** The user's own name for `serial`, not one that is only shown there. */
-export function ownName(db: Db, userId: number, serial: string): string | undefined {
+function ownName(db: Db, userId: number, serial: string): string | undefined {
     const current = db.devices.getLabel(userId, serial);
     const s = shown.get(shownKey(userId, serial));
     return s && current === s.label ? s.before : current;
 }
 
 /**
- * The device answered with `serial`, or nobody will (undefined). Its own serial
- * confirms the name shown under the advertised one, and anything else takes it
- * back, unless the user changed it since.
+ * The entry no longer waits on `at`: the name shown there is confirmed as that
+ * key's own, or taken back, unless the user changed it since.
  */
-function settleAdvertised(db: Db, userId: number, e: PendingLabel, serial?: string): void {
-    const { advertised } = e;
-    if (!advertised) return;
-    const key = shownKey(userId, advertised);
+function settle(db: Db, userId: number, at: string | null | undefined, e: PendingLabel, confirmed = false): void {
+    if (!at) return;
+    const key = shownKey(userId, at);
     const s = shown.get(key);
-    if (!s?.waiting.has(e)) return;
-    if (db.devices.getLabel(userId, advertised) !== s.label) {
-        shown.delete(key);
-    } else if (serial === advertised) {
-        confirmName(db, userId, advertised, e.label, e.typed);
-    } else {
-        s.waiting.delete(e);
-        showLast(db, userId, advertised, s);
-    }
+    if (!s?.waiting.delete(e)) return;
+    if (db.devices.getLabel(userId, at) !== s.label) shown.delete(key);
+    else if (confirmed && (filed.get(key) ?? 0) <= e.typed) fileBelowLater(db, userId, at, e.label, e.typed);
+    else showLast(db, userId, at, s);
 }
 
-/** The one way an entry ends, so that no ending can forget the name shown under an advertised serial. */
+/**
+ * Record `mac` as `serial`'s and, for a connect that typed a name, make the copy
+ * under it that serial's own name, which may have been changed on the card since.
+ */
+export function recordMacOf(db: Db, userId: number, serial: string, mac: string, typed: number | undefined): void {
+    db.devices.recordMac(serial, mac);
+    const name = ownName(db, userId, serial);
+    if (typed !== undefined && name) fileBelowLater(db, userId, mac, name, typed);
+}
+
+/**
+ * The one way an entry ends, so that no ending can forget a name shown under an
+ * advertised serial or a MAC. For an answer, the caller settles the MAC, since
+ * the copy there may be the answering device's.
+ */
 function leave(
     db: Db,
     key: string,
@@ -198,7 +215,8 @@ function leave(
     byUser?.delete(userId);
     if (byUser?.size === 0) pending.delete(key);
     e.left = how;
-    settleAdvertised(db, userId, e, serial);
+    settle(db, userId, e.advertised, e, serial === e.advertised);
+    if (how !== 'answered') settle(db, userId, e.mac, e);
 }
 
 /**
@@ -224,8 +242,22 @@ export function holdName(
     const byUser = pending.get(key) ?? new Map<number, PendingLabel>();
     byUser.set(userId, entry);
     pending.set(key, byUser);
-    showUnderAdvertised(db, userId, entry);
+    if (entry.advertised) show(db, userId, entry.advertised, entry);
+    if (held?.underTransport) {
+        // The device here still has not said who it is: the newer name takes the
+        // older one's place under the transport, over the same earlier name.
+        entry.underTransport = held.underTransport;
+        fileName(db, userId, key, entry.label, entry.typed);
+    }
     return entry;
+}
+
+/** The connect's lookups are done: keep what they found, and copy the typed name under the MAC. */
+export function noteAddress(db: Db, userId: number, e: PendingLabel, mac: string | null, scanAddress: string): void {
+    e.scanAddress = scanAddress;
+    if (e.mac !== mac) settle(db, userId, e.mac, e);
+    e.mac = mac;
+    if (mac && !e.failed && !e.underTransport) show(db, userId, mac, e);
 }
 
 /**
@@ -243,28 +275,31 @@ export function applyPendingLabels(db: Db, address: string, serial: string, now:
     serials.set(key, serial);
     for (const [userId, e] of [...(pending.get(key) ?? [])]) {
         leave(db, key, userId, e, 'answered', serial);
-        if (e.advertised !== serial) {
-            if (e.failed || e.expiresAt <= now) continue;
-            const label = e.underTransport ? db.devices.getLabel(userId, key) : e.label;
-            // A rename on the card since is newer than the name typed at connect.
-            const typed = (e.underTransport && filed.get(shownKey(userId, key))) || e.typed;
-            if (e.underTransport) db.devices.deleteLabel(userId, key);
+        if (e.advertised !== serial && (e.failed || e.expiresAt <= now)) {
+            settle(db, userId, e.mac, e);
+            continue;
+        }
+        if (e.underTransport) {
+            // A rename on the card since is newer than the name typed at
+            // connect. The address gets back the name it had before.
+            const { before } = e.underTransport;
+            const label = db.devices.getLabel(userId, key);
+            const typed = filed.get(shownKey(userId, key)) ?? e.typed;
+            if (before === undefined) db.devices.deleteLabel(userId, key);
+            else db.devices.setLabel(userId, key, before);
             if (label) confirmName(db, userId, serial, label, typed);
+        } else if (e.advertised !== serial && e.label) {
+            confirmName(db, userId, serial, e.label, e.typed);
         }
         db.devices.claimAddress(serial, e.scanAddress, now);
         if (e.mac) {
-            db.devices.recordMac(serial, e.mac);
-            // Connect copied the typed name there; the copy follows the serial's.
-            const name = ownName(db, userId, serial);
-            if (name) db.devices.setLabel(userId, e.mac, name);
-            else dropMacCopy(db, userId, e);
+            // The name was cleared since: its copy goes, and what that had
+            // replaced does not return.
+            const copied = shown.get(shownKey(userId, e.mac))?.waiting.has(e);
+            if (copied && !ownName(db, userId, serial)) fileBelowLater(db, userId, e.mac, '', e.typed);
+            recordMacOf(db, userId, serial, e.mac, e.typed);
         }
     }
-}
-
-/** Remove the copy of the typed name that connect put under the MAC, if it is still that one. */
-function dropMacCopy(db: Db, userId: number, e: PendingLabel): void {
-    if (e.mac && e.label && db.devices.getLabel(userId, e.mac) === e.label) db.devices.deleteLabel(userId, e.mac);
 }
 
 /**
@@ -286,15 +321,13 @@ export function filePendingUnderTransport(db: Db, address: string, settled: bool
         if (settled || e.failed) {
             leave(db, key, userId, e, 'answered');
         } else {
-            settleAdvertised(db, userId, e);
+            settle(db, userId, e.advertised, e);
             e.advertised = undefined;
         }
-        if (e.failed || e.underTransport || e.expiresAt <= now) continue;
-        if (e.label) {
-            fileName(db, userId, key, e.label, e.typed);
-            dropMacCopy(db, userId, e);
-        }
-        e.underTransport = true;
+        settle(db, userId, e.mac, e);
+        if (e.failed || e.underTransport || !e.label || e.expiresAt <= now) continue;
+        e.underTransport = { before: db.devices.getLabel(userId, key) };
+        fileName(db, userId, key, e.label, e.typed);
     }
 }
 
@@ -317,11 +350,20 @@ export function forgetSerialReadOn(address: string): void {
     serials.delete(transportKey(address));
 }
 
-/** The transport at `address` went away: whatever answers there next is not the device that was named. */
-export function forgetPendingLabels(db: Db, address: string): void {
+/**
+ * The transport at `address` went away: whatever answers there next is not the
+ * device that was named. The user disconnected it, or it is missing from the list
+ * adb was asked for at `listed`. A list asked for before `adb connect` returned
+ * says nothing about the connection that made: what it misses is an earlier one,
+ * and the name keeps waiting.
+ */
+export function forgetPendingLabels(db: Db, address: string, listed?: number): void {
     const key = transportKey(address);
     serials.delete(key);
-    for (const [userId, e] of [...(pending.get(key) ?? [])]) leave(db, key, userId, e, 'dropped');
+    for (const [userId, e] of [...(pending.get(key) ?? [])]) {
+        if (listed !== undefined && (e.returned === undefined || e.returned > listed)) continue;
+        leave(db, key, userId, e, 'dropped');
+    }
 }
 
 export function _resetPendingLabelsForTest(): void {
