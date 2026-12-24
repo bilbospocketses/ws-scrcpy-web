@@ -602,9 +602,11 @@ export class StreamClientScrcpy
             console.warn(TAG, 'not connected, so there is nowhere to send text');
             return;
         }
-        // The dialog keeps every key to itself, so a key held down now would stay
-        // down on the device: its release would never get there.
-        const heldKeys = [...KeyInputHandler.releaseAll(), ...(this.uhidKeyboard?.releaseAll() ?? [])];
+        // The dialog keeps every key on the page to itself, so a key held down now
+        // would stay down on the device, and on the device of any other stream on
+        // the page: its release would never get there. Hence all of them, not only
+        // this stream's.
+        const heldKeys = [...KeyInputHandler.releaseAll(), ...UhidKeyboardHandler.releaseAll()];
         this.sendTextModal = new SendTextModal({
             heldKeys,
             onSend: (text) => this.sendText(text),

@@ -4,6 +4,25 @@ import { CODE_TO_HID, MODIFIER_CODES } from './hid-usage-tables';
 import type { UhidManager } from './UhidManager';
 
 export class UhidKeyboardHandler {
+    /** Every handler listening on this page: one per stream with UHID input on. */
+    private static readonly attached = new Set<UhidKeyboardHandler>();
+
+    /**
+     * Release every key any stream's device has down, for when the page is about
+     * to take the keyboard and the real releases will not get here. Returns
+     * those keys by `KeyboardEvent.code`, each once: the user may still be
+     * holding them.
+     */
+    static releaseAll(): string[] {
+        const held = new Set<string>();
+        for (const handler of UhidKeyboardHandler.attached) {
+            if (handler.heldCodes.size === 0) continue;
+            for (const code of handler.heldCodes) held.add(code);
+            handler.sendEmptyReport();
+        }
+        return [...held];
+    }
+
     private pressedKeys = new Set<number>();
     private modifierState = 0;
     /** What `pressedKeys` and `modifierState` hold, by `KeyboardEvent.code`. */
@@ -17,23 +36,14 @@ export class UhidKeyboardHandler {
     attach(): void {
         document.addEventListener('keydown', this.onKeyDown);
         document.addEventListener('keyup', this.onKeyUp);
+        UhidKeyboardHandler.attached.add(this);
     }
 
     detach(): void {
         document.removeEventListener('keydown', this.onKeyDown);
         document.removeEventListener('keyup', this.onKeyUp);
+        UhidKeyboardHandler.attached.delete(this);
         this.sendEmptyReport();
-    }
-
-    /**
-     * Release every key the device has down, for when the page is about to take
-     * the keyboard and the real releases will not get here. Returns those keys
-     * by `KeyboardEvent.code`: the user may still be holding them.
-     */
-    releaseAll(): string[] {
-        const held = [...this.heldCodes];
-        if (held.length > 0) this.sendEmptyReport();
-        return held;
     }
 
     private sendEmptyReport(): void {

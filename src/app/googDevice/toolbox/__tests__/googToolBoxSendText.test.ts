@@ -99,6 +99,7 @@ afterEach(() => {
 const running: Array<() => void> = [];
 
 async function build() {
+    const index = h.demuxers.length;
     const videoSettings = new VideoSettings({ bitrate: 8000000, maxFps: 30, iFrameInterval: 2, bounds: null });
     const touchable = document.createElement('canvas');
     const player = {
@@ -125,11 +126,15 @@ async function build() {
         undefined,
         'phone',
     );
-    running.push(stop);
+    // The fake socket never reports its close, which is what detaches a real UHID keyboard.
+    running.push(() => {
+        instance.toggleUhid(false);
+        stop();
+    });
     // startStream is async; the socket exists, and the keyboard is captured, once it settles.
-    await waitFor(() => expect(h.demuxers.length).toBe(1));
+    await waitFor(() => expect(h.demuxers.length).toBe(index + 1));
     const holder = container.querySelector<HTMLElement>('.control-buttons-list')!;
-    const socket = h.demuxers[0]!;
+    const socket = h.demuxers[index]!;
     return { client: instance, holder, stop, socket, sent: socket.sent as ControlMessage[] };
 }
 
@@ -345,27 +350,99 @@ describe('keys pressed in the dialog never reach the phone', () => {
 });
 
 describe('a key held down while the dialog opens is released on the phone', () => {
+    const EMPTY_REPORT = 'report 0,0,0,0,0,0,0,0';
+
+    async function startIn(mode: string) {
+        const built = await build();
+        if (mode === 'UHID keyboard') built.client.toggleUhid(true);
+        built.sent.length = 0;
+        return built;
+    }
+
+    /** What the phone was sent, one entry per key event or keyboard report. */
+    function events(sent: ControlMessage[]): string[] {
+        return sent.map((message) => {
+            if (message instanceof KeyCodeControlMessage) {
+                return `${message.action === KeyEvent.ACTION_UP ? 'up' : 'down'} ${message.keycode}`;
+            }
+            // type(1) + id(2) + size(2) + the 8-byte report: modifiers, reserved, up to six keys
+            return `report ${Array.from(message.toUint8Array().slice(5)).join(',')}`;
+        });
+    }
+
+    // Key events reach every stream on the page, and the dialog takes them from all of them.
+    describe.each(['UHID keyboard', 'captured keyboard'])('and on a second UHID stream, owner: %s', (ownerMode) => {
+        async function startTwo() {
+            const owner = await startIn(ownerMode);
+            const other = await startIn('UHID keyboard');
+            owner.sent.length = 0;
+            return { owner, other };
+        }
+
+        it.each(['KeyA', 'ShiftLeft'])('%s, let go in the dialog', async (code) => {
+            const { owner, other } = await startTwo();
+            key('keydown', document.body, code);
+            expect(other.sent, 'control: the other phone has the key down').toHaveLength(1);
+            other.sent.length = 0;
+            owner.sent.length = 0;
+
+            const { textarea } = openDialog(owner.holder);
+            expect(events(other.sent)).toEqual([EMPTY_REPORT]);
+            expect(owner.sent).toHaveLength(1);
+
+            key('keydown', textarea, code, { repeat: true });
+            key('keyup', textarea, code);
+            expect(events(other.sent)).toEqual([EMPTY_REPORT]);
+            expect(owner.sent).toHaveLength(1);
+        });
+
+        it.each(['KeyA', 'ShiftLeft'])('%s, let go after the dialog closed', async (code) => {
+            const { owner, other } = await startTwo();
+            key('keydown', document.body, code);
+            other.sent.length = 0;
+            owner.sent.length = 0;
+
+            const { dialog } = openDialog(owner.holder);
+            expect(events(other.sent)).toEqual([EMPTY_REPORT]);
+            dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
+            key('keydown', focused(), code, { repeat: true });
+            key('keyup', focused(), code);
+            expect(events(other.sent)).toEqual([EMPTY_REPORT]);
+            expect(owner.sent).toHaveLength(1);
+        });
+
+        it('a key only the other stream was told about', async () => {
+            const owner = await startIn(ownerMode);
+            owner.client.toggleUhid(false);
+            owner.client.setHandleKeyboardEvents(false);
+            const other = await startIn('UHID keyboard');
+            key('keydown', document.body, 'KeyA');
+            other.sent.length = 0;
+            owner.sent.length = 0;
+
+            const { dialog } = openDialog(owner.holder);
+            dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
+            key('keyup', focused(), 'KeyA');
+
+            expect(events(other.sent), 'its real release is swallowed too').toEqual([EMPTY_REPORT]);
+            expect(owner.sent).toEqual([]);
+        });
+
+        it('but not once its UHID keyboard is detached', async () => {
+            const { owner, other } = await startTwo();
+            key('keydown', document.body, 'KeyA');
+            other.client.toggleUhid(false);
+            other.sent.length = 0;
+
+            const { textarea } = openDialog(owner.holder);
+            key('keyup', textarea, 'KeyA');
+            expect(other.sent).toEqual([]);
+        });
+    });
+
     describe.each(['captured keyboard', 'UHID keyboard'])('%s', (mode) => {
-        async function start() {
-            const built = await build();
-            if (mode === 'UHID keyboard') built.client.toggleUhid(true);
-            built.sent.length = 0;
-            return built;
-        }
-
-        /** What the phone was sent, one entry per key event or keyboard report. */
-        function events(sent: ControlMessage[]): string[] {
-            return sent.map((message) => {
-                if (message instanceof KeyCodeControlMessage) {
-                    return `${message.action === KeyEvent.ACTION_UP ? 'up' : 'down'} ${message.keycode}`;
-                }
-                // type(1) + id(2) + size(2) + the 8-byte report: modifiers, reserved, up to six keys
-                return `report ${Array.from(message.toUint8Array().slice(5)).join(',')}`;
-            });
-        }
-
-        const released =
-            mode === 'UHID keyboard' ? ['report 0,0,0,0,0,0,0,0'] : [`up ${KeyToCodeMap.get('KeyA') as number}`];
+        const start = () => startIn(mode);
+        const released = mode === 'UHID keyboard' ? [EMPTY_REPORT] : [`up ${KeyToCodeMap.get('KeyA') as number}`];
 
         it('once, when the key comes up in the dialog', async () => {
             const { holder, sent } = await start();
