@@ -41,7 +41,9 @@ class FakeAudioDecoder {
         }
         this.configs.push(config);
         this.state = 'configured';
-        if (config.description?.[0] === REJECTED) this.failLater('Unsupported configuration');
+        // Chrome plays AAC configured with an empty description and rejects FLAC.
+        const emptyFlac = config.codec === 'flac' && config.description?.length === 0;
+        if (emptyFlac || config.description?.[0] === REJECTED) this.failLater('Unsupported configuration');
     }
 
     decode(chunk: { data: Uint8Array }): void {
@@ -129,6 +131,7 @@ let decoded: number[] = [];
 /** What reached the worklet. */
 let played: unknown[] = [];
 let errors: string[] = [];
+let warnings: string[] = [];
 
 /** Every microtask runs before a timer does, so after this the fakes have nothing pending. */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -154,6 +157,7 @@ beforeEach(() => {
     decoded = [];
     played = [];
     errors = [];
+    warnings = [];
     FakeAudioDecoder.created = [];
     FakeAudioDecoder.configureThrows = 0;
     FakeAudioContext.created = [];
@@ -169,6 +173,9 @@ beforeEach(() => {
     vi.stubGlobal('URL', FakeURL);
     vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
         errors.push(args.map(String).join(' '));
+    });
+    vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
+        warnings.push(args.map(String).join(' '));
     });
 });
 
@@ -201,6 +208,23 @@ describe('AudioPlayer after a decoder error', () => {
         expect(decoders()).toHaveLength(1);
         expect(decoders()[0]!.decodeCalls).toHaveLength(2);
         expect(errors).toEqual([]);
+    });
+
+    it('says once per session that it dropped an empty packet', async () => {
+        const player = await started('opus');
+        const empty = () => player.pushFrame(new Uint8Array(0), 0n, false);
+        empty();
+        await push(player, 1);
+        empty();
+        empty();
+
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0]).toMatch(/^\[AudioPlayer\] dropped an empty audio packet/);
+
+        player.stop();
+        await player.start();
+        empty();
+        expect(warnings).toHaveLength(2);
     });
 
     it('ignores an error from a decoder that has been replaced', async () => {
@@ -334,6 +358,46 @@ describe.each(['aac', 'flac'])('AudioPlayer config packets (%s)', (codec) => {
 
         expect(decoders()).toHaveLength(MAX_DECODER_ERRORS_IN_A_ROW);
         expect(errors.filter((e) => e.includes('sound is off'))).toHaveLength(1);
+    });
+});
+
+describe.each(['before', 'after'])('AudioPlayer with an empty first config packet, %s start()', (when) => {
+    async function startedWithEmptyConfig(codec: string): Promise<AudioPlayer> {
+        const player = new AudioPlayer(codec);
+        if (when === 'before') player.pushFrame(new Uint8Array(0), 0n, true);
+        await player.start();
+        if (when === 'after') player.pushFrame(new Uint8Array(0), 0n, true);
+        await settle();
+        return player;
+    }
+
+    it('AAC is configured with it and plays', async () => {
+        const player = await startedWithEmptyConfig('aac');
+        await push(player, 1, 2);
+
+        expect(decoders()).toHaveLength(1);
+        expect(decoders()[0]!.configs.map((c) => c.description)).toEqual([new Uint8Array(0)]);
+        expect(decoded).toEqual([1, 2]);
+        expect(errors).toEqual([]);
+        expect(warnings).toEqual([]);
+    });
+
+    it('FLAC logs the config the browser rejects', async () => {
+        await startedWithEmptyConfig('flac');
+
+        expect(errors[0]).toContain('Decoder error');
+        expect(errors.at(-1)).toContain('sound is off');
+        expect(errors.at(-1)).toContain('Unsupported configuration');
+    });
+
+    it('a real config packet replaces it', async () => {
+        const player = await startedWithEmptyConfig('aac');
+        const real = new Uint8Array([0x11, 0x90]);
+        player.pushFrame(real, 0n, true);
+        await push(player, 1);
+
+        expect(decoders()[0]!.configs.at(-1)!.description).toEqual(real);
+        expect(decoded).toEqual([1]);
     });
 });
 

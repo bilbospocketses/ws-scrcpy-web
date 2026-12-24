@@ -378,7 +378,7 @@ See [8.3](#83-codec-support-probing-and-the-firefox-quirk) for the check that ru
 ```
 ScrcpyDemuxer (channel 1)
     -> AudioPlayer.pushFrame(data, pts, isConfig)
-        -> empty? Drop it
+        -> empty? Drop it, unless it is the first config packet
         -> raw? pushRawPcm() -> convert S16LE -> Float32 -> worklet
         -> isConfig? Store configData, (re)configure decoder
         -> else: AudioDecoder.decode() -> postDecodedAudio() -> worklet
@@ -386,7 +386,9 @@ ScrcpyDemuxer (channel 1)
 
 The `AudioContext` is created with `latencyHint: 'interactive'` and `sampleRate: 48000`. A `GainNode` between the worklet and destination provides volume control.
 
-**Decoder errors.** WebCodecs closes an `AudioDecoder` that reports an error, and a closed decoder never decodes again. `AudioPlayer` therefore replaces it with a new one, configured with the same codec and the stored config packet, so the next packet plays; a `decode()` or `configure()` that throws is handled the same way. The console gets one `[AudioPlayer] Decoder error` line per run of errors. After `MAX_DECODER_ERRORS_IN_A_ROW` (10) errors with no decoded frame in between, the player stops rebuilding and logs once that sound is off and why. Nothing in the UI reports it. Whether the device sent any sound at all is in the server log's `audio summary` line (25.6).
+**Decoder errors.** WebCodecs closes an `AudioDecoder` that reports an error, and a closed decoder never decodes again. `AudioPlayer` therefore replaces it with a new one, configured with the same codec and the stored config packet, so the sound goes on; packets already queued behind the rejected one are lost with the old decoder. A `decode()` or `configure()` that throws is handled the same way. The console gets one `[AudioPlayer] Decoder error` line per run of errors. After `MAX_DECODER_ERRORS_IN_A_ROW` (10) errors with no decoded frame in between, the player stops rebuilding and logs once that sound is off and why. Nothing in the UI reports it. Whether the device sent any sound at all is in the server log's `audio summary` line (25.6).
+
+**Empty packets** are dropped, with one `[AudioPlayer] dropped an empty audio packet` warning per session. The exception is an empty first config packet: AAC is configured with it and plays in Chrome, while for FLAC Chrome rejects it and the decoder-error lines say so.
 
 ### 4.3 PcmWorklet Ring Buffer
 
@@ -2666,10 +2668,17 @@ audio summary after 15005ms: codec=opus config=1 packets=702
   total=214.6 kB (first config 2391ms, first packet 2402ms)
 ```
 
-`packets=0` means the device sent no sound. Packets counted and nothing heard puts
-the fault in the browser, whose console then has the `[AudioPlayer]` lines of 4.2.
-`config=0` matters for AAC and FLAC, which cannot be decoded without it; raw audio
-has no config packet. With audio off the line reads `codec=disabled` and all zeros.
+`packets=0` means the device sent no sound; with audio off the line also reads
+`codec=disabled`. When packets are counted and nothing is heard, look here:
+
+| Cause | Where it shows |
+|---|---|
+| The browser rejects the packets | Console: the `[AudioPlayer]` decoder-error lines of 4.2 |
+| The device sends only empty packets | Server log: `total` is no more than the config packet's size. Console: one `[AudioPlayer] dropped an empty audio packet` warning |
+| AAC or FLAC without a config packet, so the decoder is never configured | Server log: `config=0`. **No console line.** (Opus does not need the packet, and raw audio has none) |
+| The browser's autoplay rule keeps the `AudioContext` suspended (4.4) | **No line from the app.** Click or press a key in the page |
+| The player could not start (no `AudioDecoder` in this browser, or the worklet did not load) | Console: `[StreamClientScrcpy] Failed to start audio` |
+| The browser is too slow and audio is shed (25.12) | Server log: `the browser is not keeping up` |
 
 ### 25.7 `TypedEmitter` and Node's reserved `'error'` event
 

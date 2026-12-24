@@ -65,6 +65,7 @@ class FakeSocket extends EventEmitter {
 }
 
 type Internals = {
+    diagnostics: { start(): void };
     startForwarding(): void;
     videoSocket?: FakeSocket;
     audioSocket?: FakeSocket;
@@ -86,6 +87,7 @@ let connection: ScrcpyConnection;
 let audio: FakeSocket;
 
 beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'], now: 1_800_000_000_000 });
     h.infos.length = 0;
     ws = new FakeWs();
     vi.spyOn(ScrcpyConnection.prototype as unknown as { start(): Promise<void> }, 'start').mockReturnValue(
@@ -107,32 +109,41 @@ beforeEach(() => {
 afterEach(() => {
     connection.release();
     liveStreams.cancelStop();
+    vi.useRealTimers();
     vi.restoreAllMocks();
 });
+
+/** What start() does once its device probes have answered. */
+const probesAnswered = () => (connection as unknown as Internals).diagnostics.start();
+const passes = (ms: number) => vi.setSystemTime(Date.now() + ms);
 
 const audioLines = () => h.infos.filter((line) => line.includes('audio'));
 
 describe('ScrcpyConnection — what the log says about audio', () => {
     it('names the first audio config and packet, then counts the rest in one closing line', () => {
+        probesAnswered();
+        passes(200);
         audio.emit('data', wire(19, CONFIG));
+        passes(20);
         for (let i = 0; i < 5; i++) audio.emit('data', wire(100, KEYFRAME));
         expect(audioLines()).toHaveLength(2);
-        connection.release();
-
-        const [config, first, summary, ...rest] = audioLines();
-        expect(rest).toEqual([]);
-        expect(config).toMatch(/^first audio CONFIG packet after \d+ms \(19 B\)$/);
-        expect(first).toMatch(/^first audio packet after \d+ms \(100 B\)$/);
-        expect(summary).toMatch(
-            /^device-1: audio summary after \d+ms: config=1 packets=5 total=519 B \(first config \d+ms, first packet \d+ms\)$/,
-        );
-    });
-
-    it('says so when the device sent no audio at all', () => {
+        passes(4780);
         connection.release();
 
         expect(audioLines()).toEqual([
-            expect.stringMatching(/config=0 packets=0 total=0 B \(first config never, first packet never\)$/),
+            'first audio CONFIG packet after 200ms (19 B)',
+            'first audio packet after 220ms (100 B)',
+            'device-1: audio summary after 5000ms: config=1 packets=5 total=519 B (first config 200ms, first packet 220ms)',
+        ]);
+    });
+
+    it('says so when the device sent no audio at all', () => {
+        probesAnswered();
+        passes(3000);
+        connection.release();
+
+        expect(audioLines()).toEqual([
+            'device-1: audio summary after 3000ms: config=0 packets=0 total=0 B (first config never, first packet never)',
         ]);
     });
 

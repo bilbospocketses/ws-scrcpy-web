@@ -21,6 +21,7 @@ export class AudioPlayer {
     private configData?: Uint8Array | undefined;
     /** Decoder errors since the last decoded frame. */
     private decoderErrors = 0;
+    private emptyPacketLogged = false;
 
     constructor(private readonly codec: string) {}
 
@@ -79,7 +80,8 @@ export class AudioPlayer {
     /**
      * WebCodecs closes a decoder that reports an error, and a closed decoder
      * never decodes again, so one rejected packet used to end the sound for the
-     * session. Replace it, so that the next packet plays.
+     * session. Replace it, so that the sound goes on. Packets already queued in
+     * the closed decoder are lost with it.
      *
      * Bounded: a browser that rejects every packet of a stream would otherwise
      * have a decoder built for it per packet, forever. After giving up there is
@@ -170,8 +172,16 @@ export class AudioPlayer {
     }
 
     pushFrame(data: Uint8Array, pts: bigint, isConfig: boolean): void {
-        // Nothing to play or configure with, and a decoder rejects it.
-        if (data.length === 0) return;
+        // A decoder rejects an empty packet, and an empty config must not replace
+        // a kept one. An empty FIRST config goes through: Chrome plays AAC that is
+        // configured with it, and without any config AAC is never decoded.
+        if (data.length === 0 && (!isConfig || this.configData)) {
+            if (!this.emptyPacketLogged) {
+                this.emptyPacketLogged = true;
+                console.warn('[AudioPlayer] dropped an empty audio packet; any more are dropped without a line');
+            }
+            return;
+        }
 
         if (this.codec === 'raw') {
             this.pushRawPcm(data);
@@ -263,5 +273,6 @@ export class AudioPlayer {
         this.workletReady = false;
         this.configData = undefined;
         this.decoderErrors = 0;
+        this.emptyPacketLogged = false;
     }
 }

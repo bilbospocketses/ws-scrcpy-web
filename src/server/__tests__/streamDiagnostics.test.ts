@@ -148,6 +148,15 @@ describe('StreamDiagnostics', () => {
         expect(b).toContain('first keyframe never');
     });
 
+    it('reports 0ms, not the clock, for a session that ended before it started', () => {
+        const d = new StreamDiagnostics(() => 1_800_000_000_000);
+
+        expect(d.noteFrame('config', 37)).toBe('first CONFIG packet after 0ms (37 B)');
+        expect(d.noteAudio('config', 19)).toBe('first audio CONFIG packet after 0ms (19 B)');
+        expect(d.summary()).toMatch(/^stream summary after 0ms: /);
+        expect(d.audioSummary()).toMatch(/^audio summary after 0ms: /);
+    });
+
     it('includes the drop count in the summary only when something was dropped', () => {
         const clean = new StreamDiagnostics(() => 0);
         clean.start();
