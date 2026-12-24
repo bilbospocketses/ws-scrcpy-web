@@ -1,16 +1,16 @@
 # ws-scrcpy-web
 
-> ## ⚠️ The Docker image is moving
+> ## ⚠️ The Docker image has moved
 >
 > **The image is now published as [`bilbospocketses/ws-scrcpy-web`](https://hub.docker.com/r/bilbospocketses/ws-scrcpy-web), and mirrored at `ghcr.io/bilbospocketses/ws-scrcpy-web`.**
 >
-> **`jchapz30/ws-scrcpy-web` is deprecated and will be deleted on 2026-12-09.** Until then it receives every release, and both new coordinates already carry the full tag history — the digests are identical, so switching is a one-line change:
+> **`jchapz30/ws-scrcpy-web` gets no new releases after 2026-12-09 and will be deleted.** 0.5.13 is the last version there. Both new coordinates carry the full tag history, so switching is a one-line change:
 >
 > ```
 > docker pull bilbospocketses/ws-scrcpy-web:beta
 > ```
 >
-> If you pull `jchapz30/...` on a schedule, update it before **2026-12-09**.
+> If you still pull `jchapz30/...` on a schedule, switch it now: those pulls will fail once the old path is deleted.
 
 <p align="center">
   <img src="assets/banner.png" alt="ws-scrcpy-web" width="600">

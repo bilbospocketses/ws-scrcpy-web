@@ -53,7 +53,7 @@ This is the operational runbook for cutting a release. Every step is a concrete 
    ```bash
    gh run watch
    ```
-   The same tag push also triggers `.github/workflows/docker-publish.yml` — a separate workflow, so a Docker failure never blocks the installer release or vice versa. It builds the image, runs the Docker Scout gate (a fixable critical/high CVE fails the publish), and pushes the same tag set to all three coordinates — `bilbospocketses/ws-scrcpy-web`, `ghcr.io/bilbospocketses/ws-scrcpy-web`, and the deprecated `jchapz30/ws-scrcpy-web` until 2026-12-09: the immutable `:X.Y.Z[-beta.N]` tag plus `:beta` for a beta, or `:stable` + `:latest` for a stable. Watch it with `gh run list --workflow docker-publish.yml`.
+   The same tag push also triggers `.github/workflows/docker-publish.yml` — a separate workflow, so a Docker failure never blocks the installer release or vice versa. It builds the image, runs the Docker Scout gate (a fixable critical/high CVE fails the publish), and pushes the same tag set to both coordinates, `bilbospocketses/ws-scrcpy-web` and `ghcr.io/bilbospocketses/ws-scrcpy-web` (the deprecated `jchapz30/ws-scrcpy-web` stopped after 2026-12-09): the immutable `:X.Y.Z[-beta.N]` tag plus `:beta` for a beta, or `:stable` + `:latest` for a stable. Watch it with `gh run list --workflow docker-publish.yml`.
 8. **Verify the release** on the GitHub Releases page. Smoke-test downloads on a clean machine if possible.
 9. **Verify the image.** The channel tag must point at the tag you just cut:
    ```bash
