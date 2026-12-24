@@ -54,6 +54,15 @@ function installedVersion(): string {
  */
 export const SESSION_FAILED_CLOSE_CODE = 4005;
 
+/**
+ * The codecs the browser's player can only configure from a config packet, so
+ * the ones a missing packet is asked for (`requestKeyframeIfConfigMissing`).
+ * The counterpart of `CONFIGLESS_CODECS` in `src/app/player/webCodecsConfig.ts`,
+ * which the server must not import; `scrcpyConnectionFirstPicture.test.ts` fails
+ * if the two disagree.
+ */
+export const CONFIG_PACKET_CODECS: readonly string[] = ['h264', 'h265', 'av1'];
+
 interface SessionMetadata {
     deviceName: string;
     videoCodec: string;
@@ -312,10 +321,9 @@ export class ScrcpyConnection extends Mw {
         if (this.released) return;
         if (this.keyframeTimer) return;
         if (attempt === 1 && this.keyframeRequestStarted) return;
-        // Only these two carry SPS/PPS, which a reset brings. VP8 and VP9 need
-        // no config packet, so each request would restart a working encoder;
-        // AV1 is left to the browser's decode watchdog.
-        if (this.videoCodec !== 'h264' && this.videoCodec !== 'h265') return;
+        // VP8 and VP9 play without a config packet, so for them none is missing
+        // and each request would only restart a working encoder.
+        if (!this.videoCodec || !CONFIG_PACKET_CODECS.includes(this.videoCodec)) return;
         if (!this.diagnostics.canRecoverWithKeyframeRequest()) return;
         if (attempt > ScrcpyConnection.KEYFRAME_REQUEST_ATTEMPTS) {
             log.warn(

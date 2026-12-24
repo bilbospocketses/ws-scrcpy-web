@@ -2595,9 +2595,9 @@ started.** The decode watchdog in the browser (`WebCodecsPlayer`,
 `DECODE_WATCHDOG_MS` = 5 s) is armed at **session start**, not only after
 `configure()` (finding 8.14), and its `decoder.state !== 'configured'` branch
 exists for exactly the no-config case: "video is arriving but the decoder was
-never configured". `ScrcpyConnection` asks as well, on the server side and only
-for H.264 and H.265: at once when the first media frame arrives with no config
-packet before it (#1019), and otherwise when no config packet has arrived after
+never configured". `ScrcpyConnection` asks as well, on the server side, for
+the codecs the player configures from a config packet (H.264, H.265 and AV1): at
+once when the first media frame arrives with no config packet before it (#1019), and otherwise when no config packet has arrived after
 `STALL_AFTER_MS` = 8 s. So for a stream that starts with frames and no config
 the server now asks first; the browser's watchdog is the second line. Before
 #1019 the server had only the 8 s check, and on a redroid Codec2 device it was
@@ -2775,11 +2775,12 @@ gated twice:
 
 - *No config seen.* A session that has config and is merely starved has a
   working decoder that a reset would throw away.
-- *H.264 or H.265*, by the codec in the stream's own metadata, not the one
-  requested. VP8 and VP9 are configured without a config packet
-  (`CONFIGLESS_CODECS`), so a missing one is no fault and a reset only restarts
-  a working encoder. The player does configure AV1 from its config packet
-  (3.3); if one never comes, the browser's 5 s watchdog asks, not the server.
+- *H.264, H.265 or AV1*, by the codec in the stream's own metadata, not the one
+  requested: the codecs the player configures from a config packet (3.3). VP8 and
+  VP9 are configured without one, so a missing one is no fault and a reset only
+  restarts a working encoder. The server's list, `CONFIG_PACKET_CODECS`, is the
+  counterpart of the player's `CONFIGLESS_CODECS`; a unit test fails if the two
+  disagree.
 
 **The trigger is the frame, not a timer, on purpose.** A reset restarts the
 encoder. In a simulation, a timer that asked after 1 s of silence kept

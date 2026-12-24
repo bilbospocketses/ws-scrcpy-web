@@ -5,8 +5,8 @@ import { ChannelId } from '../../common/ChannelId';
 import { CODEC_ID } from '../../common/ScrcpyCodec';
 
 /**
- * #1019: some H.264 / H.265 encoders start with media frames and no config
- * packet, so the browser has nothing to configure its decoder with. The server
+ * #1019: some encoders start with media frames and no config packet, which the
+ * browser needs to configure its decoder for H.264, H.265 and AV1. The server
  * asks for a reset (`TYPE_RESET_VIDEO`), which brings config and a keyframe.
  *
  * A reset restarts the encoder, so asking when nothing is wrong costs time: a
@@ -49,7 +49,8 @@ vi.mock('../Logger', () => {
     return { Logger: { for: () => quiet } };
 });
 
-import { ScrcpyConnection } from '../ScrcpyConnection';
+import { isConfiglessCodec, WEBCODECS_CODEC_STRING } from '../../app/player/webCodecsConfig';
+import { CONFIG_PACKET_CODECS, ScrcpyConnection } from '../ScrcpyConnection';
 import { audioOffMetadata, FakeDeviceSocket, FakeWs, mediaPacket, videoMetadata } from './helpers/fakeStreamSession';
 
 const RESET_VIDEO = 17;
@@ -99,8 +100,15 @@ afterEach(() => {
 });
 
 describe('ScrcpyConnection: when the server asks for the missing config packet', () => {
-    it('config first: never asks', async () => {
-        const { video, control } = await open('H265');
+    // The server cannot import the player's list, so this is what keeps them equal.
+    it('asks for exactly the codecs the browser player configures from a config packet', () => {
+        const player = Object.keys(WEBCODECS_CODEC_STRING).filter((codec) => !isConfiglessCodec(codec));
+        expect(player.length).toBeGreaterThan(0);
+        expect([...CONFIG_PACKET_CODECS].sort()).toEqual(player.sort());
+    });
+
+    it.each(['H264', 'H265', 'AV1'] as const)('%s, config first: never asks', async (codec) => {
+        const { video, control } = await open(codec);
 
         video.feed(mediaPacket('config'));
         video.feed(mediaPacket('keyframe'));
@@ -109,7 +117,7 @@ describe('ScrcpyConnection: when the server asks for the missing config packet',
         expect(control.writes).toEqual([]);
     });
 
-    it.each(['H264', 'H265'] as const)('%s, a media frame first: asks at once, and only once', async (codec) => {
+    it.each(['H264', 'H265', 'AV1'] as const)('%s, a media frame first: asks at once, and only once', async (codec) => {
         const { video, control } = await open(codec);
         // The reset is what makes this encoder send its config packet.
         control.onWrite = () => {
@@ -144,8 +152,8 @@ describe('ScrcpyConnection: when the server asks for the missing config packet',
         expect(control.writes).toEqual([]);
     });
 
-    it('an encoder that sends nothing is left alone until the 8 s check', async () => {
-        const { control } = await open('H265');
+    it.each(['H264', 'H265', 'AV1'] as const)('%s, nothing sent: left alone until the 8 s check', async (codec) => {
+        const { control } = await open(codec);
 
         await vi.advanceTimersByTimeAsync(STALL_CHECK_MS - 1);
         expect(control.writes).toEqual([]);
@@ -154,7 +162,7 @@ describe('ScrcpyConnection: when the server asks for the missing config packet',
         expect(control.writes).toEqual([RESET_VIDEO]);
     });
 
-    it.each(['VP8', 'VP9', 'AV1'] as const)(
+    it.each(['VP8', 'VP9'] as const)(
         '%s: never asks, with frames or without, whatever codec was requested',
         async (codec) => {
             const { video, control } = await open(codec, 'h265');
