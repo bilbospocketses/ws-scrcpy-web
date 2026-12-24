@@ -825,7 +825,9 @@ In production (MSI/AppImage), the Rust launcher (`ws-scrcpy-web-launcher.exe`) s
      columns must be integers from 1 to 1000: a bad `resize` is ignored, a bad `start` value becomes 80 columns or 24
      rows, and a second `start` is ignored and logged. A `resize` that arrives before the terminal's first output is held
      until then (the latest wins), because node-pty on Windows would run it inside its own data event, where a throw ends
-     the server. `release()` kills the terminal at most once, and never after its process has exited
+     the server. The terminal is killed at most once, in any order of `stop`, closed connection and process exit. After
+     the process has exited it is killed on Windows only, where node-pty stops its output worker thread only in `kill()`;
+     elsewhere `kill()` would just signal a pid that may belong to another process by then
    - `FileListing` -- file manager operations
 
 **Graceful shutdown** (`gracefulShutdown()` in `index.ts`, its steps in `runGracefulShutdown()` in

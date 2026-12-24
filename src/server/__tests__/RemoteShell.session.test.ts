@@ -1,5 +1,5 @@
 import { Writable } from 'node:stream';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type WS from 'ws';
 import { waitFor } from '../../testSupport/waitFor';
 
@@ -7,12 +7,19 @@ import { waitFor } from '../../testSupport/waitFor';
  * A whole shell session as the browser drives it: two real multiplexers joined
  * by a socket pair, with RemoteShell on the server's end of the channel. Only
  * the pseudo-terminal (it would run adb), the config and the log are stand-ins.
+ * Each group runs for the platforms it names, whatever machine runs the test.
  */
 
-const { logWarn, logError, pty } = vi.hoisted(() => ({
+const { logWarn, logError, pty, host } = vi.hoisted(() => ({
     logWarn: vi.fn(),
     logError: vi.fn(),
     pty: { spawn: vi.fn() },
+    host: { platform: 'linux' as NodeJS.Platform },
+}));
+
+vi.mock('os', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('os')>()),
+    platform: () => host.platform,
 }));
 
 vi.mock('../Logger', () => {
@@ -25,7 +32,9 @@ vi.mock('../NodePtyResolver', () => ({ getNodePty: () => ({ available: true, pty
 import { ACTION } from '../../common/Action';
 import { ChannelCode } from '../../common/ChannelCode';
 import { Multiplexer } from '../../packages/multiplexer/Multiplexer';
-import { RemoteShell } from '../goog-device/mw/RemoteShell';
+import type { RemoteShell as RemoteShellClass } from '../goog-device/mw/RemoteShell';
+
+const PLATFORMS = ['linux', 'win32'] as const;
 
 /** One end of an in-memory socket; what it sends arrives at its peer at once. */
 class SocketEnd extends EventTarget {
@@ -53,15 +62,28 @@ class SocketEnd extends EventTarget {
 }
 
 /**
- * node-pty's terminal, with its Windows timing: until the first output has been
- * handed to every data listener, a write or a resize is queued, and it then runs
- * inside the socket's own data event, where nothing of ours can catch what it
- * throws. Its input is a real stream, as on Windows, where the data goes to
- * net.Socket.write as it came: that takes a string or a view, and throws for a
- * bare ArrayBuffer.
+ * node-pty 1.1.0's terminal. On Windows, until the first output has been handed
+ * to every data listener, a write, a resize or a kill is queued, and it then
+ * runs inside the socket's own data event, where nothing of ours can catch what
+ * it throws; elsewhere each runs at once. The input is a real stream, as on
+ * Windows, where the data goes to net.Socket.write as it came: that takes a
+ * string or a view, and throws for a bare ArrayBuffer.
  */
 class FakePty {
-    public readonly kill = vi.fn();
+    /** Windows: how often a kill closed the console, and stopped the output worker. */
+    public consoleCloses = 0;
+    public workerDisposals = 0;
+    public readonly kill = vi.fn((): void => {
+        this.whenReady(() => {
+            if (!this.windows) return;
+            // The native side forgets the console when its process exits, so a
+            // later kill finds none to close. Only the worker is left to stop.
+            if (!this.exited) this.consoleCloses++;
+            if (this.workerDisposals === 0) this.workerDisposals++;
+        });
+    });
+    private readonly windows = host.platform === 'win32';
+    private exited = false;
     public readonly write = vi.fn((data: string | Buffer): void => {
         this.whenReady(() => this.input.write(data));
     });
@@ -77,7 +99,7 @@ class FakePty {
     private readonly dataListeners: Array<(data: Buffer) => void> = [];
     private readonly exitListeners: Array<(event: { exitCode: number }) => void> = [];
     private deferred: Array<() => void> = [];
-    private ready = false;
+    private ready = !this.windows;
 
     onData(listener: (data: Buffer) => void): { dispose(): void } {
         this.dataListeners.push(listener);
@@ -115,19 +137,36 @@ class FakePty {
     }
 
     exit(exitCode: number): void {
+        this.exited = true;
         for (const listener of [...this.exitListeners]) listener({ exitCode });
     }
 }
 
 const EXITED = 'Cannot resize a pty that has already exited';
 
+/** RemoteShell as it loads on each platform: it reads the platform once. */
+const loaded = new Map<string, typeof RemoteShellClass>();
+let RemoteShell: typeof RemoteShellClass;
+
 let terminals: FakePty[];
 let browserSocket: SocketEnd;
 let channel: Multiplexer;
 /** Called with the code each time the browser's end of the channel closes. */
 const closed = vi.fn<(code: number) => void>();
+/** Everything the browser has been sent to show. */
+let received = '';
 
-beforeEach(async () => {
+beforeAll(async () => {
+    for (const platform of ['linux', 'darwin', 'win32'] as const) {
+        host.platform = platform;
+        vi.resetModules();
+        loaded.set(platform, (await import('../goog-device/mw/RemoteShell')).RemoteShell);
+    }
+});
+
+async function connect(platform: NodeJS.Platform): Promise<void> {
+    host.platform = platform;
+    RemoteShell = loaded.get(platform)!;
     terminals = [];
     pty.spawn.mockReset().mockImplementation(() => {
         const terminal = new FakePty();
@@ -149,8 +188,12 @@ beforeEach(async () => {
     );
     closed.mockReset();
     channel.addEventListener('close', (event) => closed(event.code));
+    received = '';
+    channel.addEventListener('message', ({ data }) => {
+        received += typeof data === 'string' ? data : Buffer.from(data).toString();
+    });
     await waitFor(() => expect(channel.readyState).toBe(channel.OPEN));
-});
+}
 
 afterEach(() => {
     if (browserSocket.readyState !== browserSocket.CLOSED) browserSocket.close();
@@ -179,7 +222,9 @@ async function flushMicrotasks(): Promise<void> {
     for (let i = 0; i < 5; i++) await Promise.resolve();
 }
 
-describe('RemoteShell ends its terminal exactly once', () => {
+describe.each(PLATFORMS)('RemoteShell ends its terminal exactly once on %s', (platform) => {
+    beforeEach(() => connect(platform));
+
     it('on stop, whose release closes the channel and so releases again', async () => {
         const terminal = await startWithPrompt();
 
@@ -233,27 +278,34 @@ describe('RemoteShell ends its terminal exactly once', () => {
     });
 });
 
-describe('RemoteShell never kills a terminal whose process has exited', () => {
-    it('when the exit closes the channel at once', async () => {
-        const terminal = start();
+describe('RemoteShell on win32 has node-pty stop its output worker', () => {
+    beforeEach(() => connect('win32'));
+
+    it('once, when the exit closes the channel at once', async () => {
+        const terminal = await startWithPrompt();
+        // The prompt has gone out, so nothing holds the close back.
+        await waitFor(() => expect(received).toContain('$ '));
 
         terminal.exit(0);
 
         expect(closed).toHaveBeenCalledWith(1000);
-        expect(terminal.kill).not.toHaveBeenCalled();
+        expect(terminal.kill).toHaveBeenCalledTimes(1);
+        expect(terminal).toMatchObject({ workerDisposals: 1, consoleCloses: 0 });
     });
 
-    it('when the exit waits for the last output to be sent', async () => {
+    it('once, when the exit waits for the last output to be sent', async () => {
         const terminal = start();
         terminal.output('bye');
 
         terminal.exit(3);
 
         await waitFor(() => expect(closed).toHaveBeenCalledWith(4500));
-        expect(terminal.kill).not.toHaveBeenCalled();
+        expect(received).toBe('bye');
+        expect(terminal.kill).toHaveBeenCalledTimes(1);
+        expect(terminal).toMatchObject({ workerDisposals: 1, consoleCloses: 0 });
     });
 
-    it('when a stop arrives between the exit and the close', async () => {
+    it('once, when a stop arrives between the exit and the close', async () => {
         const terminal = start();
         terminal.output('bye');
 
@@ -261,11 +313,98 @@ describe('RemoteShell never kills a terminal whose process has exited', () => {
         channel.send(control('stop'));
 
         expect(closed).toHaveBeenCalledTimes(1);
-        expect(terminal.kill).not.toHaveBeenCalled();
+        expect(terminal.kill).toHaveBeenCalledTimes(1);
+        expect(terminal).toMatchObject({ workerDisposals: 1, consoleCloses: 0 });
+    });
+
+    it('once, and close its console once, on stop, the channel close and then the exit', async () => {
+        const terminal = await startWithPrompt();
+
+        channel.send(control('stop'));
+        channel.close();
+        terminal.exit(1);
+
+        expect(terminal.kill).toHaveBeenCalledTimes(1);
+        expect(terminal).toMatchObject({ workerDisposals: 1, consoleCloses: 1 });
+    });
+
+    it('with the first output, when the stop came before it', () => {
+        const terminal = start();
+
+        channel.send(control('stop'));
+        channel.close();
+        expect(terminal, 'node-pty holds the kill').toMatchObject({ workerDisposals: 0, consoleCloses: 0 });
+        terminal.output('$ ');
+
+        expect(terminal.kill).toHaveBeenCalledTimes(1);
+        expect(terminal).toMatchObject({ workerDisposals: 1, consoleCloses: 1 });
+    });
+
+    it('by asking once, when the process exits with no output ever', () => {
+        const terminal = start();
+
+        terminal.exit(1);
+
+        // node-pty holds this kill for an output that never comes.
+        expect(closed).toHaveBeenCalledWith(4500);
+        expect(terminal.kill).toHaveBeenCalledTimes(1);
+    });
+
+    it('and still closes the channel when that kill throws', async () => {
+        const terminal = await startWithPrompt();
+        await waitFor(() => expect(received).toContain('$ '));
+        terminal.kill.mockImplementation(() => {
+            throw new Error('kill failed');
+        });
+
+        terminal.exit(0);
+
+        expect(terminal.kill).toHaveBeenCalledTimes(1);
+        expect(closed).toHaveBeenCalledWith(1000);
+        expect(logError).toHaveBeenCalledWith(expect.stringContaining('kill failed'));
     });
 });
 
-describe('RemoteShell resize', () => {
+describe.each(['linux', 'darwin'] as const)(
+    'RemoteShell on %s never kills a terminal whose process has exited',
+    (platform) => {
+        beforeEach(() => connect(platform));
+
+        it('when the exit closes the channel at once', async () => {
+            const terminal = start();
+
+            terminal.exit(0);
+
+            expect(closed).toHaveBeenCalledWith(1000);
+            expect(terminal.kill).not.toHaveBeenCalled();
+        });
+
+        it('when the exit waits for the last output to be sent', async () => {
+            const terminal = start();
+            terminal.output('bye');
+
+            terminal.exit(3);
+
+            await waitFor(() => expect(closed).toHaveBeenCalledWith(4500));
+            expect(terminal.kill).not.toHaveBeenCalled();
+        });
+
+        it('when a stop arrives between the exit and the close', async () => {
+            const terminal = start();
+            terminal.output('bye');
+
+            terminal.exit(0);
+            channel.send(control('stop'));
+
+            expect(closed).toHaveBeenCalledTimes(1);
+            expect(terminal.kill).not.toHaveBeenCalled();
+        });
+    },
+);
+
+describe.each(PLATFORMS)('RemoteShell resize on %s', (platform) => {
+    beforeEach(() => connect(platform));
+
     it('reaches the terminal with the right numbers and types nothing', async () => {
         const terminal = await startWithPrompt();
 
@@ -357,7 +496,9 @@ describe('RemoteShell resize', () => {
     });
 });
 
-describe('RemoteShell start', () => {
+describe.each(PLATFORMS)('RemoteShell start on %s', (platform) => {
+    beforeEach(() => connect(platform));
+
     it('opens the terminal at the size the browser asked for', () => {
         start({ rows: 31, cols: 114 });
 
@@ -388,7 +529,9 @@ describe('RemoteShell start', () => {
     });
 });
 
-describe('RemoteShell types what the user sent', () => {
+describe.each(PLATFORMS)('RemoteShell types what the user sent on %s', (platform) => {
+    beforeEach(() => connect(platform));
+
     it.each([
         '{"type":"resize"}',
         '{"type":"resize","rows":31,"cols":114}',
@@ -429,7 +572,8 @@ describe('RemoteShell types what the user sent', () => {
         const bytes = Uint8Array.of(0x1b, 0x5b, 0x4d, 0x20, 0xff, 0x00);
 
         channel.send(bytes);
-        expect(terminal.typed()).toHaveLength(0);
+        // node-pty holds it back on Windows only.
+        expect(terminal.typed()).toHaveLength(platform === 'win32' ? 0 : bytes.length);
 
         // On Windows a throw here is an uncaught exception, which exits the server.
         expect(() => terminal.output('$ ')).not.toThrow();

@@ -174,8 +174,15 @@ export class RemoteShell extends Mw {
             }
         });
         term.onExit(({ exitCode: code }) => {
-            // The process is gone: closing the socket below must not kill it.
-            this.term = undefined;
+            if (OS_WINDOWS) {
+                // Only kill() makes node-pty stop the worker thread that reads the
+                // console's output; an exit by itself leaves it running.
+                this.endTerminal();
+            } else {
+                // Here kill() does nothing but signal the pid, which may already
+                // belong to another process.
+                this.term = undefined;
+            }
             if (code === 0) {
                 this.closeCode = 1000;
             } else {
@@ -342,21 +349,29 @@ export class RemoteShell extends Mw {
     }
 
     /**
-     * Runs more than once per session: closing a multiplexed channel emits its
-     * close event at once, which releases again, and a socket's own close can
-     * follow a `stop`. A second kill can close the same Windows console handle
-     * twice, so the terminal is taken before it is killed.
+     * Kill the terminal, once however often this runs. A second kill can close
+     * the same Windows console handle twice, so the terminal is taken first.
      */
-    public override release(): void {
+    private endTerminal(): void {
         const term = this.term;
         this.term = undefined;
-        if (term) {
-            try {
-                term.kill();
-            } catch (error) {
-                RemoteShell.log.error(`failed to end the terminal: ${(error as Error).message}`);
-            }
+        if (!term) {
+            return;
         }
+        try {
+            term.kill();
+        } catch (error) {
+            RemoteShell.log.error(`failed to end the terminal: ${(error as Error).message}`);
+        }
+    }
+
+    /**
+     * Runs more than once per session: closing a multiplexed channel emits its
+     * close event at once, which releases again, and a socket's own close can
+     * follow a `stop`.
+     */
+    public override release(): void {
+        this.endTerminal();
         super.release();
         if (this.timeoutBuffer) {
             clearTimeout(this.timeoutBuffer);
