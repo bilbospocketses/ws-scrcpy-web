@@ -12,6 +12,24 @@ const execFileAsync = promisify(execFile);
 
 const adbClient = new AdbClient(Config.getInstance().adbPath);
 
+/**
+ * The names in the output of `ls -1a`, exactly: a name may start or end with a
+ * space, and a name cut short is the name of another file.
+ *
+ * A line can end in carriage returns that are not the name's. adb runs a command
+ * without a terminal, so an Android with the shell protocol (7 and newer) adds
+ * none; an older one runs it on a pseudo-terminal, which can add one to every line,
+ * and adb.exe can add one more. They are on every line alike, so what all lines
+ * have in common is dropped, and one that a name really ends in is kept: the
+ * lines `.` and `..` have none of their own.
+ */
+function parseNames(output: string): string[] {
+    const lines = output.split('\n').filter((line) => line.length > 0);
+    const returns = (line: string): number => line.length - line.replace(/\r+$/, '').length;
+    const added = lines.reduce((least, line) => Math.min(least, returns(line)), Number.POSITIVE_INFINITY);
+    return lines.map((line) => line.slice(0, line.length - added)).filter((name) => name.length > 0);
+}
+
 export class AdbUtils {
     public static async push(serial: string, localPath: string, remotePath: string): Promise<void> {
         return adbClient.push(serial, localPath, remotePath);
@@ -95,14 +113,10 @@ export class AdbUtils {
      */
     public static async pipeReadDirToStream(serial: string, pathString: string, stream: Multiplexer): Promise<void> {
         try {
-            // Use ls -la for listing, then stat each entry for mode/size/mtime
-            const output = await adbClient.shell(serial, `ls -1a ${shArg(pathString)}`);
-            const names = output
-                .split('\n')
-                .map((n) => n.trim())
-                .filter((n) => n.length > 0);
+            // Use ls -1a for the names, then stat each entry for mode/size/mtime
+            const output = await adbClient.shellRaw(serial, `ls -1a ${shArg(pathString)}`);
 
-            for (const name of names) {
+            for (const name of parseNames(output)) {
                 try {
                     const entryPath = pathString.endsWith('/') ? `${pathString}${name}` : `${pathString}/${name}`;
                     let mode = 0;

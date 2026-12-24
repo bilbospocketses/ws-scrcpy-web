@@ -20,6 +20,7 @@ const TAG = '[ListFilesModal]';
 const DEFAULT_ICON_SIZE = 24;
 const ICON_SIZES = [16, 20, 24, 28, 32];
 const REMOVE_ROW_TIMEOUT = 2000;
+const FOOTER_NOTE_TIMEOUT = 10000;
 
 type SortField = 'name' | 'size' | 'date';
 type SortDir = 'asc' | 'desc';
@@ -32,6 +33,10 @@ type Download = {
     chunks: Uint8Array[];
     path: string;
     pathToLoadAfter: string;
+    /** For a STAT or LIST: the `loadSeq` it was asked for under. */
+    load?: number | undefined;
+    /** For a LIST: its entries so far. Its own, because two listings can arrive at once. */
+    listing: Entry[];
 };
 
 type Upload = {
@@ -73,6 +78,14 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
     private sortField: SortField = 'name';
     private sortDir: SortDir = 'asc';
     private filterText = '';
+    /** Whether a listing is on screen. Without one there is nothing to count, select or act on. */
+    private listed = false;
+    /** Goes up whenever the list leaves the screen; an answer asked for under an older number is dropped. */
+    private loadSeq = 0;
+    /** The folder being loaded, until its listing is shown. */
+    private loadingPath?: string | undefined;
+    /** Running while a message has the footer; the item count waits for it. */
+    private footerNoteTimer?: number | undefined;
 
     // WebSocket state
     private multiplexer?: Multiplexer | undefined;
@@ -221,6 +234,8 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
             this.filePushHandler = undefined;
         }
 
+        clearTimeout(this.footerNoteTimer);
+
         // Close all open channels
         this.channels.forEach((ch) => {
             if (ch.readyState === ch.OPEN || ch.readyState === ch.CONNECTING) {
@@ -265,6 +280,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
     // ── Size picker ──
 
     private showSizePicker(): void {
+        this.clearList();
         this.bodyEl.innerHTML = '';
 
         const picker = document.createElement('div');
@@ -453,6 +469,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         errorEl.textContent = `connection failed: ${err instanceof Error ? err.message : String(err)}`;
         errorEl.style.cssText =
             'padding: 24px; color: #f06c75; font-family: monospace; font-size: 14px; text-align: center;';
+        this.clearList();
         this.bodyEl.innerHTML = '';
         this.bodyEl.appendChild(errorEl);
         // Close after 4s (long enough to read, short enough not to feel stuck).
@@ -512,7 +529,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
                 this.filePushHandler = new FilePushHandler(this.bodyEl, pushStream);
                 this.filePushHandler.addEventListener(this);
 
-                this.loadDirectory(this.currentPath);
+                this.reloadDirectory();
             });
 
             // Prevent the FSLS channel from being cleaned up by the root multiplexer's
@@ -581,15 +598,20 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
             debugLog(TAG, 'loadDirectory BAILED — fsChannel not ready');
             return;
         }
+        // The icon size picker has the list's place; its ok reads the folder.
+        if (!this.rowsContainer?.isConnected) return;
         this.showLoading();
-        this.entries = [];
-        this.filteredEntries = [];
-        this.resetSelection(true);
+        this.loadingPath = path;
         this.filterText = '';
         if (this.filterInput) this.filterInput.value = '';
 
         // Use STAT first to determine if it's a dir
-        this.sendCommand(Protocol.STAT, path, undefined, '');
+        this.sendCommand(Protocol.STAT, path, undefined, '', this.loadSeq);
+    }
+
+    /** Read the folder again: the one on its way, if the user is opening one. */
+    private reloadDirectory(): void {
+        this.loadDirectory(this.loadingPath ?? this.currentPath);
     }
 
     private downloadFile(path: string, entry: Entry): void {
@@ -600,7 +622,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         this.sendCommand(Protocol.RECV, path, entry, '');
     }
 
-    private sendCommand(cmd: string, path: string, entry?: Entry, pathToLoadAfter = ''): void {
+    private sendCommand(cmd: string, path: string, entry?: Entry, pathToLoadAfter = '', load?: number): void {
         debugLog(
             TAG,
             'sendCommand:',
@@ -639,6 +661,8 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
                 entry,
                 chunks: [],
                 pathToLoadAfter,
+                load,
+                listing: [],
             };
             this.downloads.set(channel, download);
 
@@ -656,17 +680,10 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
                 // all DENT entries (no DONE message). Render the listing — even if empty.
                 // Only trigger for LIST, not STAT (STAT close is just a transition step).
                 if (dl?.cmd === Protocol.LIST) {
-                    this.entries = this.pendingEntries.slice();
-                    this.pendingEntries = [];
-                    this.currentPath = dl?.path ?? this.currentPath;
-                    debugLog(
-                        TAG,
-                        'Channel closed: directory listing complete,',
-                        this.entries.length,
-                        'entries for path:',
-                        this.currentPath,
-                    );
-                    this.showListing();
+                    this.showListing(dl);
+                } else if (dl?.cmd === Protocol.STAT && dl.load === this.loadSeq) {
+                    // Closed without an answer: nothing is on its way any more.
+                    this.loadingPath = undefined;
                 }
             };
             channel.addEventListener('message', onMessage);
@@ -676,11 +693,16 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         }
     }
 
-    private pendingEntries: Entry[] = [];
-
-    /** Show the listing that has just come in, with nothing selected, whatever happened while it loaded. */
-    private showListing(): void {
-        this.resetSelection(false);
+    /** Show a listing that is complete, with nothing selected, unless the list has moved on since it was asked for. */
+    private showListing({ listing, load, path }: Download): void {
+        debugLog(TAG, 'directory listing complete,', listing.length, 'entries for path:', path);
+        if (load !== this.loadSeq) return;
+        this.loadingPath = undefined;
+        this.listed = true;
+        this.entries = listing;
+        this.currentPath = path;
+        this.selectedPaths.clear();
+        if (this.headerCheck) this.headerCheck.disabled = false;
         this.applyFilterAndSort();
         this.renderBreadcrumbs();
         this.renderFileList();
@@ -697,7 +719,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
                 const entry = parseDentReply(data);
                 // Skip '.' and '..'
                 if (entry.name !== '.' && entry.name !== '..') {
-                    this.pendingEntries.push(entry);
+                    this.downloads.get(channel)?.listing.push(entry);
                 }
                 return;
             }
@@ -706,25 +728,22 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
                 if (download?.entry?.isFile()) {
                     // File download complete
                     this.finishFileDownload(channel);
-                } else {
-                    // Directory listing complete
-                    this.entries = this.pendingEntries.slice();
-                    this.pendingEntries = [];
-                    debugLog(
-                        TAG,
-                        'DONE: directory listing complete,',
-                        this.entries.length,
-                        'entries for path:',
-                        download?.path,
-                    );
-                    this.currentPath = download?.path ?? this.currentPath;
-                    this.showListing();
+                } else if (download) {
+                    // Directory listing complete; the close that follows has nothing left to show
+                    this.downloads.delete(channel);
+                    this.showListing(download);
                 }
                 return;
             }
             case Protocol.STAT: {
                 const download = this.downloads.get(channel);
                 if (!download) return;
+                if (download.load !== this.loadSeq) {
+                    // The list has moved on since this was asked for.
+                    this.channels.delete(channel);
+                    this.downloads.delete(channel);
+                    return;
+                }
 
                 const { mode, size, mtime } = parseStatReply(data);
                 const nameString = basename(download.path);
@@ -743,11 +762,12 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
                     // It's a directory — send LIST
                     this.channels.delete(channel);
                     this.downloads.delete(channel);
-                    this.sendCommand(Protocol.LIST, download.path, entry, '');
+                    this.sendCommand(Protocol.LIST, download.path, entry, '', download.load);
                 } else if (entry.isFile()) {
                     // It's a file — download it
                     this.channels.delete(channel);
                     this.downloads.delete(channel);
+                    this.loadingPath = undefined;
                     this.downloadFile(download.path, entry);
                 }
                 break;
@@ -941,6 +961,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
     private renderFileList(): void {
         if (!this.rowsContainer) return;
         this.rowsContainer.innerHTML = '';
+        this.updateHeaderCheck();
 
         if (this.filteredEntries.length === 0) {
             const empty = document.createElement('div');
@@ -955,7 +976,6 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
             this.rowsContainer!.appendChild(row);
         });
 
-        this.updateHeaderCheck();
         this.updateSortArrows();
     }
 
@@ -1057,6 +1077,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
     }
 
     private showLoading(): void {
+        this.clearList();
         if (!this.rowsContainer) return;
         this.rowsContainer.innerHTML = '';
         const loading = document.createElement('div');
@@ -1067,15 +1088,20 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
 
     // ── Selection ──
 
-    /** Select nothing. While a folder loads there is nothing to select or act on either. */
-    private resetSelection(loading: boolean): void {
+    /**
+     * The list leaves the screen: for a load, the icon size picker or an error.
+     * Every place that takes it away calls this, so that no file can be selected,
+     * counted or deleted that is not shown, and no late answer brings one back.
+     */
+    private clearList(): void {
+        this.loadSeq++;
+        this.listed = false;
+        this.entries = [];
+        this.filteredEntries = [];
         this.selectedPaths.clear();
-        if (this.headerCheck) {
-            this.headerCheck.checked = false;
-            this.headerCheck.indeterminate = false;
-            this.headerCheck.disabled = loading;
-        }
-        for (const btn of [this.getDeleteBtn(), this.getDownloadBtn()]) if (btn) btn.disabled = true;
+        if (this.headerCheck) this.headerCheck.disabled = true;
+        this.updateHeaderCheck();
+        this.updateFooterState();
     }
 
     /** The selected paths among the rows on screen: what the filter hides is not acted on. */
@@ -1135,7 +1161,11 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
 
     private updateFooterInfo(): void {
         const info = this.getFooterInfo();
-        if (!info) return;
+        if (!info || this.footerNoteTimer !== undefined) return;
+        if (!this.listed) {
+            info.textContent = '';
+            return;
+        }
 
         const selectedCount = this.shownSelection().length;
         const totalCount = this.filteredEntries.length;
@@ -1145,6 +1175,18 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         } else {
             info.textContent = `${totalCount} items`;
         }
+    }
+
+    /** Give the footer to a message for its time; a listing that comes in meanwhile does not take it back. */
+    private showFooterNote(text: string): void {
+        const info = this.getFooterInfo();
+        if (!info) return;
+        info.textContent = text;
+        clearTimeout(this.footerNoteTimer);
+        this.footerNoteTimer = window.setTimeout(() => {
+            this.footerNoteTimer = undefined;
+            this.updateFooterInfo();
+        }, FOOTER_NOTE_TIMEOUT);
     }
 
     // ── Download ──
@@ -1256,7 +1298,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
             if (!upload.timeout) {
                 upload.timeout = window.setTimeout(() => {
                     row.remove();
-                    this.loadDirectory(this.currentPath);
+                    this.reloadDirectory();
                 }, REMOVE_ROW_TIMEOUT);
             }
         } else {
@@ -1271,7 +1313,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
             if (this.reloadTimeout) clearTimeout(this.reloadTimeout);
             this.reloadTimeout = window.setTimeout(() => {
                 this.reloadTimeout = undefined;
-                this.loadDirectory(this.currentPath);
+                this.reloadDirectory();
             }, 500);
         }
     }
@@ -1309,22 +1351,12 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
             const failure = describeDeleteResponse(resp.status, resp.ok, body);
             if (failure) {
                 console.error(TAG, `delete errors:\n${failure.details.join('\n')}`);
-                // Show error briefly in footer
-                const infoEl = this.getFooterInfo();
-                if (infoEl) {
-                    infoEl.textContent = failure.message;
-                    setTimeout(() => this.updateFooterInfo(), 10000);
-                }
+                this.showFooterNote(failure.message);
             }
         } catch (err) {
             console.error(TAG, 'delete request failed:', err);
-            const infoEl2 = this.getFooterInfo();
-            if (infoEl2) {
-                infoEl2.textContent = 'delete request failed';
-                setTimeout(() => this.updateFooterInfo(), 10000);
-            }
+            this.showFooterNote('delete request failed');
         }
-        // Reload current directory
-        this.loadDirectory(this.currentPath);
+        this.reloadDirectory();
     }
 }

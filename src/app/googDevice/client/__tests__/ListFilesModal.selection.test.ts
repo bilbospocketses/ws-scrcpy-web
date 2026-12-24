@@ -8,6 +8,7 @@ import { ListFilesModal } from '../ListFilesModal';
 vi.mock('../../../client/SettingsService', () => ({
     settingsService: {
         loadGlobal: async () => {},
+        patchGlobal: async () => {},
         getGlobalCached: () => ({ iconSize: 24 }),
     },
 }));
@@ -46,23 +47,40 @@ class SlowDevice extends EventTarget {
         return channel;
     }
 
+    /** The commands not answered yet, oldest first, as `STAT /path`. */
+    asked(): string[] {
+        return this.waiting.map((w) => `${w.cmd} ${w.path}`);
+    }
+
+    /** Say that this path is a folder. */
+    stat(path: string): void {
+        this.take('STAT', path)?.dispatchEvent(reply('STAT', [...u32(DIR), ...u32(0), ...u32(0)]));
+    }
+
+    /** Take the oldest LIST of this folder, to send its entries and its close one by one. */
+    listing(path: string): { send: (name: string, mode: number, size?: number) => void; end: () => void } {
+        const channel = this.take('LIST', path);
+        if (!channel) throw new Error(`no listing of ${path} was asked for`);
+        return {
+            send: (name, mode, size = 1) =>
+                channel.dispatchEvent(
+                    reply('DENT', [...u32(mode), ...u32(size), ...u32(1), ...u32(text(name).length), ...text(name)]),
+                ),
+            end: () => channel.dispatchEvent(new Event('close')),
+        };
+    }
+
     /** Send the listing of this folder: its STAT if that is still to come, then its entries and the close. */
     list(path: string): void {
-        for (const cmd of ['STAT', 'LIST']) {
-            const at = this.waiting.findIndex((w) => w.cmd === cmd && w.path === path);
-            const asked = at < 0 ? undefined : this.waiting.splice(at, 1)[0];
-            if (cmd === 'STAT') {
-                asked?.channel.dispatchEvent(reply('STAT', [...u32(DIR), ...u32(0), ...u32(0)]));
-                continue;
-            }
-            if (!asked) throw new Error(`no listing of ${path} was asked for`);
-            for (const [name, mode] of this.folders[path] ?? []) {
-                asked.channel.dispatchEvent(
-                    reply('DENT', [...u32(mode), ...u32(1), ...u32(1), ...u32(text(name).length), ...text(name)]),
-                );
-            }
-            asked.channel.dispatchEvent(new Event('close'));
-        }
+        this.stat(path);
+        const listing = this.listing(path);
+        for (const [name, mode] of this.folders[path] ?? []) listing.send(name, mode);
+        listing.end();
+    }
+
+    private take(cmd: string, path: string): EventTarget | undefined {
+        const at = this.waiting.findIndex((w) => w.cmd === cmd && w.path === path);
+        return at < 0 ? undefined : this.waiting.splice(at, 1)[0]?.channel;
     }
 }
 
@@ -77,6 +95,22 @@ const rowCheck = (path: string): HTMLInputElement => el(`[data-path="${path}"] .
 const openFolder = (path: string): void => el(`[data-path="${path}"]`).click();
 const deleteButton = (): HTMLButtonElement => el('.lf-delete-btn');
 const downloadButton = (): HTMLButtonElement => el('.lf-download-btn');
+const footer = (): string | null => el('.lf-footer-info').textContent;
+const rowPaths = (): (string | undefined)[] =>
+    [...modal['dialog'].querySelectorAll<HTMLElement>('.list-files-row')].map((r) => r.dataset['path']);
+const openPicker = (): void => el('button[title="icon size preference"]').click();
+const pickerOk = (): void => el('.list-files-size-picker-controls button').click();
+/** An upload has ended, and the reload it asks for has started. */
+function uploadEnds(): void {
+    vi.useFakeTimers();
+    try {
+        const push = { fileName: 'new.txt', progress: 100, error: false, message: 'done', finished: true };
+        modal.onFilePushUpdate(push as Parameters<ListFilesModal['onFilePushUpdate']>[0]);
+        vi.advanceTimersByTime(500);
+    } finally {
+        vi.useRealTimers();
+    }
+}
 const filter = (value: string): void => {
     const input = el<HTMLInputElement>('.list-files-filter input');
     input.value = value;
@@ -119,7 +153,7 @@ beforeEach(async () => {
     );
     vi.spyOn(ListFilesModal.prototype as any, 'connectAndLoad').mockImplementation(function (this: any) {
         this.fsChannel = device;
-        this.loadDirectory(this.currentPath);
+        this.reloadDirectory(); // as the real one does once its channel is open
     });
     modal = new ListFilesModal('serial-1', 'Pixel', {});
     await vi.dynamicImportSettled();
@@ -176,32 +210,73 @@ describe('the file browser selects and deletes only files it shows', () => {
     });
 
     it('starts with nothing selected after an upload has made it read the folder again', () => {
-        vi.useFakeTimers();
-        try {
-            const push = { fileName: 'new.txt', progress: 100, error: false, message: 'done', finished: true };
-            modal.onFilePushUpdate(push as Parameters<ListFilesModal['onFilePushUpdate']>[0]);
-            vi.advanceTimersByTime(500);
-        } finally {
-            vi.useRealTimers();
-        }
+        uploadEnds();
         trySelectAll();
         device.list(A);
         modal['deleteSelected']();
         expect(deleted).toEqual([]);
     });
 
-    it('drops the selection with its folder when an older listing arrives late', () => {
+    it('keeps the listing and its selection when an older listing arrives late', () => {
         openFolder(B);
+        device.stat(B);
         modal['loadDirectory'](C);
         device.list(C);
         rowCheck(`${C}/c1.txt`).click();
-        device.list(B); // overtaken, and now shown
-        expect(el(`[data-path="${B}/b1.txt"]`)).not.toBeNull();
-        expect(deleteButton().disabled).toBe(true);
-
-        rowCheck(`${B}/b2.txt`).click();
+        device.list(B); // overtaken: nothing of it is shown
+        expect(rowPaths()).toEqual([`${C}/c1.txt`]);
+        expect(footer()).toBe('1 selected / 1 items');
         deleteButton().click();
-        expect(deleted).toEqual([[`${B}/b2.txt`]]);
+        expect(deleted).toEqual([[`${C}/c1.txt`]]);
+    });
+
+    it('does not even ask for the listing of a folder a later one has overtaken', () => {
+        openFolder(B);
+        modal['loadDirectory'](C);
+        device.stat(B);
+        expect(device.asked()).toEqual([`STAT ${C}`]);
+        device.list(C);
+        expect(rowPaths()).toEqual([`${C}/c1.txt`]);
+    });
+
+    it('never shows a row of one folder in another when two listings arrive together', () => {
+        openFolder(B);
+        device.stat(B);
+        modal['loadDirectory'](C);
+        device.stat(C);
+        const older = device.listing(B);
+        const newer = device.listing(C);
+        older.send('same.txt', FILE, 777);
+        older.send('only-in-b.txt', FILE);
+        newer.send('same.txt', FILE, 5);
+        newer.end();
+        older.end();
+        expect(rowPaths()).toEqual([`${C}/same.txt`]);
+        expect(el('.list-files-row-size').textContent).toBe('5 B');
+        expect(footer()).toBe('1 items');
+    });
+
+    it('lists each file once when one folder is read twice at the same time', () => {
+        modal['loadDirectory'](A);
+        modal['loadDirectory'](A);
+        device.stat(A);
+        device.stat(A);
+        const listings = device.asked().map(() => device.listing(A));
+        for (const [name, mode] of device.folders[A]!) for (const l of listings) l.send(name, mode);
+        for (const l of listings) l.end();
+        expect(rowPaths()).toEqual([B, C, `${A}/a.txt`, `${A}/keep.txt`]);
+        rowCheck(`${A}/a.txt`).click();
+        deleteButton().click();
+        expect(deleted).toEqual([[`${A}/a.txt`]]);
+    });
+
+    it('goes on to the folder being opened when an upload ends meanwhile', () => {
+        openFolder(B);
+        uploadEnds();
+        expect(device.asked()).toEqual([`STAT ${B}`, `STAT ${B}`]);
+        device.stat(B);
+        device.list(B);
+        expect(rowPaths()).toEqual([`${B}/b1.txt`, `${B}/b2.txt`]);
     });
 
     it('keeps a folder opened during a delete clear of the delete before it', async () => {
@@ -209,9 +284,10 @@ describe('the file browser selects and deletes only files it shows', () => {
         deleteButton().click(); // sent; its answer, and the reload after it, are still to come
         openFolder(B);
         trySelectAll();
-        await waitFor(() => expect(device['waiting'].filter((w) => w.path === A)).toHaveLength(1));
+        // The reload reads the folder on its way, not the one the files were in.
+        await waitFor(() => expect(device.asked()).toEqual([`STAT ${B}`, `STAT ${B}`]));
         trySelectAll();
-        device.list(A);
+        device.stat(B);
         device.list(B);
         rowCheck(`${B}/b1.txt`).click();
         deleteButton().click();
@@ -246,5 +322,166 @@ describe('the file browser selects and deletes only files it shows', () => {
         device.list(B);
         modal['deleteSelected']();
         expect(deleted).toEqual([]);
+    });
+});
+
+describe('the icon size picker, which takes the place of the list', () => {
+    /** Nothing is selected, nothing can be, and nothing says otherwise. */
+    function expectNothingToActOn(): void {
+        expect([deleteButton().disabled, downloadButton().disabled]).toEqual([true, true]);
+        expect(footer()).toBe('');
+        deleteButton().click();
+        modal['deleteSelected']();
+        expect(confirm).not.toHaveBeenCalled();
+        expect(deleted).toEqual([]);
+    }
+
+    it('takes the selection with it, and brings back a list that works', () => {
+        rowCheck(`${A}/a.txt`).click();
+        rowCheck(`${A}/keep.txt`).click();
+        openPicker();
+        expectNothingToActOn();
+
+        pickerOk();
+        device.list(A);
+        expect(rowPaths()).toEqual([B, C, `${A}/a.txt`, `${A}/keep.txt`]);
+        expect(footer()).toBe('4 items');
+        expect(selectAll().disabled).toBe(false);
+        rowCheck(`${A}/keep.txt`).click();
+        deleteButton().click();
+        expect(deleted).toEqual([[`${A}/keep.txt`]]);
+    });
+
+    it('leaves nothing to select or delete while the connection is still to come back', () => {
+        vi.mocked(ListFilesModal.prototype as any).connectAndLoad.mockRestore();
+        /** A socket that never connects. */
+        class DeadSocket extends EventTarget {
+            readyState = 0;
+            CONNECTING = 0;
+            OPEN = 1;
+            binaryType = '';
+            send(): void {}
+            close(): void {}
+        }
+        vi.stubGlobal('WebSocket', DeadSocket);
+        rowCheck(`${A}/a.txt`).click();
+        openPicker();
+        pickerOk();
+        expect(modal['bodyEl'].textContent).toContain('loading...');
+        trySelectAll();
+        expect(selectAll().disabled).toBe(true);
+        expectNothingToActOn();
+    });
+
+    it('is not disturbed by a listing or a reload that comes in under it', () => {
+        openFolder(B);
+        device.stat(B);
+        openPicker();
+        device.list(B);
+        expectNothingToActOn();
+        uploadEnds();
+        expect(device.asked()).toEqual([]);
+        expectNothingToActOn();
+        expect(el('.list-files-size-picker')).not.toBeNull();
+
+        // The folder that was being opened, not the one before it.
+        pickerOk();
+        device.list(B);
+        expect(rowPaths()).toEqual([`${B}/b1.txt`, `${B}/b2.txt`]);
+    });
+});
+
+describe('the footer and the select-all box say what is true', () => {
+    it('counts nothing while a folder loads, also when the filter is used meanwhile', () => {
+        rowCheck(`${A}/a.txt`).click();
+        expect(footer()).toBe('1 selected / 4 items');
+        openFolder(B);
+        expect(footer()).toBe('');
+        filter('b');
+        expect(footer()).toBe('');
+        filter('');
+        device.list(B);
+        expect(footer()).toBe('2 items');
+    });
+
+    it('unticks select all when the filter hides everything', () => {
+        selectAll().click();
+        expect(selectAll().checked).toBe(true);
+        filter('zzz');
+        expect(modal['bodyEl'].textContent).toContain('no matching files');
+        expect([selectAll().checked, selectAll().indeterminate]).toEqual([false, false]);
+        filter('');
+        expect(selectAll().checked).toBe(true);
+    });
+
+    describe('after a delete that did not work', () => {
+        const refuse = (error: string): void => {
+            vi.stubGlobal(
+                'fetch',
+                vi.fn(async () => ({ ok: false, status: 400, json: async () => ({ error }) })),
+            );
+        };
+
+        beforeEach(() => {
+            vi.useFakeTimers();
+            vi.spyOn(console, 'error').mockImplementation(() => {});
+        });
+        afterEach(() => {
+            vi.useRealTimers();
+        });
+
+        it('keeps the reason for its 10 seconds, through the reload, then counts again', async () => {
+            refuse('read-only file system');
+            await modal['deleteFiles']([`${A}/a.txt`]);
+            device.list(A);
+            expect(footer()).toBe('delete failed: read-only file system');
+            vi.advanceTimersByTime(9_999);
+            expect(footer()).toBe('delete failed: read-only file system');
+            vi.advanceTimersByTime(1);
+            expect(footer()).toBe('4 items');
+        });
+
+        it('keeps the reason of a request that never got an answer the same way', async () => {
+            vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('network')));
+            await modal['deleteFiles']([`${A}/a.txt`]);
+            device.list(A);
+            expect(footer()).toBe('delete request failed');
+        });
+
+        it('gives a second reason its own 10 seconds, whatever is left of the first', async () => {
+            refuse('first');
+            await modal['deleteFiles']([`${A}/a.txt`]);
+            device.list(A);
+            vi.advanceTimersByTime(6_000);
+            refuse('second');
+            await modal['deleteFiles']([`${A}/a.txt`]);
+            device.list(A);
+            vi.advanceTimersByTime(9_999);
+            expect(footer()).toBe('delete failed: second');
+            vi.advanceTimersByTime(1);
+            expect(footer()).toBe('4 items');
+        });
+    });
+});
+
+describe('names that start or end with a space', () => {
+    it('are shown, deleted and downloaded as they are, beside the same name without the space', () => {
+        device.folders[A] = [
+            ['a.txt', FILE],
+            ['a.txt ', FILE],
+            [' a.txt', FILE],
+            ['dir ', DIR],
+        ];
+        modal['loadDirectory'](A);
+        device.list(A);
+        rowCheck(`${A}/a.txt `).click();
+        rowCheck(`${A}/ a.txt`).click();
+        deleteButton().click();
+        expect([...deleted[0]!].sort()).toEqual([`${A}/ a.txt`, `${A}/a.txt `]);
+
+        el(`[data-path="${A}/a.txt "] .list-files-action-download`).click();
+        expect(device.asked()).toEqual([`RECV ${A}/a.txt `]);
+        openFolder(`${A}/dir `);
+        expect(device.asked()).toContain(`STAT ${A}/dir `);
     });
 });
