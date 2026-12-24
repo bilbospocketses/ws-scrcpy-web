@@ -597,6 +597,61 @@ describe('SettingsService.hydrateDevice() while things change', () => {
         expect(JSON.parse((await nth(1)).body)).toEqual({ video: { fit: false } });
     });
 
+    it('reads a serial again after writes made while its address was unbound', async () => {
+        const svc = new SettingsService();
+        const { asked, nth } = heldFetch();
+        const USB = SERIAL;
+        svc.bindSerial(USB, SERIAL);
+        svc.bindSerial(WIFI, SERIAL);
+        const first = svc.hydrateDevice(WIFI);
+        (await nth(0)).answer({ video: { codec: 'h264' }, audio: { enabled: true } });
+        await first;
+        const usbBinding = svc.bindingOf(USB);
+
+        svc.bindSerial(WIFI, '');
+        svc.setDeviceAudio(WIFI, { enabled: false });
+        svc.bindSerial(WIFI, SERIAL);
+        // Whoever shows this device over its other connection has to read again too.
+        expect(svc.bindingOf(USB)).not.toBe(usbBinding);
+        const second = svc.hydrateDevice(WIFI);
+        (await nth(1)).answer({});
+        (await nth(2)).answer({ video: { codec: 'h264' }, audio: { enabled: false } });
+        await second;
+        expect(asked()).toEqual([`GET ${SERIAL}`, `PATCH ${WIFI}`, `GET ${SERIAL}`]);
+        expect(svc.getDeviceAudio(WIFI)).toEqual({ enabled: false });
+    });
+
+    it('waits for the write also when another connection asks for the serial', async () => {
+        const svc = new SettingsService();
+        const { asked, nth } = heldFetch();
+        svc.bindSerial(SERIAL, SERIAL);
+        svc.setDeviceAudio(WIFI, { enabled: false });
+        svc.bindSerial(WIFI, SERIAL);
+        const hydrated = svc.hydrateDevice(SERIAL);
+        (await nth(0)).answer({});
+        (await nth(1)).answer({ audio: { enabled: false } });
+        await hydrated;
+        expect(asked()).toEqual([`PATCH ${WIFI}`, `GET ${SERIAL}`]);
+    });
+
+    it('asks nothing more when an address without writes loses its serial and gets it back', async () => {
+        const svc = new SettingsService();
+        const { asked, nth } = heldFetch();
+        svc.bindSerial(WIFI, SERIAL);
+        const first = svc.hydrateDevice(WIFI);
+        (await nth(0)).answer({ video: { codec: 'vp8' } });
+        await first;
+        // A write under the serial is no reason either: the page already has it.
+        svc.setDeviceAudio(WIFI, { enabled: false });
+        (await nth(1)).answer({});
+        svc.bindSerial(WIFI, '');
+        svc.bindSerial(WIFI, SERIAL);
+        await svc.hydrateDevice(WIFI);
+        expect(asked()).toEqual([`GET ${SERIAL}`, `PATCH ${SERIAL}`]);
+        expect(svc.getDeviceVideo(WIFI)).toEqual({ codec: 'vp8' });
+        expect(svc.getDeviceAudio(WIFI)).toEqual({ enabled: false });
+    });
+
     it('asks for the serial only once a write made under the address has been filed', async () => {
         const svc = new SettingsService();
         const { asked, nth } = heldFetch();

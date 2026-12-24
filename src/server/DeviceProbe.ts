@@ -87,7 +87,7 @@ export class DeviceProbe extends Mw {
         // on the device — the subsequent stream session reuses the warm dex
         // cache instead of rebuilding it. From SDK 28 up dumpsys is asked
         // first, and scrcpy-server only when dumpsys lists no video encoder.
-        const sdkInt = this.getCachedSdkInt();
+        const sdkInt = this.getCachedSdkInt() || (await this.readSdkInt());
         const useScrcpyList = sdkInt > 0 && sdkInt < 28;
 
         const [sizeOutput, densityOutput, encoders] = await Promise.all([
@@ -122,6 +122,22 @@ export class DeviceProbe extends Mw {
         const raw = device.descriptor['ro.build.version.sdk'];
         const n = Number.parseInt(raw, 10);
         return Number.isFinite(n) ? n : 0;
+    }
+
+    /**
+     * The SDK from the device itself, for one probed before the tracker has read
+     * its properties; 0 when it does not say. Same fallback as
+     * ScrcpyConnection.getSdkInt, so the dialog and the stream agree.
+     */
+    private async readSdkInt(): Promise<number> {
+        try {
+            const out = await this.adbClient.shell(this.serial, 'getprop ro.build.version.sdk');
+            const n = Number.parseInt(out.trim(), 10);
+            return Number.isFinite(n) ? n : 0;
+        } catch (err) {
+            log.warn(`could not read the SDK of ${this.serial}:`, (err as Error).message);
+            return 0;
+        }
     }
 
     private async listEncodersViaDumpsys(): Promise<{ videoEncoders: string[]; audioEncoders: string[] }> {

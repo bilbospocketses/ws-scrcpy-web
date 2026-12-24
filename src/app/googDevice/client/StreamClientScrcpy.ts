@@ -264,7 +264,24 @@ export class StreamClientScrcpy
             fitToScreen: fitToScreen ?? params.fitToScreen,
             videoSettings,
             deviceKind,
-        });
+        }).catch((err: unknown) => this.onStartFailed(err));
+    }
+
+    /**
+     * startStream gave up before there was a socket: take down what it had put
+     * on the page, then report it once, the way a failed socket is reported
+     * (onDisconnected).
+     */
+    private onStartFailed(err: unknown): void {
+        if (this.isStopping) return;
+        const failure = err instanceof Error ? err : new Error(String(err));
+        console.error(TAG, 'Stream did not start:', failure);
+        this.stopStream();
+        if (this.onErrorReceived) {
+            this.onErrorReceived(failure);
+        } else {
+            this.onDisconnectCallback?.();
+        }
     }
 
     public static override parseParameters(params: URLSearchParams): ParamsStreamScrcpy {
@@ -453,7 +470,12 @@ export class StreamClientScrcpy
         // this is a cheap no-op on the modal flow (already hydrated by
         // ConfigureScrcpy.init / DeviceTracker handler) and self-sufficient on a
         // direct deep-link where no modal precedes startStream.
-        await settingsService.hydrateDevice(udid);
+        try {
+            await settingsService.hydrateDevice(udid);
+        } catch (err) {
+            if (this.isStopping) return;
+            throw err;
+        }
         // Stopped before there was anything on the page to take down.
         if (this.isStopping) return;
 
@@ -581,9 +603,7 @@ export class StreamClientScrcpy
                 }
             } catch (err) {
                 if (this.isStopping) return;
-                const e = err instanceof Error ? err : new Error(String(err));
-                this.onErrorReceived?.(e);
-                throw e;
+                throw err;
             }
         }
 

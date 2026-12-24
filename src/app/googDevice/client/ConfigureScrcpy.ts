@@ -4,13 +4,14 @@ import {
     audioDupSupported,
     audioEnabledDefault,
     defaultAudioSourceForSdk,
+    knownSdk,
 } from '../../../common/AudioDefaults';
 import { encoderNameHasPart } from '../../../common/encoderName';
 import type { ProbeResult } from '../../../common/ProbeResult';
 import type GoogDeviceDescriptor from '../../../types/GoogDeviceDescriptor';
 import type { ParamsStreamScrcpy } from '../../../types/ParamsStreamScrcpy';
 import { Attribute } from '../../Attribute';
-import { AudioSettingsStore } from '../../client/AudioSettingsStore';
+import { AudioSettingsStore, type StoredAudioSettings } from '../../client/AudioSettingsStore';
 import { DeviceProbeClient } from '../../client/DeviceProbeClient';
 import { settingsService } from '../../client/SettingsService';
 import { DisplayInfo } from '../../DisplayInfo';
@@ -38,6 +39,9 @@ type Range = {
     formatter?: (value: number) => string;
 };
 
+/** `binding` before the saved settings have been read: equal to none that bindingOf returns. */
+const NOT_READ = -1;
+
 export class ConfigureScrcpy extends Modal {
     private readonly TAG: string;
     private readonly udid: string;
@@ -50,10 +54,14 @@ export class ConfigureScrcpy extends Modal {
     private audioSourceSelect?: HTMLSelectElement;
     private audioEnabledCheckbox?: HTMLInputElement;
     private readonly deviceKind?: 'phone' | 'tablet' | 'tv' | undefined;
-    private readonly sdkInt: number;
+    /** Undefined until it is known, which is not the same as too old for audio. */
+    private sdkInt: number | undefined;
     private savedAudio: ReturnType<typeof AudioSettingsStore.load>;
+    /** The audio values the user changed in this dialog; the others stay as saved. */
+    private chosenAudio: Partial<StoredAudioSettings> = {};
+    private audioEnabledLabel?: HTMLLabelElement;
     /** Which binding of the address the saved settings were read under (SettingsService.bindingOf). */
-    private binding = 0;
+    private binding = NOT_READ;
     /** False after a reset: a probe that answers later must not bring the saved values back. */
     private showsSaved = true;
     private displayInfo?: DisplayInfo;
@@ -87,7 +95,7 @@ export class ConfigureScrcpy extends Modal {
         this.udid = descriptor.udid;
         this.escapedUdid = Util.escapeUdid(this.udid);
         this.deviceKind = descriptor.deviceKind;
-        this.sdkInt = Number.parseInt(descriptor['ro.build.version.sdk'], 10);
+        this.sdkInt = knownSdk(descriptor['ro.build.version.sdk']);
         this.savedAudio = null;
         this.TAG = `ConfigureScrcpy[${this.udid}]`;
         // Hydrate then render: the device cache must be populated before
@@ -106,11 +114,19 @@ export class ConfigureScrcpy extends Modal {
      * buildBody), so the one-microtask defer is invisible to the user.
      */
     private async init(): Promise<void> {
-        await settingsService.hydrateDevice(this.udid);
+        try {
+            await settingsService.hydrateDevice(this.udid);
+        } catch (err) {
+            // Without a probe, save and connect stay disabled: a save would
+            // store defaults over settings that are only out of reach.
+            this.populateUI();
+            this.setStatus(`Could not read the saved settings: ${(err as Error).message}`, 'error');
+            return;
+        }
         this.binding = settingsService.bindingOf(this.udid);
         this.savedAudio = AudioSettingsStore.load(this.udid);
         this.populateUI();
-        this.runProbe();
+        void this.runProbe();
     }
 
     /**
@@ -156,8 +172,12 @@ export class ConfigureScrcpy extends Modal {
         const videoCodecs = await this.filterSupportedCodecs(this.detectVideoCodecs(result.videoEncoders));
         if ((await this.followBinding()) && this.showsSaved) {
             this.savedAudio = AudioSettingsStore.load(this.udid);
-            this.applyAudioSettings(this.savedAudio);
         }
+        // The descriptor this dialog was opened with can predate the properties
+        this.sdkInt =
+            knownSdk(result.sdkInt) ??
+            knownSdk(this.tracker.getDescriptorByUdid(this.udid)?.['ro.build.version.sdk']) ??
+            this.sdkInt;
 
         // Populate video codec dropdown; one is selected further down
         if (this.videoCodecSelect) {
@@ -184,8 +204,8 @@ export class ConfigureScrcpy extends Modal {
                 opt.textContent = codec;
                 this.audioCodecSelect!.appendChild(opt);
             });
-            this.selectAudioCodec(this.savedAudio?.codec);
         }
+        this.showAudio();
 
         // Populate display selector with probe data (single default display)
         if (this.displayIdSelectElement) {
@@ -661,49 +681,28 @@ export class ConfigureScrcpy extends Modal {
         const audioSourceSelect = (this.audioSourceSelect = document.createElement('select'));
         audioSourceSelect.classList.add('input');
         audioSourceSelect.id = audioSourceLabel.htmlFor = `audioSource_${this.escapedUdid}`;
-        // Source options are filtered by SDK capability — we only show what can
-        // actually work on the connected device. `playback` requires Android 13+
-        // (SDK 33) because the `--audio-dup` flag (which keeps device audio) is
-        // Android-13-only; below that, playback would just silence the device
-        // like `output` does, so it's not worth offering separately.
-        const dupOk = audioDupSupported(this.sdkInt);
-        const audioSourceOptions: Array<{ value: AudioSource; label: string }> = [
-            { value: 'output', label: 'output — silences device during session (default)' },
-        ];
-        if (dupOk) {
-            audioSourceOptions.push({
-                value: 'playback',
-                label: 'playback — keeps device audio (Android 13+)',
-            });
-        }
-        audioSourceOptions.push({ value: 'mic', label: 'mic — captures device microphone' });
-        for (const { value, label } of audioSourceOptions) {
-            const opt = document.createElement('option');
-            opt.value = value;
-            opt.textContent = label;
-            audioSourceSelect.appendChild(opt);
-        }
+        audioSourceSelect.addEventListener('change', () => {
+            this.chosenAudio.source = audioSourceSelect.value as AudioSource;
+        });
+        audioCodecSelect.addEventListener('change', () => {
+            this.chosenAudio.codec = audioCodecSelect.value;
+        });
         controls.appendChild(audioSourceSelect);
 
-        // Enable-audio checkbox. Default:
-        //   SDK<30 → off, checkbox disabled entirely (scrcpy can't capture)
-        //   SDK≥30 → on, checkbox interactive
-        const captureOk = audioCaptureSupported(this.sdkInt);
-        const audioEnabledLabel = document.createElement('label');
+        // Enable-audio checkbox; showAudio below fills in all three
+        const audioEnabledLabel = (this.audioEnabledLabel = document.createElement('label'));
         audioEnabledLabel.classList.add('label');
         audioEnabledLabel.textContent = 'enable audio:';
         controls.appendChild(audioEnabledLabel);
         const audioEnabledCheckbox = (this.audioEnabledCheckbox = document.createElement('input'));
         audioEnabledCheckbox.type = 'checkbox';
         audioEnabledCheckbox.id = audioEnabledLabel.htmlFor = `audioEnabled_${this.escapedUdid}`;
-        audioEnabledCheckbox.disabled = !captureOk;
-        if (!captureOk) {
-            audioEnabledLabel.title = audioEnabledCheckbox.title =
-                'Android 11+ required for audio capture (device SDK too old)';
-        }
-        audioEnabledCheckbox.addEventListener('change', this.onAudioEnabledChange);
+        audioEnabledCheckbox.addEventListener('change', () => {
+            this.chosenAudio.enabled = audioEnabledCheckbox.checked;
+            this.onAudioEnabledChange();
+        });
         controls.appendChild(audioEnabledCheckbox);
-        this.applyAudioSettings(this.savedAudio);
+        this.showAudio();
 
         // ── Overall bitrate (covers video + audio + control) ─────────────
         this.appendBasicInput(controls, {
@@ -799,35 +798,57 @@ export class ConfigureScrcpy extends Modal {
     }
 
     /** The codec and source dropdowns can be used only while audio is enabled. */
-    private onAudioEnabledChange = (): void => {
+    private onAudioEnabledChange(): void {
         const enabled = !!this.audioEnabledCheckbox?.checked;
         if (this.audioCodecSelect) this.audioCodecSelect.disabled = !enabled;
         if (this.audioSourceSelect) this.audioSourceSelect.disabled = !enabled;
-    };
-
-    /**
-     * Show these audio settings, or the defaults for null. A saved value this
-     * device cannot use (its SDK, its encoders) shows as the default too.
-     */
-    private applyAudioSettings(audio: ReturnType<typeof AudioSettingsStore.load>): void {
-        if (this.audioEnabledCheckbox) {
-            this.audioEnabledCheckbox.checked =
-                audioCaptureSupported(this.sdkInt) && (audio?.enabled ?? audioEnabledDefault(this.deviceKind));
-        }
-        const source = this.audioSourceSelect;
-        if (source) {
-            const offered = Array.from(source.options).some((o) => o.value === audio?.source);
-            source.value = audio && offered ? audio.source : defaultAudioSourceForSdk(this.sdkInt);
-        }
-        this.selectAudioCodec(audio?.codec);
-        this.onAudioEnabledChange();
     }
 
-    /** Select an audio codec, or the first one offered (opus on most devices) when this one is not. */
-    private selectAudioCodec(codec: string | undefined): void {
-        const options = Array.from(this.audioCodecSelect?.options ?? []);
-        const option = options.find((o) => o.value === codec) ?? options[0];
-        if (this.audioCodecSelect && option) this.audioCodecSelect.selectedIndex = option.index;
+    /**
+     * Show the audio group for what is known of the device now: what the user
+     * chose here, else what is saved, else the default. A value the device
+     * cannot use (its SDK, its encoders) shows as the default; save still keeps
+     * a saved one (saveSettings). While the SDK is unknown nothing is ruled out.
+     */
+    private showAudio(): void {
+        const { audioEnabledCheckbox: box, audioSourceSelect: source, audioCodecSelect: codec } = this;
+        if (!box || !source || !codec) return;
+        const wanted = { ...this.savedAudio, ...this.chosenAudio };
+
+        // SDK<30 → off, checkbox disabled entirely (scrcpy can't capture)
+        const captureOk = this.sdkInt === undefined || audioCaptureSupported(this.sdkInt);
+        box.checked = captureOk && (wanted.enabled ?? audioEnabledDefault(this.deviceKind));
+        box.disabled = !captureOk;
+        box.title = captureOk ? '' : 'Android 11+ required for audio capture (device SDK too old)';
+        if (this.audioEnabledLabel) this.audioEnabledLabel.title = box.title;
+
+        // `playback` requires Android 13+ (SDK 33) because the `--audio-dup`
+        // flag (which keeps device audio) is Android-13-only; below that,
+        // playback would just silence the device like `output` does, so it's not
+        // worth offering separately.
+        const sources: Array<{ value: AudioSource; label: string }> = [
+            { value: 'output', label: 'output — silences device during session (default)' },
+        ];
+        if (this.sdkInt === undefined || audioDupSupported(this.sdkInt)) {
+            sources.push({ value: 'playback', label: 'playback — keeps device audio (Android 13+)' });
+        }
+        sources.push({ value: 'mic', label: 'mic — captures device microphone' });
+        source.replaceChildren(
+            ...sources.map(({ value, label }) => {
+                const opt = document.createElement('option');
+                opt.value = value;
+                opt.textContent = label;
+                return opt;
+            }),
+        );
+        const offered = sources.some((s) => s.value === wanted.source);
+        source.value = offered ? wanted.source! : defaultAudioSourceForSdk(this.sdkInt);
+
+        // The first codec offered is opus on most devices; none is until the probe answers
+        const options = Array.from(codec.options);
+        const option = options.find((o) => o.value === wanted.codec) ?? options[0];
+        if (option) codec.selectedIndex = option.index;
+        this.onAudioEnabledChange();
     }
 
     private toggleAdvanced = (): void => {
@@ -843,13 +864,20 @@ export class ConfigureScrcpy extends Modal {
         this.fillInputsFromVideoSettings(player.getPreferredVideoSetting(), false);
         this.selectDefaultVideoCodec();
         this.savedAudio = null;
-        this.applyAudioSettings(null);
+        this.chosenAudio = {};
+        this.showAudio();
     };
 
     private loadSettings = (): void => {
         if (settingsService.bindingOf(this.udid) !== this.binding) {
-            this.followBinding().then(this.loadSettings, (err: Error) =>
-                this.setStatus(`Load failed: ${err.message}`, 'error'),
+            // Also the second try for a dialog that could not read them at all
+            const neverRead = this.binding === NOT_READ;
+            this.followBinding().then(
+                () => {
+                    this.loadSettings();
+                    if (neverRead) void this.runProbe();
+                },
+                (err: Error) => this.setStatus(`Load failed: ${err.message}`, 'error'),
             );
             return;
         }
@@ -858,7 +886,9 @@ export class ConfigureScrcpy extends Modal {
         // With no saved codec to restore, the chosen one stays, with its best encoder
         if (!this.restoreSavedCodec()) this.onVideoCodecChange();
         this.savedAudio = AudioSettingsStore.load(this.udid);
-        if (this.savedAudio) this.applyAudioSettings(this.savedAudio);
+        // With no saved audio to restore, the chosen values stay
+        if (this.savedAudio) this.chosenAudio = {};
+        this.showAudio();
     };
 
     private saveSettings = (): void => {
@@ -877,11 +907,22 @@ export class ConfigureScrcpy extends Modal {
         }
         // Persist the audio group (enable / source / codec) alongside video.
         // ConnectModal.connect-button flow loads these on click via AudioSettingsStore.
-        if (this.audioEnabledCheckbox && this.audioSourceSelect && this.audioCodecSelect) {
+        // A saved value the user did not change stays, also where this device or
+        // this moment shows another one in its place. With nothing saved or
+        // chosen, a default shown before the SDK is known is not worth keeping.
+        const nothingChosen = this.showsSaved && !this.savedAudio && Object.keys(this.chosenAudio).length === 0;
+        if (
+            this.audioEnabledCheckbox &&
+            this.audioSourceSelect &&
+            this.audioCodecSelect &&
+            !(nothingChosen && this.sdkInt === undefined)
+        ) {
             AudioSettingsStore.save(this.udid, {
                 enabled: this.audioEnabledCheckbox.checked,
                 source: this.audioSourceSelect.value as AudioSource,
                 codec: this.audioCodecSelect.value,
+                ...this.savedAudio,
+                ...this.chosenAudio,
             });
         }
         if (this.saveSettingsButton) {

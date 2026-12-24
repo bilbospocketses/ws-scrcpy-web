@@ -30,6 +30,8 @@ const { probeMock, sockets, undecodable, touchRelease, stream } = vi.hoisted(() 
     stream: {
         /** The stream the toolbar was built for, as its buttons hold it. */
         client: undefined as { refreshStream(): void } | undefined,
+        /** The device kind the toolbar was built for. */
+        kind: undefined as string | undefined,
         /** Thrown instead of answering whether the browser decodes a codec. */
         decodeError: undefined as Error | undefined,
     },
@@ -55,8 +57,9 @@ vi.mock('../../../ScrcpyDemuxer', () => ({
 
 vi.mock('../../toolbox/GoogToolBox', () => ({
     GoogToolBox: {
-        createToolBox: (_udid: string, _player: unknown, client: { refreshStream(): void }) => {
+        createToolBox: (_udid: string, _player: unknown, client: { refreshStream(): void }, kind?: string) => {
             stream.client = client;
+            stream.kind = kind;
             const holder = document.createElement('div');
             return { getHolderElement: () => holder };
         },
@@ -142,8 +145,19 @@ function reloadPage(): void {
     (settingsService as unknown as { deviceCache: Map<string, unknown> }).deviceCache.clear();
 }
 
-function newDialog(): ConfigureScrcpy {
-    return new ConfigureScrcpy({ getDescriptorByUdid: () => descriptor } as never, descriptor, 'AFTKM', {
+/** A device's first record: the server has not read its properties yet. */
+const young = {
+    ...descriptor,
+    deviceKind: undefined,
+    'ro.build.version.sdk': '',
+    'ro.serialno': '',
+    'ro.product.model': '',
+} as unknown as GoogDeviceDescriptor;
+
+const withSdk = (sdk: string) => ({ ...descriptor, 'ro.build.version.sdk': sdk }) as unknown as GoogDeviceDescriptor;
+
+function newDialog(device = descriptor, current = () => device): ConfigureScrcpy {
+    return new ConfigureScrcpy({ getDescriptorByUdid: current } as never, device, 'AFTKM', {
         action: ACTION.STREAM_SCRCPY,
     } as ParamsStreamScrcpy);
 }
@@ -216,13 +230,13 @@ function settingsButton(name: 'reset' | 'load' | 'save'): HTMLButtonElement {
 }
 
 /** Press the card's connect button: the click handler's own method. */
-function pressConnect(): Promise<void> {
+function pressConnect(device = descriptor, current = () => device): Promise<void> {
     const link = document.createElement('a');
     link.setAttribute('href', `/#!action=stream&udid=${encodeURIComponent(UDID)}&player=webcodecs`);
     const tracker = DeviceTracker.prototype as unknown as {
         openConnectModal(device: GoogDeviceDescriptor, link: HTMLAnchorElement): Promise<void>;
     };
-    return tracker.openConnectModal.call({ params: {} }, descriptor, link);
+    return tracker.openConnectModal.call({ params: {}, getDescriptorByUdid: current }, device, link);
 }
 
 /** What a stream socket's URL asks the server for; h264 and opus go unsaid (applyStreamParams). */
@@ -238,8 +252,8 @@ function asked(socketUrl: string): Record<string, unknown> {
 }
 
 /** Press the card's connect button and wait for the stream it opens. */
-async function connectFromCard(): Promise<Record<string, unknown>> {
-    await pressConnect();
+async function connectFromCard(device = descriptor): Promise<Record<string, unknown>> {
+    await pressConnect(device);
     await waitFor(() => expect(sockets).toHaveLength(1));
     return asked(sockets[0]!);
 }
@@ -585,6 +599,182 @@ describe('a device whose serial becomes known late', () => {
     });
 });
 
+describe('a device whose Android version is not known when the dialog opens', () => {
+    const audio = { enabled: true, source: 'playback', codec: 'aac' };
+    const box = () => field<HTMLInputElement>('audioEnabled');
+    const sources = () => Array.from(field<HTMLSelectElement>('audioSource').options, (o) => o.value);
+    const savedAudio = () => {
+        rows[SERIAL] = { audio: { ...audio } };
+    };
+
+    it('shows and keeps the saved audio once the probe names the version', async () => {
+        settingsService.bindSerial(UDID, '');
+        probeMock.mockResolvedValue({ ...PROBE, sdkInt: 34 });
+        savedAudio();
+        const release = holdSettings();
+        newDialog(young);
+        await waitFor(() => expect(fetch).toHaveBeenCalled());
+        settingsService.bindSerial(UDID, SERIAL);
+        release();
+        await waitFor(() => expect(status()).toBe('ready'));
+        expect(audioChoice()).toEqual([true, 'playback', 'aac']);
+        expect([box().disabled, box().title]).toEqual([false, '']);
+        settingsButton('save').click();
+        expect(rows[SERIAL]?.audio).toEqual(audio);
+    });
+
+    it('takes the version from the device list when the probe has none', async () => {
+        probeMock.mockResolvedValue({ ...PROBE, sdkInt: 0 });
+        savedAudio();
+        newDialog(young, () => withSdk('32'));
+        await waitFor(() => expect(status()).toBe('ready'));
+        expect(sources()).toEqual(['output', 'mic']);
+    });
+
+    it('makes no claim about the version while it is unknown', async () => {
+        savedAudio();
+        const answer = holdProbe();
+        newDialog(young);
+        await waitFor(() => expect(status()).toBe('probing...'));
+        expect([box().checked, box().disabled, box().title]).toEqual([true, false, '']);
+        expect(field<HTMLSelectElement>('audioSource').value).toBe('playback');
+
+        answer({ ...PROBE, sdkInt: 29 });
+        await waitFor(() => expect(status()).toBe('ready'));
+        expect([box().checked, box().disabled]).toEqual([false, true]);
+        expect(box().title).toContain('Android 11+ required');
+    });
+
+    it('drops the claim again when the version turns out to be new enough', async () => {
+        probeMock.mockResolvedValue({ ...PROBE, sdkInt: 34 });
+        newDialog(withSdk('29'));
+        await waitFor(() => expect(status()).toBe('ready'));
+        expect([box().checked, box().disabled, box().title]).toEqual([true, false, '']);
+        expect(sources()).toEqual(['output', 'playback', 'mic']);
+    });
+
+    it('keeps what the user changed before the version was known', async () => {
+        savedAudio();
+        const answer = holdProbe();
+        newDialog(young);
+        await waitFor(() => expect(status()).toBe('probing...'));
+        turnAudioOff();
+        choose('audioSource', 'mic');
+        answer({ ...PROBE, sdkInt: 34 });
+        await waitFor(() => expect(status()).toBe('ready'));
+        expect(audioChoice()).toEqual([false, 'mic', 'aac']);
+        settingsButton('save').click();
+        expect(rows[SERIAL]?.audio).toEqual({ enabled: false, source: 'mic', codec: 'aac' });
+    });
+
+    it('stays usable when the version is never learned, and stores only what was chosen', async () => {
+        probeMock.mockResolvedValue({ ...PROBE, sdkInt: 0 });
+        newDialog(young);
+        await waitFor(() => expect(status()).toBe('ready'));
+        settingsButton('save').click();
+        await waitFor(() => expect(rows[SERIAL]?.video).toBeDefined());
+        expect(rows[SERIAL]?.audio).toBeUndefined();
+
+        choose('audioCodec', 'aac');
+        settingsButton('save').click();
+        expect(rows[SERIAL]?.audio).toEqual({ enabled: true, source: 'output', codec: 'aac' });
+    });
+
+    it('connects from the dialog with audio, for the server to decide', async () => {
+        probeMock.mockResolvedValue({ ...PROBE, sdkInt: 0 });
+        savedAudio();
+        newDialog(young);
+        await waitFor(() => expect(status()).toBe('ready'));
+        document.querySelector<HTMLButtonElement>('.modal-footer .connect-btn')!.click();
+        await waitFor(() => expect(sockets).toHaveLength(1));
+        expect(asked(sockets[0]!)).toMatchObject({ audioEnabled: true, audioSource: 'playback', audioCodec: 'aac' });
+    });
+});
+
+describe('save keeps the saved audio the device cannot use now, unless the user changes it', () => {
+    it.each([
+        ['an Android version too old for audio', { sdkInt: 29 }],
+        ['no list of audio encoders', { audioEncoders: [] }],
+        ['an Android version too old for playback', { sdkInt: 31 }],
+    ])('on %s', async (_what, change) => {
+        const audio = { enabled: true, source: 'playback', codec: 'aac' };
+        rows[SERIAL] = { audio: { ...audio } };
+        probeMock.mockResolvedValue({ ...PROBE, sdkInt: 34, ...change });
+        await openDialog();
+        settingsButton('save').click();
+        expect(rows[SERIAL]?.audio).toEqual(audio);
+    });
+
+    it('stores the defaults after a reset', async () => {
+        rows[SERIAL] = { audio: { enabled: false, source: 'mic', codec: 'aac' } };
+        await openDialog();
+        settingsButton('reset').click();
+        settingsButton('save').click();
+        expect(rows[SERIAL]?.audio).toEqual({ enabled: true, source: 'output', codec: 'opus' });
+    });
+});
+
+describe('settings that cannot be read', () => {
+    beforeEach(() => {
+        vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('server gone')));
+    });
+
+    it('the dialog says why, keeps save and connect disabled, and closes', async () => {
+        const dialog = newDialog();
+        await waitFor(() => expect(status()).toContain('server gone'));
+        expect(document.querySelector('.modal-footer .status-text')?.classList.contains('status-error')).toBe(true);
+        expect(settingsButton('save').disabled).toBe(true);
+        expect(document.querySelector<HTMLButtonElement>('.modal-footer .connect-btn')?.disabled).toBe(true);
+        expect(probeMock).not.toHaveBeenCalled();
+        await closeDialog(dialog);
+    });
+
+    it('load tries again, and the dialog then works as usual', async () => {
+        newDialog();
+        await waitFor(() => expect(status()).toContain('server gone'));
+        rows[SERIAL] = { video: videoRow('vp8', VP8), audio: { enabled: false, source: 'mic', codec: 'aac' } };
+        settingsButton('load').click();
+        await waitFor(() => expect(status()).toBe('load failed: server gone'));
+
+        vi.stubGlobal('fetch', vi.fn(fakeServer));
+        settingsButton('load').click();
+        await waitFor(() => expect(status()).toBe('ready'));
+        expect([videoCodec(), encoder(), ...audioChoice()]).toEqual(['vp8', VP8, false, 'mic', 'aac']);
+        expect(settingsButton('save').disabled).toBe(false);
+    });
+
+    it('startStream reports it once and leaves nothing on the page', async () => {
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const onError = vi.fn();
+        const onDisconnect = vi.fn();
+        const handle = startStream(container, UDID, { codec: 'h264', onError, onDisconnect });
+        await waitFor(() => expect(onError).toHaveBeenCalled());
+        handle.stop();
+        expect(onError).toHaveBeenCalledExactlyOnceWith(new Error('server gone'));
+        expect(onDisconnect).not.toHaveBeenCalled();
+        expect(container.childElementCount).toBe(0);
+        expect(sockets).toHaveLength(0);
+    });
+
+    it('startStream stays quiet when it was stopped first', async () => {
+        const started = vi.spyOn(StreamClientScrcpy.prototype, 'startStream');
+        const container = document.createElement('div');
+        const onError = vi.fn();
+        startStream(container, UDID, { onError }).stop();
+        await started.mock.results[0]!.value;
+        expect(onError).not.toHaveBeenCalled();
+    });
+
+    it('the card shows it in the stream window, like any stream that fails', async () => {
+        await pressConnect();
+        const modal = document.querySelector('dialog.connect-modal');
+        expect(modal?.querySelector('.connect-modal-error')?.textContent).toBe('stream failed: server gone');
+        expect(sockets).toHaveLength(0);
+        expect(probeMock).not.toHaveBeenCalled();
+    });
+});
+
 describe('a dialog whose probe failed', () => {
     it('still shows the saved video and audio values', async () => {
         const video = videoRow('h264', AVC);
@@ -795,6 +985,60 @@ describe('the card connect button (DeviceTracker.openConnectModal)', () => {
     });
 });
 
+describe('the card connect button while the device’s properties are not known yet', () => {
+    it('asks for audio when nothing is saved, for the server to decide', async () => {
+        expect(await connectFromCard(young)).toMatchObject({ audioEnabled: true, audioSource: 'output' });
+    });
+
+    it('asks for the saved audio', async () => {
+        rows[SERIAL] = { audio: { enabled: true, source: 'playback', codec: 'aac' } };
+        expect(await connectFromCard(young)).toMatchObject({
+            audioEnabled: true,
+            audioSource: 'playback',
+            audioCodec: 'aac',
+        });
+    });
+
+    it('still asks for no audio on a version known to be too old', async () => {
+        expect(await connectFromCard(withSdk('29'))).toMatchObject({ audioEnabled: false });
+    });
+
+    it('goes by the properties that arrived while the settings were read', async () => {
+        const release = holdSettings();
+        let current = young;
+        const pressed = pressConnect(young, () => current);
+        await waitFor(() => expect(fetch).toHaveBeenCalled());
+        current = { ...withSdk('29'), deviceKind: 'phone' } as GoogDeviceDescriptor;
+        release();
+        await pressed;
+        await waitFor(() => expect(sockets).toHaveLength(1));
+        expect(asked(sockets[0]!)).toMatchObject({ audioEnabled: false });
+        expect(stream.kind).toBe('phone');
+    });
+});
+
+describe('a save made while the address has no serial', () => {
+    it('is what the page shows and streams with once the serial is back', async () => {
+        rows[SERIAL] = {
+            video: videoRow('h264', AVC),
+            audio: { enabled: true, source: 'output', codec: 'opus' },
+        };
+        const dialog = await openDialog();
+        settingsService.bindSerial(UDID, '');
+        choose('videoCodec', 'vp8');
+        turnAudioOff();
+        settingsButton('save').click();
+        await waitFor(() => expect(rows[SERIAL]?.video).toMatchObject({ codec: 'vp8' }));
+        settingsService.bindSerial(UDID, SERIAL);
+        await closeDialog(dialog);
+
+        const again = await openDialog();
+        expect([videoCodec(), field<HTMLInputElement>('audioEnabled').checked]).toEqual(['vp8', false]);
+        await closeDialog(again);
+        expect(await connectFromCard()).toMatchObject({ videoCodec: 'vp8', audioEnabled: false });
+    });
+});
+
 describe('stopping a stream before it has connected', () => {
     function start(onError = vi.fn()) {
         const started = vi.spyOn(StreamClientScrcpy.prototype, 'startStream');
@@ -827,10 +1071,14 @@ describe('stopping a stream before it has connected', () => {
     });
 
     it('still reports that error to a stream that was not stopped', async () => {
-        const { onError, done } = start();
+        const { container, onError, done } = start();
         stream.decodeError = new Error('decoder gone');
         await expect(done()).rejects.toThrow('decoder gone');
+        await waitFor(() => expect(onError).toHaveBeenCalled());
         expect(onError).toHaveBeenCalledExactlyOnceWith(stream.decodeError);
+        // The view was up by then: it goes, with its listeners.
+        expect(container.querySelector('.device-view')).toBeNull();
+        expect(touchRelease).toHaveBeenCalledOnce();
     });
 });
 

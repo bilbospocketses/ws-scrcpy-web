@@ -1,6 +1,11 @@
 import '../../../style/devicelist.css';
 import { ACTION } from '../../../common/Action';
-import { audioCaptureSupported, audioEnabledDefault, defaultAudioSourceForSdk } from '../../../common/AudioDefaults';
+import {
+    audioCaptureSupported,
+    audioEnabledDefault,
+    defaultAudioSourceForSdk,
+    knownSdk,
+} from '../../../common/AudioDefaults';
 import { ChannelCode } from '../../../common/ChannelCode';
 import { DeviceState } from '../../../common/DeviceState';
 import type { HostItem } from '../../../types/Configuration';
@@ -457,26 +462,38 @@ export class DeviceTracker extends BaseDeviceTracker<GoogDeviceDescriptor, never
         // hydrateDevice covers both audio and video scopes so Task 4c's
         // video reads below also benefit from this single call.
         // Keyed by the device's serial through the binding in buildDeviceRow (M11).
-        await settingsService.hydrateDevice(device.udid);
+        let unreadable: Error | undefined;
+        try {
+            await settingsService.hydrateDevice(device.udid);
+        } catch (err) {
+            // Never stream on defaults in place of settings that are only out
+            // of reach: the stream window opens and says why instead.
+            unreadable = err instanceof Error ? err : new Error(String(err));
+        }
+        // The card can have been drawn before the server read the device's
+        // properties, and they may have arrived during the wait above.
+        const current = this.getDescriptorByUdid(device.udid) ?? device;
 
-        // Apply audio prefs: saved-from-ConfigureScrcpy if present,
-        // otherwise SDK-aware defaults so the connect-button respects
-        // device capability (playback+dup on Android 13+, output below).
-        const sdkInt = Number.parseInt(device['ro.build.version.sdk'], 10);
+        // Apply audio prefs: saved-from-ConfigureScrcpy if present, otherwise
+        // the default: on, unless the device is known to be too old. With the
+        // SDK not known yet, audio is asked for: the server reads the SDK
+        // itself when the stream starts and turns audio off below SDK 30.
+        const sdkInt = knownSdk(current['ro.build.version.sdk']);
         const saved = AudioSettingsStore.load(device.udid);
         if (saved) {
             params.audioEnabled = saved.enabled;
             params.audioSource = saved.source;
             params.audioCodec = saved.codec;
         } else {
-            params.audioEnabled = audioCaptureSupported(sdkInt) && audioEnabledDefault(device.deviceKind);
+            params.audioEnabled =
+                (sdkInt === undefined || audioCaptureSupported(sdkInt)) && audioEnabledDefault(current.deviceKind);
             params.audioSource = defaultAudioSourceForSdk(sdkInt);
             // audioCodec left unset → server uses scrcpy's opus default
         }
 
         // Get device label from the card
         const nameEl = link.closest('.device')?.querySelector('.device-name-text');
-        const label = nameEl?.textContent || device['ro.product.model'] || device.udid;
+        const label = nameEl?.textContent || current['ro.product.model'] || device.udid;
 
         // Create player and open ConnectModal with auto-detected settings
         const playerClass = StreamClientScrcpy.getPlayers()[0];
@@ -494,7 +511,7 @@ export class DeviceTracker extends BaseDeviceTracker<GoogDeviceDescriptor, never
         params.savedVideo = settingsService.getDeviceVideo(device.udid);
 
         const { ConnectModal } = await import('./ConnectModal');
-        new ConnectModal(params, player, fitToScreen, videoSettings, label, device.deviceKind);
+        new ConnectModal(params, player, fitToScreen, videoSettings, label, current.deviceKind, unreadable);
     }
 
     /**

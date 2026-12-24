@@ -89,8 +89,10 @@ export class SettingsService {
     // from deviceCache, where an entry means "read", and laid over the answer
     // when it comes, so a late answer never undoes what the user just chose.
     private readonly unmergedWrites = new Map<string, Record<string, unknown>>();
-    // Per udid, settles once every write made through it has been answered.
+    // Per udid and per key, settles once every write made through it has been answered.
     private readonly writesOut = new Map<string, Promise<unknown>>();
+    // Addresses written to while no serial was bound to them.
+    private readonly writtenAtAddress = new Set<string>();
 
     /**
      * Record that the device on transport `udid` has serial `serial`, so its
@@ -107,6 +109,13 @@ export class SettingsService {
         else this.serialByUdid.delete(udid);
         if (this.keyFor(udid) === before) return;
         this.bindings.set(udid, this.bindingOf(udid) + 1);
+        // The server files a write made under the bare address with the serial
+        // it reads there, so what this page holds for the serial can be behind.
+        if (this.writtenAtAddress.delete(udid)) {
+            const out = this.writesOut.get(udid);
+            if (out) this.holdReads(serial, out);
+            this.readAgain(serial);
+        }
         // What was read or written under the address itself was some device's
         // that was on it: the next one there must not be shown it.
         this.deviceCache.delete(udid);
@@ -114,9 +123,19 @@ export class SettingsService {
         this.pendingHydrations.delete(udid);
     }
 
+    /** Have `serial` read from the server again, by every connection to that device. */
+    private readAgain(serial: string): void {
+        this.deviceCache.delete(serial);
+        this.pendingHydrations.delete(serial);
+        for (const [udid, bound] of this.serialByUdid) {
+            if (bound === serial) this.bindings.set(udid, this.bindingOf(udid) + 1);
+        }
+    }
+
     /**
-     * Changes whenever `udid` starts to mean another device key. A reader that
-     * keeps settings on screen compares it to know when to hydrate again.
+     * Changes whenever `udid` starts to mean another device key, or what was
+     * read under its key is out of date. A reader that keeps settings on screen
+     * compares it to know when to hydrate again.
      */
     bindingOf(udid: string): number {
         return this.bindings.get(udid) ?? 0;
@@ -214,9 +233,9 @@ export class SettingsService {
     private hydrateKey(udid: string, key: string): Promise<boolean> {
         const inflight = this.pendingHydrations.get(key);
         if (inflight) return inflight;
-        // A write made through this udid, maybe under its previous key, is filed
-        // first, so the answer includes it.
-        const p: Promise<boolean> = Promise.resolve(this.writesOut.get(udid))
+        // A write made through this udid, maybe under its previous key, or to
+        // this key through another udid, is filed first, so the answer has it.
+        const p: Promise<boolean> = Promise.all([this.writesOut.get(udid), this.writesOut.get(key)])
             .then(() => this.fetchDevice(key))
             .then((saved) => {
                 if (this.pendingHydrations.get(key) !== p) return false;
@@ -261,12 +280,18 @@ export class SettingsService {
         return this.sendDevicePatch(key, { video: (read && this.deviceCache.get(key)?.['video']) || video });
     }
 
-    /** Remember an outstanding write, so a read for the same udid waits for it. */
-    private track(udid: string, sent: Promise<void>): void {
-        const all: Promise<unknown> = Promise.all([this.writesOut.get(udid), sent]).then(() => {
-            if (this.writesOut.get(udid) === all) this.writesOut.delete(udid);
+    /** Remember an outstanding write, so a read for the same udid or key waits for it. */
+    private track(udid: string, key: string, sent: Promise<void>): void {
+        if (key === udid) this.writtenAtAddress.add(udid);
+        for (const id of new Set([udid, key])) this.holdReads(id, sent);
+    }
+
+    /** Have reads for `id`, a udid or a key, wait until `sent` settles; it never rejects. */
+    private holdReads(id: string, sent: Promise<unknown>): void {
+        const all: Promise<unknown> = Promise.all([this.writesOut.get(id), sent]).then(() => {
+            if (this.writesOut.get(id) === all) this.writesOut.delete(id);
         });
-        this.writesOut.set(udid, all);
+        this.writesOut.set(id, all);
     }
 
     /**
@@ -312,6 +337,7 @@ export class SettingsService {
         cur['video'] = merged;
         this.track(
             udid,
+            key,
             this.sendVideo(udid, key, merged).catch((e) =>
                 console.error('[SettingsService] setDeviceVideo PATCH failed', e),
             ),
@@ -329,6 +355,7 @@ export class SettingsService {
         this.writableRecord(key)['audio'] = audio;
         this.track(
             udid,
+            key,
             this.sendDevicePatch(key, { audio }).catch((e) =>
                 console.error('[SettingsService] setDeviceAudio PATCH failed', e),
             ),
