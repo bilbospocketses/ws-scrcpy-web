@@ -1,11 +1,17 @@
 import { DeviceState } from '../../common/DeviceState';
+import { isUniqueSerial } from '../../common/deviceSerial';
 import { TypedEmitter } from '../../common/TypedEmitter';
 import type GoogDeviceDescriptor from '../../types/GoogDeviceDescriptor';
 import type { NetInterface } from '../../types/NetInterface';
 import { AdbClient } from '../AdbClient';
 import { inContainer } from '../api/containerGuard';
 import { recordTrackerSighting } from '../api/deviceObserved';
-import { applyPendingLabels, forgetPendingLabels, forgetSerialReadOn } from '../api/pendingLabels';
+import {
+    applyPendingLabels,
+    filePendingUnderTransport,
+    forgetPendingLabels,
+    forgetSerialReadOn,
+} from '../api/pendingLabels';
 import { Config } from '../Config';
 import { Logger } from '../Logger';
 import { lookupIpv4 } from '../network/lookupIpv4';
@@ -394,6 +400,9 @@ export class Device extends TypedEmitter<DeviceEvents> {
                         applyPendingLabels(Config.getInstance().db, this.udid, serial);
                         this.backfillMac(serial);
                         this.claimTransportAddress(serial);
+                    } else {
+                        filePendingUnderTransport(Config.getInstance().db, this.udid);
+                        this.claimOwnTransport();
                     }
                     this.sighted = true;
                     this.settleSightingWaiters(true);
@@ -468,6 +477,42 @@ export class Device extends TypedEmitter<DeviceEvents> {
                 if (this.connected && this.descriptor['ro.serialno'] === serial) {
                     Config.getInstance().db.devices.claimAddress(serial, address, Date.now());
                 }
+            })
+            .catch(() => {
+                /* best-effort */
+            });
+    }
+
+    /**
+     * True once this transport was read and its device has no serial that names
+     * it, so its name and settings are keyed by the transport (issue 1003).
+     */
+    public isKeyedByTransport(): boolean {
+        return this.sighted && !isUniqueSerial(this.descriptor['ro.serialno']);
+    }
+
+    /**
+     * Take the address of a device keyed by its transport (issue 1003) from
+     * whichever device had it before, so a rescan does not offer that one's
+     * name, and record it against the transport once that has a name, so the
+     * rescan offers this one. The row holds the model too: without one,
+     * `adoptTransportSettings` would hand the settings kept here to whichever
+     * device answers next. A transport nobody named writes no row. No model
+     * means the properties were not really read. Best-effort.
+     */
+    public claimOwnTransport(): void {
+        const model = this.descriptor['ro.product.model'];
+        if (!/:\d+$/.test(this.udid) || !model) return;
+        const db = Config.getInstance().db;
+        const generation = this.stateGeneration;
+        scanAddressFor(this.udid, lookupIpv4)
+            .then((address) => {
+                if (generation !== this.stateGeneration) return;
+                db.devices.releaseAddress(address, this.udid);
+                if (!db.devices.hasLabel(this.udid)) return;
+                const manufacturer = this.descriptor['ro.product.manufacturer'] || null;
+                db.devices.upsertDevice({ serial: this.udid, manufacturer, model });
+                db.devices.claimAddress(this.udid, address, Date.now());
             })
             .catch(() => {
                 /* best-effort */

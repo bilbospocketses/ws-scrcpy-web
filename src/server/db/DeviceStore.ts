@@ -45,8 +45,13 @@ export class DeviceStore {
      * device DHCP handed it to.
      */
     claimAddress(serial: string, address: string, at: number): void {
-        this.db.prepare('UPDATE devices SET address = NULL WHERE address = ? AND serial <> ?').run(address, serial);
+        this.releaseAddress(address, serial);
         this.upsertDevice({ serial, address, lastSeenAt: at });
+    }
+
+    /** Clear `address` from every device row but `except`: another device answers there now. */
+    releaseAddress(address: string, except: string): void {
+        this.db.prepare('UPDATE devices SET address = NULL WHERE address = ? AND serial <> ?').run(address, except);
     }
 
     /**
@@ -223,6 +228,11 @@ export class DeviceStore {
 
     deleteLabel(userId: number, serial: string): void {
         this.db.prepare('DELETE FROM device_labels WHERE user_id = ? AND serial = ?').run(userId, serial);
+    }
+
+    /** Whether any user has a name filed under `serial`. */
+    hasLabel(serial: string): boolean {
+        return this.db.prepare('SELECT 1 FROM device_labels WHERE serial = ? LIMIT 1').get(serial) !== undefined;
     }
 
     getAllLabels(userId: number): Record<string, string> {

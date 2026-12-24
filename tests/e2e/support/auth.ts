@@ -730,9 +730,22 @@ export async function fetchFromPage(
     );
 }
 
-/** Device labels are keyed per user — the per-user isolation negative in 18.7. Label '' deletes. */
+/**
+ * Device labels are keyed per user — the per-user isolation negative in 18.7. Label '' deletes.
+ * A 503 means the server has not read the just-connected device yet, so it is asked again.
+ */
 export async function setLabel(ctx: APIRequestContext, serial: string, label: string): Promise<void> {
-    const res = await ctx.put('/api/devices/labels', { data: { serial, label } });
+    const put = () => ctx.put('/api/devices/labels', { data: { serial, label } });
+    let res = await put();
+    await expect
+        .poll(
+            async () => {
+                if (res.status() === 503) res = await put();
+                return res.status();
+            },
+            { message: 'the server reads the device it is asked to name', timeout: WAIT_MS },
+        )
+        .not.toBe(503);
     expect(res.status(), 'PUT /api/devices/labels').toBe(200);
     expect(await res.json()).toEqual({ success: true });
 }

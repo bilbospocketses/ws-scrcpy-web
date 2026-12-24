@@ -447,6 +447,18 @@ body.list #device_list_menu {
     border-color: var(--accent-color);
 }
 
+#devices .device-name-error {
+    color: var(--danger-color);
+    font-size: 12px;
+    font-weight: 400;
+}
+
+/* The error is a second line: keep the save button beside the input. */
+#devices .device-name-edit-btn:has(+ .device-name-error) {
+    top: 6px;
+    transform: none;
+}
+
 a.link-stream .kind-icon {
     margin-left: 6px;
     width: 14px;

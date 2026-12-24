@@ -12,6 +12,10 @@ import type { Db } from '../db/Db';
  * (`Device.fetchDeviceInfo`), or on the next connect whose lookup succeeds. If
  * the tracker read them before the name could be held, it is filed at once.
  *
+ * A device that turns out to have no serial that names it (`isUniqueSerial`) is
+ * named under its transport instead (`filePendingUnderTransport`, issue 1003).
+ * The entry stays, so that a serial which was only late still takes the name.
+ *
  * Held in memory, never on disk. An entry lives until it is applied, the
  * transport disconnects, or `PENDING_LABEL_TTL_MS` passes, so it cannot later
  * name a different device that DHCP hands the same address. A restart drops it,
@@ -26,6 +30,8 @@ interface PendingLabel {
     /** The address a scan hit carries for this device (`scanAddressFor`). */
     scanAddress: string;
     expiresAt: number;
+    /** Already filed under the transport: from then on the store has the current name. */
+    underTransport?: boolean;
 }
 
 /** adb transport serial -> user id -> the name that user typed. */
@@ -67,7 +73,8 @@ export function rememberPendingLabel(
 /**
  * File any name waiting on `address` under `serial`, now that it is known, and
  * record the address (and MAC) a rescan will reach the device by. An expired
- * entry is dropped without touching the store.
+ * entry is dropped without touching the store. A name already filed under the
+ * transport moves to the serial as it is now, a rename or clear included.
  */
 export function applyPendingLabels(db: Db, address: string, serial: string, now: number = Date.now()): void {
     const key = transportKey(address);
@@ -77,9 +84,27 @@ export function applyPendingLabels(db: Db, address: string, serial: string, now:
     pending.delete(key);
     for (const [userId, e] of byUser) {
         if (e.expiresAt <= now) continue;
-        db.devices.setLabel(userId, serial, e.label);
+        const label = e.underTransport ? db.devices.getLabel(userId, key) : e.label;
+        if (e.underTransport) db.devices.deleteLabel(userId, key);
+        if (label) db.devices.setLabel(userId, serial, label);
         db.devices.claimAddress(serial, e.scanAddress, now);
         if (e.mac) db.devices.recordMac(serial, e.mac);
+    }
+}
+
+/**
+ * File any name waiting on `address` under the transport itself: the tracker
+ * read the device there and it has no serial that names it (issue 1003). The
+ * copy connect put under the MAC goes, since containers behind one host share
+ * that MAC and a rename made by transport would not reach it.
+ */
+export function filePendingUnderTransport(db: Db, address: string, now: number = Date.now()): void {
+    const key = transportKey(address);
+    for (const [userId, e] of pending.get(key) ?? []) {
+        if (e.underTransport || e.expiresAt <= now) continue;
+        db.devices.setLabel(userId, key, e.label);
+        if (e.mac && db.devices.getLabel(userId, e.mac) === e.label) db.devices.deleteLabel(userId, e.mac);
+        e.underTransport = true;
     }
 }
 

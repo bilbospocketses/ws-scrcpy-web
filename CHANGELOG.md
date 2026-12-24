@@ -32,6 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **docs: the README's glibc requirement says 2.34, not 2.31.** The node-pty prebuilts have had a 2.34 floor since 0.5.12 (#992), so RHEL 9, Ubuntu 22.04 and Debian 12 or newer work, and Ubuntu 20.04 or Debian 11 cannot load the terminal binary.
 - **docs(e2e): the e2e README says how a spec waits.** A new section, "Waits are hang guards, never speed checks", points at `WAIT_MS` and `TEST_MS` in `support/timeouts.ts` and at the no-progress download waits in `support/downloadWait.ts` (#996), so a new spec does not reintroduce a short timeout.
 
+### Fixed
+- **A device that reports no serial can be named (#1003).** Typing a name on the card of a device with no `ro.serialno`, such as a redroid container, saved nothing while the card showed the name until the next refresh, and a name typed when connecting never appeared. Devices that report a placeholder serial many devices share (`unknown`, `0123456789ABCDEF`, the Android emulator's) all got the same name. Both kinds are now named by the address they are connected at, as their stream settings already are, so two such devices keep two names, on the card and in a rescan. The name belongs to the address: if the device's address changes, name it again, and another such device that later gets the old address shows the old name. **A name saved earlier for a network device with a placeholder serial is no longer shown,** because nothing records which of the devices it was meant for; name each one again.
+- **A device name that could not be saved says so.** The card showed the new name even when the server refused it or could not be reached. The name box now stays open with what was typed and says "name not saved, try again". Enter and a click on the checkmark together send one save.
+
 ### Security
 - **Three npm packages with known advisories are updated:** `minimatch` 11.0.19 (GHSA-g3hv-75wg-m249, GHSA-c859-jr93-m5j4), `parse5` 8.1.1 (GHSA-wp8c-jm64-5g84) and `semver` 7.8.6 (GHSA-rfgr-cjwv-66j6). `npm audit` reports none.
 

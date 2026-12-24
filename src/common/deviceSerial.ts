@@ -18,8 +18,9 @@
  *   `EMULATOR37X1X11X0` as the guest reports it), so every AVD started by one
  *   emulator version has the same one.
  *
- * Shared by the server (tracker sighting, duplicate merge) and the client
- * (settings binding), so the two never disagree on what identifies a device.
+ * Shared by the server (tracker sighting, duplicate merge, names) and the
+ * client (settings binding, names), so the two never disagree on what
+ * identifies a device.
  */
 const PLACEHOLDER_SERIALS: ReadonlySet<string> = new Set(['', 'UNKNOWN', '0123456789ABCDEF']);
 
@@ -29,4 +30,13 @@ const EMULATOR_SERIAL = /^EMULATOR\d+(?:[X.]\d+)+$/;
 export function isUniqueSerial(serial: string | null | undefined): boolean {
     const s = (serial ?? '').trim().toUpperCase();
     return !PLACEHOLDER_SERIALS.has(s) && !EMULATOR_SERIAL.test(s);
+}
+
+/**
+ * The key a device's name is filed under and read by: its serial when that
+ * names one device, else its adb transport id (`udid`), as its stream settings
+ * are (issue 1003).
+ */
+export function deviceKey(serial: string | null | undefined, udid: string): string {
+    return serial && isUniqueSerial(serial) ? serial : udid;
 }

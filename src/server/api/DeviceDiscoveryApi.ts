@@ -1,8 +1,11 @@
 import type { IncomingMessage, ServerResponse } from 'http';
+import { deviceKey, isUniqueSerial } from '../../common/deviceSerial';
 import { AdbClient, parseSerialFromMdnsName } from '../AdbClient';
 import { resolveUserId } from '../auth/currentUser';
 import { Config } from '../Config';
 import { parseScreenState, SCREEN_STATE_COMMAND } from '../deviceScreenState';
+import type { Device } from '../goog-device/Device';
+import { ControlCenter } from '../goog-device/services/ControlCenter';
 import { Logger } from '../Logger';
 import { lookupIpv4 } from '../network/lookupIpv4';
 import { resolveMac } from '../network/MacResolver';
@@ -10,8 +13,16 @@ import { detectSubnet } from '../network/SubnetDetector';
 import { hostOf, isProbeAddressSerial, scanAddressFor } from '../network/scanIdentity';
 import { assertDeletablePaths, isConnectAddress, shArg } from '../security/deviceInput';
 import { inContainer } from './containerGuard';
+import { deviceKeyFor, SERIAL_RETRY_AFTER_S, SERIAL_WAIT_MS } from './deviceKeyFor';
 import { upsertObservedDevices } from './deviceObserved';
-import { applyPendingLabels, forgetPendingLabels, rememberPendingLabel, serialReadOn } from './pendingLabels';
+import {
+    applyPendingLabels,
+    filePendingUnderTransport,
+    forgetPendingLabels,
+    rememberPendingLabel,
+    serialReadOn,
+    transportKey,
+} from './pendingLabels';
 import { BodyTooLargeError, InvalidJsonError, readJsonBodyStrict, sendInternalError } from './utils';
 
 const log = Logger.for('DeviceDiscoveryApi');
@@ -34,10 +45,15 @@ export function classifyDisconnectResult(result: string): DisconnectOutcome {
     return { status: 500, success: false, message };
 }
 
+/** The device the tracker holds on adb transport `udid`, if any. */
+function trackedDevice(udid: string): Device | undefined {
+    return ControlCenter.hasInstance() ? ControlCenter.getInstance().getDevice(udid) : undefined;
+}
+
 export class DeviceDiscoveryApi {
     private adbClient: AdbClient;
 
-    constructor() {
+    constructor(private readonly serialWaitMs: number = SERIAL_WAIT_MS) {
         this.adbClient = new AdbClient(Config.getInstance().adbPath);
     }
 
@@ -70,7 +86,7 @@ export class DeviceDiscoveryApi {
                         return {
                             ...d,
                             serial,
-                            label: db.devices.getLabel(userId, serial) || '',
+                            label: db.devices.getLabel(userId, deviceKey(serial, `${d.address}:${d.port}`)) || '',
                             model: observed?.model ?? null,
                         };
                     });
@@ -142,8 +158,10 @@ export class DeviceDiscoveryApi {
                 // A subnet-scan (TCP-probe) hit posts its probe address as
                 // `serial`. That is not the device's identity: the card reads
                 // labels by `ro.serialno`, so it is looked up below instead
-                // (row 19.5). Only a real serial (an mDNS hit's) is trusted.
-                const knownSerial = serial && !isProbeAddressSerial(serial, address) ? serial : undefined;
+                // (row 19.5). Only a real serial (an mDNS hit's) is trusted, and
+                // one many devices share is no serial here (issue 1003).
+                const knownSerial =
+                    serial && isUniqueSerial(serial) && !isProbeAddressSerial(serial, address) ? serial : undefined;
                 // mDNS path: serial is known upfront, save the label before connecting.
                 if (knownSerial && label) {
                     db.devices.setLabel(userId, knownSerial, label);
@@ -172,13 +190,15 @@ export class DeviceDiscoveryApi {
                     // against the transport (`pendingLabels`) and filed under the
                     // serial once the device tracker or a later connect learns
                     // it, rather than under the address, which would go stale.
+                    // Once the tracker has read the device and it has no serial
+                    // that names it, the transport is its key (issue 1003).
                     try {
                         let realSerial = knownSerial;
                         if (!realSerial) {
                             const lookedUp = (
                                 await this.adbClient.shell(address, 'getprop ro.serialno').catch(() => '')
                             ).trim();
-                            if (lookedUp) realSerial = lookedUp;
+                            if (isUniqueSerial(lookedUp)) realSerial = lookedUp;
                         }
                         const ip = hostOf(address);
                         // No MAC in a container: `ip neigh` is not in the image, and
@@ -200,6 +220,12 @@ export class DeviceDiscoveryApi {
                         }
                         if (label && mac) {
                             db.devices.setLabel(userId, mac, label);
+                        }
+                        const tracked = realSerial ? undefined : trackedDevice(transportKey(address));
+                        if (label && tracked?.isKeyedByTransport()) {
+                            // The tracker read it before the name was held.
+                            filePendingUnderTransport(db, address);
+                            tracked.claimOwnTransport();
                         }
                     } catch {
                         // Serial or MAC lookup failed — partial persist is OK;
@@ -284,19 +310,39 @@ export class DeviceDiscoveryApi {
                     res.end(JSON.stringify({ error: 'serial is required' }));
                     return true;
                 }
+                // The card sends the serial, or the adb transport when the device
+                // has no serial that names it or none was read yet. The last is
+                // settled first, as for stream settings: filed under the
+                // transport, the name would leave the card with the read.
+                const deviceId = await deviceKeyFor(serial, this.serialWaitMs);
+                if (deviceId === null) {
+                    res.setHeader('Retry-After', String(SERIAL_RETRY_AFTER_S));
+                    res.writeHead(503);
+                    res.end(JSON.stringify({ error: 'the device has not been read yet' }));
+                    return true;
+                }
+                // A placeholder is a key only where it is the adb transport
+                // itself, as for a USB device that reports one.
+                const tracked = trackedDevice(deviceId);
+                if (!tracked && !isUniqueSerial(deviceId)) {
+                    res.writeHead(400);
+                    res.end(JSON.stringify({ error: 'serial does not name one device' }));
+                    return true;
+                }
                 const db = Config.getInstance().db;
                 const userId = resolveUserId(req);
                 // The copy a connect filed under the device's MAC follows the
                 // serial: left alone, a rescan that reaches the device by MAC
                 // would bring a cleared or old name back (row 19.5 follow-up).
-                const mac = db.devices.getMac(serial);
-                for (const key of mac ? [serial, mac] : [serial]) {
+                const mac = db.devices.getMac(deviceId);
+                for (const key of mac ? [deviceId, mac] : [deviceId]) {
                     if (label) {
                         db.devices.setLabel(userId, key, label);
                     } else {
                         db.devices.deleteLabel(userId, key);
                     }
                 }
+                if (tracked?.isKeyedByTransport()) tracked.claimOwnTransport();
                 res.writeHead(200);
                 res.end(JSON.stringify({ success: true }));
                 return true;

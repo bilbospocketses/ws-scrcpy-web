@@ -1,40 +1,11 @@
 import type { IncomingMessage, ServerResponse } from 'http';
 import { resolveUserId } from '../auth/currentUser';
 import { Config } from '../Config';
-import { ControlCenter } from '../goog-device/services/ControlCenter';
 import { Logger } from '../Logger';
-import { serialReadOn } from './pendingLabels';
+import { deviceKeyFor, SERIAL_RETRY_AFTER_S, SERIAL_WAIT_MS } from './deviceKeyFor';
 import { readJsonBody } from './utils';
 
 const log = Logger.for('SettingsApi');
-
-/**
- * How long a device-settings request for a live transport waits for the
- * tracker to read which device answers there (M11 fix 1). The read is one
- * `getprop` and normally lands within a second of the transport appearing.
- */
-export const SERIAL_WAIT_MS = 3000;
-
-/** Seconds a client is told to wait before asking again when the read has not landed. */
-export const SERIAL_RETRY_AFTER_S = 1;
-
-/**
- * The key a device-settings request is filed under (M11): the serial the
- * tracker read on transport `requested`, or `requested` itself when it is not
- * a transport the tracker holds (the device list asks by serial; an e2e fake
- * device has no transport) or the device there reported no serial that names
- * one device. Null while a live transport's serial is still being read: filed
- * under the transport, a setting written then would never reach the serial,
- * since a set already under the serial is never replaced by a transport's.
- */
-async function settingsKeyFor(requested: string, waitMs: number): Promise<string | null> {
-    const known = serialReadOn(requested);
-    if (known) return known;
-    const live = ControlCenter.hasInstance() ? ControlCenter.getInstance().getDevice(requested) : undefined;
-    if (!live) return requested;
-    if (!(await live.whenSighted(waitMs))) return null;
-    return serialReadOn(requested) ?? requested;
-}
 
 /**
  * Per-user settings surface (Phase 3). The browser never touches SQLite — it
@@ -114,7 +85,7 @@ export class SettingsApi {
                     // The body is read before any wait, so it is never left
                     // sitting on the socket while the serial is read.
                     const body = req.method === 'PATCH' ? await readJsonBody(req) : undefined;
-                    const udid = await settingsKeyFor(requested, this.serialWaitMs);
+                    const udid = await deviceKeyFor(requested, this.serialWaitMs);
                     if (udid === null) {
                         res.setHeader('Retry-After', String(SERIAL_RETRY_AFTER_S));
                         res.writeHead(503);

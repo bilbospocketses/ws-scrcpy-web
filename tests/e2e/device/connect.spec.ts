@@ -5,8 +5,8 @@ import { gotoHome } from '../support/consent';
 import {
     connectDevice,
     deviceAddress,
+    deviceNameKey,
     deviceRow,
-    deviceSerial,
     disconnectIfConnected,
     waitForDeviceRow,
 } from '../support/device';
@@ -343,11 +343,12 @@ test.describe('device connect and list (smoke §7.1, §7.2, §7.4)', () => {
         page,
     }) => {
         const address = deviceAddress();
-        // The label cell keys on the device's own `ro.serialno`, NOT on the adb
-        // address (DeviceTracker.buildDeviceRow). Reading it out of band gives
-        // the cleanup below the right key and lets the PUT body be asserted
-        // against something this spec did not learn from the page it is testing.
-        const serial = deviceSerial();
+        // The label cell keys on the device's own `ro.serialno`, or on its adb
+        // address when it has none of its own (DeviceTracker.buildDeviceRow).
+        // Working it out out of band gives the cleanup below the right key and
+        // lets the PUT body be asserted against something this spec did not
+        // learn from the page it is testing.
+        const serial = deviceNameKey();
         const label = 'e2e 7.4 renamed in place';
 
         await gotoHome(page);
@@ -426,8 +427,8 @@ test.describe('device connect and list (smoke §7.1, §7.2, §7.4)', () => {
                 const putResponse = await put;
                 expect(putResponse.status(), 'PUT /api/devices/labels on Enter').toBe(200);
                 // Waiting for the PUT at all is what proves the save happened:
-                // the cell skips it entirely when the serial is empty and still
-                // re-renders locally, which would look identical on screen.
+                // until issue 1003 the cell could skip it and still re-render
+                // locally, which looked identical on screen.
                 expect(putResponse.request().postDataJSON()).toEqual({ serial, label });
 
                 const nameText = row.locator('span.device-name-text');

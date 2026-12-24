@@ -1,0 +1,395 @@
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+// Issue 1003: two redroid containers that set no ro.serialno could not be
+// named. A device whose serial names no single device (none, or a placeholder
+// many share) is named under its adb transport, as its stream settings are.
+const { resolveMac, dnsLookup } = vi.hoisted(() => ({
+    resolveMac: vi.fn(async (_ip: string): Promise<string | null> => null),
+    dnsLookup: vi.fn(async (_host: string, _opts: unknown): Promise<{ address: string; family: number }> => {
+        throw new Error('ENOTFOUND');
+    }),
+}));
+vi.mock('../network/MacResolver', () => ({ resolveMac }));
+vi.mock('dns/promises', () => ({ lookup: dnsLookup }));
+
+import { waitFor } from '../../testSupport/waitFor';
+import { AdbClient } from '../AdbClient';
+import { DeviceDiscoveryApi } from '../api/DeviceDiscoveryApi';
+import { _resetPendingLabelsForTest } from '../api/pendingLabels';
+import { Config } from '../Config';
+import { IMPLICIT_ADMIN_ID } from '../db/constants';
+import { EnvName } from '../EnvName';
+import { Device } from '../goog-device/Device';
+import { ControlCenter } from '../goog-device/services/ControlCenter';
+import { resolveHitIdentity } from '../network/scanIdentity';
+import { makeReqRes } from './helpers/httpMock';
+
+const SERIAL = 'R5CN30ABCDE';
+const PLACEHOLDER = '0123456789ABCDEF';
+const MAC = 'aa:bb:cc:dd:ee:ff';
+const A = '10.0.0.5:5555';
+const B = '10.0.0.6:5555';
+const KEYLESS = ['', PLACEHOLDER, 'unknown', 'EMULATOR37X1X11X0'];
+
+const tmpDirs: string[] = [];
+const saved = {
+    CONFIG: process.env[EnvName.CONFIG_PATH],
+    DEPS: process.env['DEPS_PATH'],
+    DOCKER: process.env['WS_SCRCPY_DOCKER'],
+};
+/** What the tracker holds, and what `getprop` answers per transport (undefined: it fails). */
+const live = new Map<string, Device>();
+const serials = new Map<string, string | undefined>();
+
+function setup(where: 'host' | 'container' = 'container'): void {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-noserial-'));
+    tmpDirs.push(dir);
+    fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ webPort: 8000 }));
+    process.env[EnvName.CONFIG_PATH] = path.join(dir, 'config.json');
+    process.env['DEPS_PATH'] = path.join(dir, 'deps');
+    if (where === 'container') process.env['WS_SCRCPY_DOCKER'] = '1';
+    else delete process.env['WS_SCRCPY_DOCKER'];
+    Config._resetForTest();
+    resolveMac.mockImplementation(async () => (where === 'host' ? MAC : null));
+    vi.spyOn(AdbClient.prototype, 'connect').mockImplementation(async (a: string) => `connected to ${a}`);
+    vi.spyOn(AdbClient.prototype, 'shell').mockImplementation(async (udid: string, cmd: string) => {
+        if (cmd === 'getprop ro.serialno') {
+            const serial = serials.get(udid);
+            if (serial === undefined) throw new Error('adb: device unauthorized.');
+            return `${serial}\n`;
+        }
+        if (cmd.startsWith('ip -4')) return '34: eth0    inet 10.0.0.5/24 brd 10.0.0.255 scope global eth0\n';
+        throw new Error(`unexpected shell: ${cmd}`);
+    });
+    vi.spyOn(AdbClient.prototype, 'getProperties').mockImplementation(async (udid: string) => {
+        const serial = serials.get(udid);
+        if (serial === undefined) throw new Error('adb: device unauthorized.');
+        return { ...(serial ? { 'ro.serialno': serial } : {}), 'ro.product.model': 'redroid12' };
+    });
+    vi.spyOn(ControlCenter, 'hasInstance').mockReturnValue(true);
+    vi.spyOn(ControlCenter, 'getInstance').mockReturnValue({
+        getDevice: (udid: string) => live.get(udid),
+    } as unknown as ControlCenter);
+}
+
+afterEach(() => {
+    vi.restoreAllMocks();
+    resolveMac.mockReset();
+    dnsLookup.mockReset();
+    live.clear();
+    serials.clear();
+    _resetPendingLabelsForTest();
+    Config._resetForTest();
+    for (const [k, v] of [
+        [EnvName.CONFIG_PATH, saved.CONFIG],
+        ['DEPS_PATH', saved.DEPS],
+        ['WS_SCRCPY_DOCKER', saved.DOCKER],
+    ] as const) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+    }
+    while (tmpDirs.length) fs.rmSync(tmpDirs.pop()!, { recursive: true, force: true });
+});
+
+async function settle(): Promise<void> {
+    for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+}
+
+/** The device tracker sees `udid` as a device and reads `serial` on it. */
+async function sight(udid: string, serial: string): Promise<Device> {
+    serials.set(udid, serial);
+    const device = new Device(udid, 'device');
+    live.set(udid, device);
+    await waitFor(async () => expect(await device.whenSighted(10)).toBe(true));
+    await settle();
+    return device;
+}
+
+/** The tracker sees the transport go away, as `ControlCenter.handleConnected` does. */
+function lose(udid: string): void {
+    live.get(udid)?.setState('disconnected');
+    live.delete(udid);
+}
+
+async function connect(body: { address: string; serial?: string; label?: string }): Promise<number> {
+    const r = makeReqRes('POST', '/api/devices/connect', body);
+    await new DeviceDiscoveryApi().handle(r.req, r.res);
+    return r.getStatus();
+}
+
+async function put(serial: string, label: string, waitMs?: number) {
+    const r = makeReqRes('PUT', '/api/devices/labels', { serial, label });
+    await new DeviceDiscoveryApi(waitMs).handle(r.req, r.res);
+    await settle();
+    return r;
+}
+
+async function labels(): Promise<Record<string, string>> {
+    const r = makeReqRes('GET', '/api/devices/labels');
+    await new DeviceDiscoveryApi().handle(r.req, r.res);
+    return r.getJson() as Record<string, string>;
+}
+
+/** What a rescan's TCP hit at `address` offers as the name, wired as `index.ts` wires the scanner. */
+function rescan(address: string, mac: string | null = null, hitSerial = address): string {
+    const db = Config.getInstance().db;
+    return resolveHitIdentity({
+        address,
+        hitSerial,
+        mac,
+        labelFor: (key) => db.devices.getLabel(IMPLICIT_ADMIN_ID, key),
+        deviceByAddress: (a) => {
+            const found = db.devices.findByAddress(a);
+            return found ? { serial: found.serial, model: found.model } : undefined;
+        },
+    }).label;
+}
+
+describe('a name typed at connect for a device with no serial of its own', () => {
+    for (const serial of KEYLESS) {
+        it(`reaches the card, and two such devices keep different names (${serial || 'no serial'})`, async () => {
+            setup();
+            serials.set(A, serial);
+            serials.set(B, serial);
+
+            expect(await connect({ address: A, serial: A, label: 'one' })).toBe(200);
+            await sight(A, serial);
+            expect(await connect({ address: B, label: 'two' })).toBe(200);
+            await sight(B, serial);
+
+            expect(await labels()).toEqual({ [A]: 'one', [B]: 'two' });
+            expect(rescan(A)).toBe('one');
+            expect(rescan(B)).toBe('two');
+        });
+    }
+
+    it('is filed at once when the tracker read the device before the name was held', async () => {
+        setup();
+        await sight(A, '');
+
+        await connect({ address: A, label: 'one' });
+
+        expect(await labels()).toEqual({ [A]: 'one' });
+    });
+
+    it('waits while nobody has read the device yet', async () => {
+        setup();
+        serials.set(A, '');
+
+        await connect({ address: A, label: 'one' });
+
+        expect(await labels()).toEqual({});
+    });
+
+    it('an mDNS hit that advertises a placeholder does not file the name under it', async () => {
+        setup();
+        serials.set(A, PLACEHOLDER);
+
+        await connect({ address: A, serial: PLACEHOLDER, label: 'one' });
+        await sight(A, PLACEHOLDER);
+
+        expect(await labels()).toEqual({ [A]: 'one' });
+    });
+
+    it('leaves no copy under the MAC, which containers behind one host share (host)', async () => {
+        setup('host');
+        serials.set(A, '');
+
+        await connect({ address: A, label: 'one' });
+        await sight(A, '');
+
+        expect(await labels()).toEqual({ [A]: 'one' });
+    });
+
+    it('a reconnect does not bring the typed name back over a rename on the card', async () => {
+        setup();
+        serials.set(A, '');
+        await connect({ address: A, label: 'one' });
+        const device = await sight(A, '');
+        await put(A, 'renamed');
+
+        device.setState('offline');
+        device.setState('device');
+        await waitFor(async () => expect(await device.whenSighted(10)).toBe(true));
+        await settle();
+
+        expect(await labels()).toEqual({ [A]: 'renamed' });
+    });
+});
+
+describe('a serial that is only late', () => {
+    it('takes the name, and a rename made meanwhile, from the address', async () => {
+        setup();
+        serials.set(A, '');
+        await connect({ address: A, label: 'typed' });
+        const device = await sight(A, '');
+        expect(await labels()).toEqual({ [A]: 'typed' });
+        await put(A, 'renamed');
+
+        device.setState('offline');
+        serials.set(A, SERIAL);
+        device.setState('device');
+        await waitFor(async () => expect(await labels()).toEqual({ [SERIAL]: 'renamed' }));
+    });
+
+    it('a name typed on the card before the serial is read waits for it and lands under the serial', async () => {
+        setup();
+        let release: () => void = () => undefined;
+        const gate = new Promise<void>((r) => (release = r));
+        vi.spyOn(AdbClient.prototype, 'getProperties').mockImplementation(async () => {
+            await gate;
+            return { 'ro.serialno': SERIAL, 'ro.product.model': 'Pixel 7' };
+        });
+        live.set(A, new Device(A, 'device'));
+
+        const done = put(A, 'typed', 60_000);
+        await settle();
+        release();
+
+        expect((await done).getStatus()).toBe(200);
+        expect(await labels()).toEqual({ [SERIAL]: 'typed' });
+    });
+
+    it('if it is not read in time the save is refused and nothing is filed', async () => {
+        setup();
+        vi.spyOn(AdbClient.prototype, 'getProperties').mockImplementation(() => new Promise(() => undefined));
+        live.set(A, new Device(A, 'device'));
+
+        const r = await put(A, 'typed', 20);
+
+        expect(r.getStatus()).toBe(503);
+        expect(r.getHeader('Retry-After')).toBe('1');
+        expect(await labels()).toEqual({});
+    });
+});
+
+describe('PUT /api/devices/labels', () => {
+    it('names two devices with one placeholder serial apart, by their addresses', async () => {
+        setup();
+        await sight(A, PLACEHOLDER);
+        await sight(B, PLACEHOLDER);
+
+        expect((await put(A, 'one')).getStatus()).toBe(200);
+        expect((await put(B, 'two')).getStatus()).toBe(200);
+
+        expect(await labels()).toEqual({ [A]: 'one', [B]: 'two' });
+    });
+
+    it('refuses a placeholder serial, which would name every device that reports it', async () => {
+        setup();
+        await sight(A, PLACEHOLDER);
+
+        expect((await put(PLACEHOLDER, 'one')).getStatus()).toBe(400);
+        expect(await labels()).toEqual({});
+    });
+
+    it('still names a USB device whose adb transport is the placeholder itself', async () => {
+        setup();
+        await sight(PLACEHOLDER, PLACEHOLDER);
+
+        expect((await put(PLACEHOLDER, 'usb box')).getStatus()).toBe(200);
+        expect(await labels()).toEqual({ [PLACEHOLDER]: 'usb box' });
+    });
+});
+
+describe('a rescan offers the name the card has', () => {
+    it('not the name of the device that had the address before', async () => {
+        setup();
+        await sight(A, SERIAL);
+        await put(SERIAL, 'phone');
+        lose(A);
+
+        await sight(A, '');
+        await put(A, 'container');
+        lose(A);
+
+        expect(rescan(A)).toBe('container');
+    });
+
+    for (const serial of KEYLESS) {
+        it(`nor when nobody named the new one, which also writes no row (${serial || 'no serial'})`, async () => {
+            setup();
+            await sight(A, SERIAL);
+            await put(SERIAL, 'phone');
+            lose(A);
+
+            serials.set(A, serial);
+            await connect({ address: A });
+            await sight(A, serial);
+            lose(A);
+
+            expect(rescan(A)).toBe('');
+            expect(
+                Config.getInstance()
+                    .db.devices.listDevices()
+                    .map((d) => d.serial),
+            ).toEqual([SERIAL]);
+        });
+    }
+
+    it('not a MAC copy an earlier version left, also after the name is cleared', async () => {
+        setup();
+        Config.getInstance().db.devices.setLabel(IMPLICIT_ADMIN_ID, MAC, 'old copy');
+        await sight(A, '');
+        await put(A, 'container');
+        expect(rescan(A, MAC)).toBe('container');
+
+        await put(A, '');
+        expect(rescan(A, MAC)).toBe('');
+    });
+
+    it('for a device connected by hostname, at the address it answers on', async () => {
+        setup();
+        dnsLookup.mockResolvedValue({ address: '10.0.0.5', family: 4 });
+        await sight('redroid-1:5555', '');
+        await put('redroid-1:5555', 'one');
+
+        await waitFor(() => expect(rescan(A)).toBe('one'));
+    });
+
+    it("not a former device's address name for a device known by its own serial", async () => {
+        setup();
+        await sight(A, '');
+        await put(A, 'container');
+        lose(A);
+        await sight(A, SERIAL);
+
+        expect(rescan(A)).toBe('');
+    });
+
+    it('not a name an earlier version filed under a placeholder serial', async () => {
+        setup();
+        const db = Config.getInstance().db;
+        db.devices.setLabel(IMPLICIT_ADMIN_ID, PLACEHOLDER, 'shared');
+        db.devices.claimAddress(PLACEHOLDER, A, 1);
+
+        expect(rescan(A)).toBe('');
+        expect(rescan(B, null, PLACEHOLDER)).toBe('');
+    });
+
+    it('through POST /api/devices/scan too', async () => {
+        setup();
+        const db = Config.getInstance().db;
+        db.devices.setLabel(IMPLICIT_ADMIN_ID, PLACEHOLDER, 'shared');
+        db.devices.setLabel(IMPLICIT_ADMIN_ID, B, 'two');
+        vi.spyOn(AdbClient.prototype, 'devices').mockResolvedValue([]);
+        const service = (address: string) => ({
+            name: `adb-${PLACEHOLDER}`,
+            service: '_adb._tcp',
+            address,
+            port: 5555,
+        });
+        vi.spyOn(AdbClient.prototype, 'mdnsServices').mockResolvedValue([
+            service('10.0.0.5'),
+            service('10.0.0.6'),
+        ] as Awaited<ReturnType<AdbClient['mdnsServices']>>);
+
+        const r = makeReqRes('POST', '/api/devices/scan');
+        await new DeviceDiscoveryApi().handle(r.req, r.res);
+
+        expect((r.getJson() as { label: string }[]).map((h) => h.label)).toEqual(['', 'two']);
+    });
+});

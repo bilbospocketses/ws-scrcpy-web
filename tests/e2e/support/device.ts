@@ -86,11 +86,15 @@ export async function disconnectIfConnected(ctx: APIRequestContext, address = de
     expect([200, 500], `POST /api/devices/disconnect ${address} → ${res.status()} ${body}`).toContain(res.status());
 }
 
-/** The device's own `ro.serialno` — the key the row's label cell uses (DeviceTracker.buildDeviceRow), read out of band. */
-export function deviceSerial(): string {
+/**
+ * The key the row's label cell uses (DeviceTracker.buildDeviceRow), read out of
+ * band: the device's own `ro.serialno`, or its adb address when it reports none
+ * or the `EMULATOR<version>` one every AVD of an emulator version shares
+ * (issue 1003). The rule is COPIED here, never imported from src/.
+ */
+export function deviceNameKey(): string {
     const serial = qaAdb('shell', 'getprop', 'ro.serialno').trim();
-    expect(serial, 'the emulator must report a ro.serialno — the row label cell keys on it').not.toBe('');
-    return serial;
+    return serial === '' || /^EMULATOR\d/.test(serial) ? deviceAddress() : serial;
 }
 
 /** What the app believes about the device's screen: `{ awake?, locked? }`. */
