@@ -3,6 +3,7 @@ import { AdbClient } from '../../AdbClient';
 import { Config } from '../../Config';
 import { Logger } from '../../Logger';
 import type { Service } from '../../services/Service';
+import { stayAwake } from '../../stayAwake';
 import { Device } from '../Device';
 import { dedupeByHardwareSerial, survivesDedupe } from '../dedupeDescriptors';
 
@@ -110,6 +111,20 @@ export class ControlCenter extends BaseControlCenter<GoogDeviceDescriptor> imple
             device.on('update', this.onDeviceUpdate);
             this.deviceMap.set(udid, device);
         }
+        this.recoverStayAwake(device);
+    }
+
+    /**
+     * A device that has come online may still hold the stay-awake setting of a
+     * session whose restore never ran: the server was killed, or the device
+     * dropped off mid-stream (#1020). Put its own value back once its serial,
+     * which the value is saved under, has been read. Not awaited: tracking the
+     * device never waits for it, and `recover` logs its own outcome.
+     */
+    private recoverStayAwake(device: Device): void {
+        void device.whenSighted().then((sighted) => {
+            if (sighted) stayAwake.recover(device.udid);
+        });
     }
 
     public async init(): Promise<void> {

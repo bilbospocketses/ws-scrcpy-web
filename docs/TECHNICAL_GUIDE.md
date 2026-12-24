@@ -547,6 +547,7 @@ export interface StartStreamOptions {
     iFrameInterval?: number;  // default 2
     codecOptions?: string;
     displayId?: number;       // default 0
+    stayAwake?: boolean;      // default false
 
     // Features
     audio?: boolean;      // default true
@@ -583,6 +584,16 @@ export interface StartStreamOptions {
 | `iFrameInterval` | Seconds between keyframes. Default `2`. |
 | `codecOptions` | Raw scrcpy `video_codec_options` (e.g. `profile:int=1`). An `i-frame-interval:int=…` entry here wins over `iFrameInterval`. |
 | `displayId` | Device display to capture. Default `0`, the main display. |
+| `stayAwake` | Keep the device awake during the stream, while it is plugged in to any charger. Default `false`. See below. |
+
+**How `stayAwake` works (#1020).** The app owns the device's global `stay_on_while_plugged_in` setting; it never passes `stay_awake` to scrcpy-server. scrcpy's own cleanup restores the setting when *its* session ends, which would undo it for a second viewer still watching, and that cleanup does not run at all below Android 9, where the app starts scrcpy-server with `cleanup=false`. `StayAwakeManager` (`src/server/stayAwake.ts`, one per server) counts the sessions that asked, per device:
+
+- The first one reads the device's value, saves it in `app_settings` (`stayAwakeOriginal:<serial>`), and only then sets `7` (AC, USB and wireless chargers). The last one to end puts the value back and clears the saved copy once the write succeeded. A setting that was never set reads `null`, and goes back with `settings delete`. If the value cannot be read or saved, the setting is left alone for that session and the log says so. None of this holds up the picture.
+- A device's steps run one at a time, so a session ending while another starts cannot leave the setting half way. A value already saved wins over a fresh read, which would be the app's own `7`.
+- The key is the device's real serial (`serialReadOn(udid) ?? udid`), so one phone over USB and Wi-Fi is one device; the commands go to the address the session uses.
+- **After a killed server or a dropped device** the saved copy is still there. `ControlCenter` restores it when the device comes online, once its serial has been read, unless a live session holds the device; that covers devices already connected at startup. A session without the option tries the same at its start. A graceful shutdown waits up to 3 s for the restores before it stops adb (section 9.1).
+
+In the app the choice comes from **config stream** → **advanced** → **stay awake**, saved per device with the other stream settings. A `#!action=stream` link has no parameter for it but opens through the card's connect button, which applies the saved choice; `embed.html` has none either.
 
 **Features**
 
@@ -824,7 +835,9 @@ In production (MSI/AppImage), the Rust launcher (`ws-scrcpy-web-launcher.exe`) s
 **Graceful shutdown** (`gracefulShutdown()` in `index.ts`, its steps in `runGracefulShutdown()` in
 `src/server/shutdownHelpers.ts`: "stop server & exit", the tray's exit, SIGINT/SIGTERM; not the exit-75 restart) first
 closes every open stream with **1001 "server shutting down"** (`liveStreams.closeAllForShutdown()`,
-`src/server/liveStreams.ts`), then stops the adb daemon with `adb kill-server`, then on Windows reaps whatever is left of
+`src/server/liveStreams.ts`), then waits up to 3 s for the stay-awake settings those streams held to go back to the devices
+(`stayAwake.drain`, section 6.3; a device that does not answer keeps its saved value for the next start), then stops the
+adb daemon with `adb kill-server`, then on Windows reaps whatever is left of
 **the app's own adb only** (`reapStrayAdbOnWindows(config.adbPath)` in `src/server/shutdownHelpers.ts`, implemented in
 `src/server/util/reapOwnAdb.ts`), then releases the services and snapshots and closes the SQLite store.
 The streams go first because `kill-server` kills each session's scrcpy-server, and a session still open then took its
@@ -2582,11 +2595,13 @@ started.** The decode watchdog in the browser (`WebCodecsPlayer`,
 `DECODE_WATCHDOG_MS` = 5 s) is armed at **session start**, not only after
 `configure()` (finding 8.14), and its `decoder.state !== 'configured'` branch
 exists for exactly the no-config case: "video is arriving but the decoder was
-never configured". `ScrcpyConnection` asks as well, on the server side, when no
-config packet has arrived after `STALL_AFTER_MS` = 8 s. With a player on screen
-the browser fires first, and on a redroid Codec2 device it is the one that
-recovered every stalled session (25.9). The server request is the fallback for
-a session no browser is decoding.
+never configured". `ScrcpyConnection` asks as well, on the server side and only
+for H.264 and H.265: at once when the first media frame arrives with no config
+packet before it (#1019), and otherwise when no config packet has arrived after
+`STALL_AFTER_MS` = 8 s. So for a stream that starts with frames and no config
+the server now asks first; the browser's watchdog is the second line. Before
+#1019 the server had only the 8 s check, and on a redroid Codec2 device it was
+the browser that recovered every stalled session (25.9).
 
 This section used to say the browser watchdog "cannot handle a decoder that
 never started" because an unconfigured decoder never trips a watchdog keyed on
@@ -2751,16 +2766,34 @@ payload genuinely contains none. That rules out mis-flagging in `FrameReader`,
 which was the leading suspicion for months.
 
 Recovered by a `TYPE_RESET_VIDEO` request, which either side can send (25.2).
-**On the Codec2 fixture the browser always sent it.** Its 5 s decode watchdog fires
-before the server's 8 s stall check, `video-stalled` makes `StreamClientScrcpy` send
-the reset, scrcpy-server logs `Video capture reset`, and config arrives about 30 ms
-later. No stalled session logged the server's `no config packet yet — requested a
-keyframe` line. The server-side request is bounded to 3 attempts and gated
-strictly on *no config seen*, because a session that has config and is merely
-starved has a working decoder that a reset would throw away. It is the recovery
-for a session with no browser decoding it. Measured after #721 on the OMX
-fixture: 8 of 8 healthy on x86_64, 3 of 3 on arm64, with config arriving 1.5-3.0 s
-after the request on hardware-accelerated guests.
+**The server asks on the first media frame that has no config packet before it**
+(#1019: an SM-A515F, whose Exynos encoders start this way, showed its first
+picture only after five to seven seconds). It logs `no config packet yet —
+requested a keyframe`, scrcpy-server logs `Video capture reset`, and config
+arrives with the keyframe. The request is bounded to 3 attempts, 2 s apart, and
+gated twice:
+
+- *No config seen.* A session that has config and is merely starved has a
+  working decoder that a reset would throw away.
+- *H.264 or H.265*, by the codec in the stream's own metadata, not the one
+  requested. VP8 and VP9 are configured without a config packet
+  (`CONFIGLESS_CODECS`), so a missing one is no fault and a reset only restarts
+  a working encoder. The player does configure AV1 from its config packet
+  (3.3); if one never comes, the browser's 5 s watchdog asks, not the server.
+
+**The trigger is the frame, not a timer, on purpose.** A reset restarts the
+encoder. In a simulation, a timer that asked after 1 s of silence kept
+restarting an encoder that needed 2.5 s for its first packet, and its picture
+came after 7.5 s. A device that sends nothing at all is asked once the 8 s stall
+check runs.
+
+**Before #1019 the browser always sent it on the Codec2 fixture.** Its 5 s decode
+watchdog fired before the server's 8 s stall check, then the server's only
+trigger; `video-stalled` made `StreamClientScrcpy` send the reset, and config
+arrived about 30 ms after scrcpy-server's `Video capture reset`. The watchdog is
+still there as the second line. Measured after #721 on the OMX fixture: 8 of 8
+healthy on x86_64, 3 of 3 on arm64, with config arriving 1.5-3.0 s after the
+request on hardware-accelerated guests.
 
 ### 25.10 An audio codec the device cannot encode
 

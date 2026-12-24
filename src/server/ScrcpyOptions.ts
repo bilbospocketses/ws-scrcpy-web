@@ -10,7 +10,12 @@ export interface ScrcpyOptions {
     maxFps?: number;
     audio?: boolean;
     control?: boolean;
-    /** Keep the device awake while it is on USB power for the session. */
+    /**
+     * Keep the device awake during the session, while it is plugged in to any
+     * charger. The app does this itself (stayAwake.ts): it is NOT a
+     * scrcpy-server argument, so it has no entry in `DEFAULTS` and is never
+     * serialized.
+     */
     stayAwake?: boolean;
     displayId?: number;
     sendDeviceMeta?: boolean;
@@ -27,7 +32,7 @@ export interface ScrcpyOptions {
     videoCodecOptions?: string;
 }
 
-const DEFAULTS: Omit<Required<ScrcpyOptions>, 'scid' | 'videoEncoder' | 'videoCodecOptions'> = {
+const DEFAULTS: Omit<Required<ScrcpyOptions>, 'scid' | 'videoEncoder' | 'videoCodecOptions' | 'stayAwake'> = {
     videoCodec: 'h264',
     audioCodec: 'opus',
     audioSource: 'output',
@@ -37,7 +42,6 @@ const DEFAULTS: Omit<Required<ScrcpyOptions>, 'scid' | 'videoEncoder' | 'videoCo
     maxFps: 0,
     audio: true,
     control: true,
-    stayAwake: false,
     displayId: 0,
     sendDeviceMeta: true,
     sendCodecMeta: true,

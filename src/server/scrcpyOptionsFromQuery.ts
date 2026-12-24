@@ -35,10 +35,13 @@ export function scrcpyOptionsFromQuery(params: URLSearchParams, scid: string): S
     if (audio === 'true') options.audio = true;
     else if (audio === 'false') options.audio = false;
 
-    // Opt-in, like desktop scrcpy (`--stay-awake` is off by default). The config
-    // dialog's advanced "stay awake" checkbox sets this for a device; a direct
-    // link can pass `stayAwake=true` explicitly. scrcpy sets
-    // stay_on_while_plugged_in for the session and restores it on exit.
+    // Opt-in, like desktop scrcpy (`--stay-awake` is off by default). It comes
+    // from the config dialog's "stay awake" checkbox, from the choice saved for
+    // the device when the card's connect button opens the stream, or from a
+    // `startStream` caller. Neither a `#!action=stream` link nor embed.html has
+    // a parameter for it; such a link opens through the connect button, so the
+    // saved choice still applies. The app sets and restores the device setting
+    // itself (stayAwake.ts); it is not passed to scrcpy-server.
     const stayAwake = params.get('stayAwake');
     options.stayAwake = stayAwake === 'true';
 

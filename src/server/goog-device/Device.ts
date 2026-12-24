@@ -118,9 +118,10 @@ export class Device extends TypedEmitter<DeviceEvents> {
      * properties (M11 fix 1), at once if it already has; false if the transport
      * is not a `device`, stops being one, or `timeoutMs` passes first. After
      * true, `serialReadOn(udid)` holds the device's serial, or nothing when it
-     * reported none that names one device (`isUniqueSerial`).
+     * reported none that names one device (`isUniqueSerial`). With no
+     * `timeoutMs` it waits for one of the others, and holds no timer.
      */
-    public whenSighted(timeoutMs: number): Promise<boolean> {
+    public whenSighted(timeoutMs?: number): Promise<boolean> {
         if (this.sighted) return Promise.resolve(true);
         if (!this.connected) return Promise.resolve(false);
         return new Promise((resolve) => {
@@ -129,7 +130,7 @@ export class Device extends TypedEmitter<DeviceEvents> {
                 this.sightingWaiters.delete(settle);
                 resolve(sighted);
             };
-            const timer = setTimeout(() => settle(false), timeoutMs);
+            const timer = timeoutMs === undefined ? undefined : setTimeout(() => settle(false), timeoutMs);
             this.sightingWaiters.add(settle);
         });
     }

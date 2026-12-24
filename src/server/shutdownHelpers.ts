@@ -1,4 +1,5 @@
 import { liveStreams } from './liveStreams';
+import { stayAwake } from './stayAwake';
 import { type ReapOwnAdbDeps, reapOwnAdbOnWindows } from './util/reapOwnAdb';
 
 /**
@@ -22,6 +23,14 @@ export async function reapStrayAdbOnWindows(adbPath: string, deps?: ReapOwnAdbDe
     return reapOwnAdbOnWindows(adbPath, deps);
 }
 
+/**
+ * How long a graceful stop waits for the stay-awake restores. An adb round trip
+ * takes milliseconds, and an unreachable device would otherwise hold the stop
+ * for adb's own 30 s; this leaves the rest of the teardown room inside
+ * index.ts's 10 s exit watchdog.
+ */
+const STAY_AWAKE_RESTORE_MS = 3000;
+
 /** What the graceful teardown acts on. index.ts passes the real ones; tests pass fakes. */
 export interface GracefulShutdownSteps {
     log: { info(message: string): void; warn(message: string): void };
@@ -39,8 +48,9 @@ export interface GracefulShutdownSteps {
 }
 
 /**
- * The teardown `gracefulShutdown` in index.ts runs: close the open streams,
- * stop the adb daemon we own and release the running services, then the store.
+ * The teardown `gracefulShutdown` in index.ts runs: close the open streams, put
+ * back the stay-awake settings they held, stop the adb daemon we own and
+ * release the running services, then the store.
  * Lives here rather than in index.ts so its ORDER can be tested; index.ts keeps
  * the run-once guard.
  */
@@ -55,6 +65,15 @@ export async function runGracefulShutdown(steps: GracefulShutdownSteps): Promise
     const streams = liveStreams.closeAllForShutdown();
     if (streams > 0) {
         log.info(`Closed ${streams} open stream(s) (1001 server shutting down)`);
+    }
+    // Closing those streams queued the restore of each held device's stay-awake
+    // setting (#1020), which needs adb, so it comes before kill-server.
+    const unrestored = await stayAwake.drain(STAY_AWAKE_RESTORE_MS);
+    if (unrestored.length > 0) {
+        log.warn(
+            `stay awake not restored yet on ${unrestored.join(', ')}; the old value stays saved and goes back ` +
+                'when the device is next seen',
+        );
     }
     log.info('Stopping adb daemon (kill-server) ...');
     try {

@@ -53,7 +53,7 @@ export interface StoredVideo {
     settings?: Record<string, unknown> | undefined; // raw VideoSettings JSON
     fit?: boolean | undefined;
     /**
-     * Keep the device awake while on USB power for the stream. Opt-in, like
+     * Keep the device awake during a stream, on any charger. Opt-in, like
      * scrcpy's `--stay-awake`; saved with the rest of the config-stream
      * settings so the card's connect button honors it too.
      */

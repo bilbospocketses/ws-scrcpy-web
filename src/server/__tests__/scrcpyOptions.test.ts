@@ -52,6 +52,9 @@ describe('serializeOptions — scid + base fields still work', () => {
     });
 });
 
+// The app sets the device's stay-awake setting itself (stayAwake.ts). Given
+// `stay_awake`, scrcpy-server would restore the setting when its own session
+// ends, under another session that still needs it.
 describe('serializeOptions — stay_awake', () => {
     it('omits stay_awake at its desktop-scrcpy default (false)', () => {
         const args = serializeOptions({ scid: 's', stayAwake: false });
@@ -59,13 +62,12 @@ describe('serializeOptions — stay_awake', () => {
         expect(args).toEqual(['scid=s']);
     });
 
-    it('emits stay_awake=true when the dialog enables it', () => {
-        expect(serializeOptions({ scid: 's', stayAwake: true })).toContain('stay_awake=true');
+    it('never passes stay_awake to scrcpy-server, even when the dialog enables it', () => {
+        expect(serializeOptions({ scid: 's', stayAwake: true })).toEqual(['scid=s']);
     });
 
-    it('shows the opt-in in the effective-config log', () => {
-        expect(describeEffectiveOptions({ scid: 's', stayAwake: true })).toContain('stay_awake=true*');
-        expect(describeEffectiveOptions({ scid: 's' })).toContain('stay_awake=false');
+    it('does not list it among the scrcpy-server settings in the effective-config log', () => {
+        expect(describeEffectiveOptions({ scid: 's', stayAwake: true })).not.toContain('stay_awake');
     });
 });
 

@@ -5,7 +5,7 @@ export interface StreamParamsInput {
     audioEnabled?: boolean | undefined;
     audioSource?: 'playback' | 'output' | 'mic' | undefined;
     encoderName?: string | undefined;
-    /** Keep the device awake while it is on USB power for this session. */
+    /** Keep the device awake during this session, while it is plugged in to any charger. */
     stayAwake?: boolean | undefined;
 }
 

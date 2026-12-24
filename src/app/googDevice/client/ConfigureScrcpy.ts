@@ -730,12 +730,12 @@ export class ConfigureScrcpy extends Modal {
         });
         advancedSection.appendChild(fitCheckbox);
 
-        // Keep the device awake while it is on USB power. Off by default, like
-        // desktop scrcpy's --stay-awake.
+        // Keep the device awake while it is plugged in, to any charger. Off by
+        // default, like desktop scrcpy's --stay-awake.
         const stayAwakeLabel = document.createElement('label');
         stayAwakeLabel.textContent = 'stay awake';
         stayAwakeLabel.classList.add('label');
-        stayAwakeLabel.title = 'Keep the device awake while it is on USB power for this stream';
+        stayAwakeLabel.title = 'keep the device awake during this stream, while it is plugged in to any charger';
         advancedSection.appendChild(stayAwakeLabel);
         const stayAwakeCheckbox = (this.stayAwakeCheckbox = document.createElement('input'));
         stayAwakeCheckbox.type = 'checkbox';
@@ -802,6 +802,7 @@ export class ConfigureScrcpy extends Modal {
         if (player) {
             this.fillInputsFromVideoSettings(player.getPreferredVideoSetting(), false);
         }
+        if (this.stayAwakeCheckbox) this.stayAwakeCheckbox.checked = false;
     };
 
     private loadSettings = (): void => {

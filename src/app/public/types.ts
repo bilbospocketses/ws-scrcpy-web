@@ -30,8 +30,9 @@ export interface StartStreamOptions {
     displayId?: number | undefined;
 
     /**
-     * Keep the device awake while it is on USB power for the session (scrcpy
-     * `stay_awake`). Off by default, matching desktop scrcpy.
+     * Keep the device awake during the stream, while it is plugged in to any
+     * charger. Its own setting comes back when the stream ends. Off by default,
+     * like desktop scrcpy's `--stay-awake`.
      */
     stayAwake?: boolean | undefined;
 
