@@ -33,7 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **docs(e2e): the e2e README says how a spec waits.** A new section, "Waits are hang guards, never speed checks", points at `WAIT_MS` and `TEST_MS` in `support/timeouts.ts` and at the no-progress download waits in `support/downloadWait.ts` (#996), so a new spec does not reintroduce a short timeout.
 
 ### Fixed
-- **Starting a stream no longer stops the whole server when adb cannot be started**, as when no file descriptor is left. That stream ends with "adb could not be started", and the server log has the reason.
+- **Starting a stream no longer stops the whole server when adb cannot be started for scrcpy-server**, as when file descriptors run out during the start. That stream ends with an error instead.
 
 ## [0.5.13] - 2026-11-04
 
