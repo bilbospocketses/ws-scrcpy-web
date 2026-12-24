@@ -47,7 +47,7 @@ export type CongestionEvent =
       }
     | { type: 'resumed'; waitedMs: number; deltasSkipped: number };
 
-/** The answer for one packet, video or audio. The caller acts on all three fields. */
+/** The answer for one packet, video or audio, or for one check(). The caller acts on all three fields. */
 export interface CongestionDecision {
     send: boolean;
     /** Ask the device for a fresh keyframe now (once per drain that left a gap in the video). */
@@ -131,11 +131,21 @@ export class StreamCongestion {
     }
 
     /**
+     * Look at the backlog with no packet in hand. A device with a still screen and
+     * no sound sends none, so while `state` is `congested` the caller also asks on
+     * a timer. There is nothing to send or shed: only the events and the keyframe
+     * request count.
+     */
+    public check(bufferedAmount: number): CongestionDecision {
+        return this.meet(bufferedAmount);
+    }
+
+    /**
      * What every packet does first, whichever stream it is from: apply the water
      * marks, and report a transition with the keyframe request that belongs to it.
-     * Any packet can be the one that finds the backlog gone, and the transition is
-     * seen only once, so a caller that drops it leaves video waiting for a
-     * keyframe nobody asked for.
+     * Any packet, or check(), can be the one that finds the backlog gone, and the
+     * transition is seen only once, so a caller that drops it leaves video
+     * waiting for a keyframe nobody asked for.
      */
     private meet(bufferedAmount: number): CongestionDecision {
         const event = this.update(bufferedAmount);

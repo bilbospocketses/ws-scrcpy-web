@@ -142,6 +142,21 @@ describe('StreamCongestion', () => {
         expect(c.state).toBe('flowing');
     });
 
+    it('a check with no packet in hand sees the drain like a packet does, and sheds nothing', () => {
+        const c = make();
+        c.video('frame', HIGH + 1);
+        expect(c.check(LOW + 1)).toEqual({ send: true, requestKeyframe: false, events: [] });
+        expect(c.state).toBe('congested');
+
+        const drained = c.check(LOW);
+
+        expect(drained.requestKeyframe).toBe(true);
+        expect(drained.events).toMatchObject([{ type: 'drained', videoShed: 1, audioShed: 0, awaitingKeyframe: true }]);
+        expect(c.state).toBe('awaiting-keyframe');
+        expect(c.audio('frame', 0)).toEqual({ send: true, requestKeyframe: false, events: [] });
+        expect(c.video('keyframe', 0).events).toMatchObject([{ type: 'resumed', deltasSkipped: 0 }]);
+    });
+
     it('congestion seen by an audio packet is reported once, for both streams', () => {
         const c = make();
         const first = c.audio('frame', HIGH + 1);

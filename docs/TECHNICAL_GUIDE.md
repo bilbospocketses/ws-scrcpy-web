@@ -2861,8 +2861,8 @@ reading made the server buffer the stream in memory without limit. A raw client
 that stopped reading reached about 12.5 MB unsent in 3 s, and it kept growing for
 as long as the socket stayed OPEN.
 
-`StreamCongestion` (a pure state machine, called per packet with the socket's
-current `bufferedAmount`) now gates video and audio:
+`StreamCongestion` (a pure state machine, called with the socket's current
+`bufferedAmount` per packet, and on a timer while congested) now gates video and audio:
 
 | state | video | audio | leaves when |
 |---|---|---|---|
@@ -2873,12 +2873,15 @@ current `bufferedAmount`) now gates video and audio:
 Config packets are never shed, because they are tiny and a decoder cannot start
 without one. Device messages and session packets never pass through the gate.
 
-The marks are checked only when a packet arrives, and the first packet to find the
-backlog gone makes the transition, whether it is video or audio.
-`ScrcpyConnection.passesCongestion` therefore handles the answer for both. Up to
-0.5.13 the audio side dropped it: with sound on, often no keyframe was requested and
-nothing was logged, and the picture stayed frozen until the device sent a keyframe
-for another reason.
+**Who notices that the backlog is gone.** Whichever comes first: a video packet, an
+audio packet, or a timer that looks every 250 ms. The timer runs only while the state
+is congested and the websocket is open, one per session, and is needed because a
+device with a still screen and no sound sends no packets.
+`ScrcpyConnection.passesCongestion` handles the answer for all three, so a backlog
+gives one log line and at most one keyframe request. Up to 0.5.13 only a video packet
+led to the request. With sound on, an audio packet often came first, and the picture
+stayed frozen until the device sent a keyframe for another reason. With no packets at
+all, the page kept the old picture until something moved on the device.
 
 **Why shed rather than pause the device socket.** Pausing pushes the backlog back
 into scrcpy-server and delivers it later, so a live mirror would show a picture

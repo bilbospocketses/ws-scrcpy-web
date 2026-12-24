@@ -1,5 +1,8 @@
+import crypto from 'crypto';
 import { EventEmitter } from 'events';
+import net from 'net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { type WebSocket, WebSocketServer } from 'ws';
 import { ACTION } from '../../common/Action';
 
 /**
@@ -38,6 +41,7 @@ vi.mock('../Logger', () => {
     return { Logger: { for: () => logger } };
 });
 
+import { waitFor } from '../../testSupport/waitFor';
 import { liveStreams } from '../liveStreams';
 import { ScrcpyConnection } from '../ScrcpyConnection';
 
@@ -70,6 +74,7 @@ type Internals = {
     diagnostics: { start(): void };
     startForwarding(): void;
     requestKeyframeIfConfigMissing(attempt: number): void;
+    backlogTimer?: NodeJS.Timeout;
     videoSocket?: FakeSocket;
     audioSocket?: FakeSocket;
     controlSocket?: FakeSocket;
@@ -92,14 +97,22 @@ let video: FakeSocket;
 let control: FakeSocket;
 
 beforeEach(() => {
-    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'], now: 1_800_000_000_000 });
+    vi.useFakeTimers({
+        toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
+        now: 1_800_000_000_000,
+    });
     h.infos.length = 0;
     h.warns.length = 0;
     ws = new FakeWs();
     vi.spyOn(ScrcpyConnection.prototype as unknown as { start(): Promise<void> }, 'start').mockReturnValue(
         new Promise<void>(() => {}),
     );
-    connection = ScrcpyConnection.processRequest(ws as never, {
+    openSession(ws);
+});
+
+/** A session as a successful start() leaves it, on `socket`. */
+function openSession(socket: unknown): void {
+    connection = ScrcpyConnection.processRequest(socket as never, {
         action: ACTION.STREAM_SCRCPY,
         url: new URL('http://localhost/?action=stream&udid=device-1'),
         request: {} as never,
@@ -112,7 +125,7 @@ beforeEach(() => {
     control = new FakeSocket();
     internals.controlSocket = control;
     internals.startForwarding();
-});
+}
 
 afterEach(() => {
     connection.release();
@@ -309,5 +322,184 @@ describe('ScrcpyConnection — a backlog beside the other reasons to ask, or not
         vi.advanceTimersByTime(60_000);
         expect(control.written).toHaveLength(3);
         expect(h.warns.filter((line) => line.includes('still no config packet'))).toEqual([]);
+    });
+});
+
+/**
+ * The backlog used to be looked at only when a packet arrived. With sound off and
+ * nothing moving on the device no packet arrives, so nobody noticed that the
+ * browser had caught up, and the page kept showing the picture from before the
+ * frames that were dropped.
+ */
+describe('ScrcpyConnection — a backlog that ends while the device sends nothing', () => {
+    const FULL = 5 * 1024 * 1024;
+    const RESET_VIDEO = [17];
+    /** Longer than the poll, whatever its interval, and shorter than the CLOSING watch's grace. */
+    const A_WHILE = 1000;
+
+    const sendVideo = (flags = 0n) => video.emit('data', wire(1000, flags));
+    const sendAudio = () => audio.emit('data', wire(100));
+    const drainedLines = () => h.infos.filter((line) => line.includes('backlog drained'));
+    /** Timers besides those an idle session has. */
+    const extraTimers = () => vi.getTimerCount() - idleTimers;
+    let idleTimers = 0;
+
+    beforeEach(() => {
+        probesAnswered();
+        sendVideo(CONFIG);
+        sendVideo(KEYFRAME);
+        idleTimers = vi.getTimerCount();
+        ws.bufferedAmount = FULL;
+    });
+
+    it('is noticed without a packet: one line, one keyframe request, and the picture resumes', () => {
+        sendVideo();
+        expect(extraTimers()).toBe(1);
+        ws.bufferedAmount = 0;
+        vi.advanceTimersByTime(A_WHILE);
+
+        expect(control.written).toEqual([RESET_VIDEO]);
+        expect(drainedLines()).toEqual([
+            'device-1: backlog drained after 250ms (shed 1 video and 0 audio packets, peak 5242880 bytes unsent); resuming at the next keyframe',
+        ]);
+        expect(extraTimers()).toBe(0);
+
+        ws.send.mockClear();
+        sendVideo(); // still a delta after a gap
+        expect(ws.send).not.toHaveBeenCalled();
+        sendVideo(CONFIG);
+        sendVideo(KEYFRAME);
+        expect(ws.send).toHaveBeenCalledTimes(2);
+        expect(control.written).toHaveLength(1);
+    });
+
+    it('asks for nothing when only sound was dropped', () => {
+        sendAudio();
+        ws.bufferedAmount = 0;
+        vi.advanceTimersByTime(A_WHILE);
+
+        expect(control.written).toEqual([]);
+        expect(drainedLines()).toHaveLength(1);
+        expect(drainedLines()[0]).toContain('no video was shed');
+        expect(extraTimers()).toBe(0);
+        ws.send.mockClear();
+        sendVideo();
+        expect(ws.send).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+        ['a video packet', () => sendVideo()],
+        ['an audio packet', () => sendAudio()],
+    ])('is handled once when %s and the timer both find it gone, in either order', (_name, send) => {
+        sendVideo();
+        ws.bufferedAmount = 0;
+        send();
+        expect(extraTimers()).toBe(0);
+        vi.advanceTimersByTime(A_WHILE);
+        expect(control.written).toHaveLength(1);
+        expect(drainedLines()).toHaveLength(1);
+
+        sendVideo(KEYFRAME);
+        ws.bufferedAmount = FULL;
+        sendVideo();
+        expect(extraTimers()).toBe(1);
+        ws.bufferedAmount = 0;
+        vi.advanceTimersByTime(A_WHILE);
+        send();
+        expect(control.written).toHaveLength(2);
+        expect(drainedLines()).toHaveLength(2);
+    });
+
+    it('that never ends costs one timer and no log lines', () => {
+        for (let i = 0; i < 50; i++) {
+            sendVideo();
+            sendAudio();
+        }
+        const lines = h.infos.length + h.warns.length;
+        ws.bufferedAmount = 1024 * 1024 + 1; // one byte above the low-water mark
+        vi.advanceTimersByTime(10 * 60 * 1000);
+
+        expect(extraTimers()).toBe(1);
+        expect(h.infos.length + h.warns.length).toBe(lines);
+        expect(h.warns).toHaveLength(1);
+        expect(control.written).toEqual([]);
+    });
+
+    it('does not keep the process alive', () => {
+        sendVideo();
+
+        expect((connection as unknown as Internals).backlogTimer?.hasRef()).toBe(false);
+    });
+
+    it.each([
+        ['the session is released', () => connection.release()],
+        ['the browser is gone', () => ws.emit('close')],
+    ])('leaves no timer once %s', (_name, end) => {
+        sendVideo();
+        expect(extraTimers()).toBe(1);
+        end();
+
+        expect(vi.getTimerCount()).toBe(0);
+        ws.bufferedAmount = 0;
+        vi.advanceTimersByTime(A_WHILE);
+        expect(control.written).toEqual([]);
+        expect(drainedLines()).toEqual([]);
+    });
+
+    it('is not watched on a socket that is closing, even if packets still arrive', () => {
+        sendVideo();
+        expect(extraTimers()).toBe(1);
+        ws.readyState = ws.CLOSING;
+        vi.advanceTimersByTime(A_WHILE);
+        expect(extraTimers()).toBe(0);
+
+        sendVideo();
+        sendAudio();
+        expect(extraTimers()).toBe(0);
+        expect(control.written).toEqual([]);
+    });
+});
+
+// The same on a real ws socket: its own unsent count, a client that stops reading
+// and reads again, and not one packet from the device in between.
+describe('ScrcpyConnection — a backlog on a real socket', () => {
+    let wss: WebSocketServer | undefined;
+    let client: net.Socket | undefined;
+
+    afterEach(async () => {
+        client?.destroy();
+        for (const c of wss?.clients ?? []) c.terminate();
+        await new Promise<void>((r) => (wss ? wss.close(() => r()) : r()));
+        wss = undefined;
+        client = undefined;
+    });
+
+    it('asks for a keyframe when the browser has caught up and the device sends nothing', async () => {
+        connection.release();
+        vi.useRealTimers();
+        const server = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+        wss = server;
+        await new Promise<void>((r) => server.once('listening', () => r()));
+        const accepted = new Promise<WebSocket>((r) => server.once('connection', r));
+        client = net.connect((server.address() as net.AddressInfo).port, '127.0.0.1');
+        client.on('data', () => {});
+        client.write(
+            'GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+                `Sec-WebSocket-Key: ${crypto.randomBytes(16).toString('base64')}\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+        );
+        const socket = await accepted;
+        client.pause();
+        h.warns.length = 0;
+        openSession(socket);
+
+        // Ends on the event, not a clock: the first shed frame logs the warning.
+        const PACKET_CAP = 4000;
+        for (let i = 0; i < PACKET_CAP && h.warns.length === 0; i++) video.emit('data', wire(64 * 1024));
+        expect(h.warns).toHaveLength(1);
+        expect(control.written).toEqual([]);
+
+        client.resume();
+        await waitFor(() => expect(control.written).toEqual([[17]]));
+        expect(h.infos.filter((line) => line.includes('backlog drained'))).toHaveLength(1);
     });
 });

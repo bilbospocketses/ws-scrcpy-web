@@ -82,6 +82,8 @@ export class ScrcpyConnection extends Mw {
     private stopClosingWatch?: () => void;
     /** Sheds media when the browser falls behind, so the server's buffer is bounded. */
     private readonly congestion = new StreamCongestion();
+    /** Runs only while the browser is behind; see watchBacklog(). */
+    private backlogTimer?: NodeJS.Timeout | undefined;
 
     public static override processRequest(ws: WS, params: RequestParameters): ScrcpyConnection | undefined {
         const { action, url } = params;
@@ -700,6 +702,15 @@ export class ScrcpyConnection extends Mw {
      */
     private static readonly KEYFRAME_RETRY_MS = 2000;
 
+    /**
+     * How often to look at a backlog when no packet does. At the low-water mark
+     * the browser still has 1 MiB to read, about 1 s of default-rate video, and a
+     * healthy device answers a reset in ~190ms, so a quarter of a second adds
+     * little to the wait. It is well under KEYFRAME_RETRY_MS, and four reads of a
+     * counter per second cost nothing.
+     */
+    private static readonly BACKLOG_POLL_MS = 250;
+
     private startForwarding(): void {
         // Video: TCP → channel 0 → WS
         this.videoReader = new FrameReader(this.videoSocket!);
@@ -756,15 +767,45 @@ export class ScrcpyConnection extends Mw {
     }
 
     /**
-     * Act on the gate's answer for one packet, and say whether to send it. Video
-     * and audio both come through here: a backlog starts and ends once for the
-     * session, on whichever packet meets it first, so either can carry the log
-     * line and the keyframe request.
+     * Act on the gate's answer, and say whether to send the packet it was for.
+     * Video, audio and the backlog timer all come through here: a backlog starts
+     * and ends once for the session, on whichever meets it first, so any of them
+     * can carry the log line and the keyframe request.
      */
     private passesCongestion(decision: CongestionDecision): boolean {
         for (const event of decision.events) this.logCongestion(event);
         if (decision.requestKeyframe) this.requestKeyframeAfterBacklog();
+        this.watchBacklog();
         return decision.send;
+    }
+
+    /**
+     * Keep one timer on the backlog for as long as there is one. With a still
+     * screen and no sound the device sends no packet to notice that the browser
+     * has caught up, and the page would keep the picture from before the shed
+     * frames. A socket that has left OPEN carries no more video, so it is not
+     * watched.
+     */
+    private watchBacklog(): void {
+        const behind = this.congestion.state === 'congested' && this.ws.readyState === this.ws.OPEN;
+        if (!behind) {
+            this.stopBacklogTimer();
+            return;
+        }
+        if (this.backlogTimer) return;
+        this.backlogTimer = setInterval(() => {
+            if (this.ws.readyState !== this.ws.OPEN) {
+                this.stopBacklogTimer();
+                return;
+            }
+            this.passesCongestion(this.congestion.check(this.ws.bufferedAmount));
+        }, ScrcpyConnection.BACKLOG_POLL_MS);
+        this.backlogTimer.unref?.();
+    }
+
+    private stopBacklogTimer(): void {
+        clearInterval(this.backlogTimer);
+        this.backlogTimer = undefined;
     }
 
     /**
@@ -893,6 +934,7 @@ export class ScrcpyConnection extends Mw {
             clearTimeout(this.keyframeTimer);
             this.keyframeTimer = undefined;
         }
+        this.stopBacklogTimer();
         log.info(`${this.serial}: ${this.diagnostics.summary()}`);
         log.info(`${this.serial}: ${this.diagnostics.audioSummary()}`);
 
