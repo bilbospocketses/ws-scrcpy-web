@@ -404,9 +404,7 @@ export class StreamClientScrcpy
         // every remaining use site is optional-chained, and a live reference
         // is what let a user-initiated stop reach AudioPlayer.stop() twice.
         this.audioPlayer = undefined;
-        this.uhidKeyboard?.detach();
-        this.uhidMouse?.detach();
-        this.uhidManager?.stop();
+        this.detachUhid();
         // Don't destroy touch handler during refresh — refreshStream manages it,
         // and a refresh is not the end of the session, so report nothing.
         if (this.isRefreshing) return;
@@ -488,6 +486,11 @@ export class StreamClientScrcpy
             this.setHandleKeyboardEvents(false);
             document.removeEventListener('click', resumeAudio);
             document.removeEventListener('keydown', resumeAudio);
+            // Before the socket closes, so the release of any held key and the
+            // removal of the virtual devices still reach the phone. Waiting for
+            // the close event would also leave the page's keyboard taken until
+            // then, or for good if there is no socket yet.
+            this.detachUhid();
             this.demuxer?.close();
             this.audioPlayer?.stop();
             this.audioPlayer = undefined;
@@ -598,7 +601,7 @@ export class StreamClientScrcpy
     /** Open the "send text" dialog, unless there is no connection to send on. */
     public openSendText(): void {
         if (this.sendTextModal) return;
-        if (!this.demuxer || this.isDisconnected) {
+        if (!this.demuxer || this.isDisconnected || this.isStopping) {
             console.warn(TAG, 'not connected, so there is nowhere to send text');
             return;
         }
@@ -764,18 +767,26 @@ export class StreamClientScrcpy
             // Disable existing keyboard handler
             KeyInputHandler.removeEventListener(this);
         } else {
-            this.uhidKeyboard?.detach();
-            this.uhidMouse?.detach();
-            this.uhidManager?.stop();
-            this.uhidKeyboard = undefined;
-            this.uhidMouse = undefined;
-            this.uhidManager = undefined;
+            this.detachUhid();
 
             // Re-enable touch handler
             if (this.player) {
                 this.setTouchListeners(this.player);
             }
         }
+    }
+
+    /**
+     * Give the keyboard and mouse back to the page and remove the virtual
+     * devices from the phone. Does nothing when UHID input is off.
+     */
+    private detachUhid(): void {
+        this.uhidKeyboard?.detach();
+        this.uhidMouse?.detach();
+        this.uhidManager?.stop();
+        this.uhidKeyboard = undefined;
+        this.uhidMouse = undefined;
+        this.uhidManager = undefined;
     }
 
     public onKeyEvent(event: KeyCodeControlMessage): void {

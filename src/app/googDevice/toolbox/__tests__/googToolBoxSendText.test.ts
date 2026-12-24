@@ -10,7 +10,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
  */
 
 const h = vi.hoisted(() => ({
-    demuxers: [] as Array<{ sent: unknown[]; fireClose(code: number, reason?: string): void }>,
+    demuxers: [] as Array<{
+        sent: unknown[];
+        sentBeforeClose?: number;
+        fireClose(code: number, reason?: string): void;
+    }>,
+    /** Answers whether the browser can decode a codec; startStream waits for it before it connects. */
+    probe: async (): Promise<boolean> => true,
 }));
 
 // SVG imports need a bundler; the button title is what we query.
@@ -39,7 +45,11 @@ vi.mock('../../../ScrcpyDemuxer', () => {
         sendControl(message: unknown): void {
             this.sent.push(message);
         }
-        close(): void {}
+        /** How much had been sent when the socket was closed; nothing later would arrive. */
+        public sentBeforeClose?: number;
+        close(): void {
+            this.sentBeforeClose ??= this.sent.length;
+        }
         /** What the browser's `ws.onclose` would deliver. */
         fireClose(code: number, reason = ''): void {
             this.disconnectCb?.({ code, reason } as CloseEvent);
@@ -57,7 +67,7 @@ vi.mock('../../../interactionHandler/FeaturedInteractionHandler', () => ({
 
 vi.mock('../../../player/webCodecsConfig', async (importOriginal) => ({
     ...(await importOriginal<typeof import('../../../player/webCodecsConfig')>()),
-    probeDecodeSupport: async () => true,
+    probeDecodeSupport: () => h.probe(),
 }));
 
 import { waitFor } from '../../../../testSupport/waitFor';
@@ -66,16 +76,21 @@ import { settingsService } from '../../../client/SettingsService';
 import type { ControlMessage } from '../../../controlMessage/ControlMessage';
 import { KeyCodeControlMessage } from '../../../controlMessage/KeyCodeControlMessage';
 import { TextControlMessage } from '../../../controlMessage/TextControlMessage';
+import { UhidCreateMessage } from '../../../controlMessage/UhidCreateMessage';
+import { UhidDestroyMessage } from '../../../controlMessage/UhidDestroyMessage';
+import { UhidInputMessage } from '../../../controlMessage/UhidInputMessage';
 import type { BasePlayer } from '../../../player/BasePlayer';
 import VideoSettings from '../../../VideoSettings';
 import KeyEvent from '../../android/KeyEvent';
 import { StreamClientScrcpy } from '../../client/StreamClientScrcpy';
 import { KeyToCodeMap } from '../../KeyToCodeMap';
+import { UhidKeyboardHandler } from '../../UhidKeyboardHandler';
 
 const TITLE = 'send text as key presses';
 
 beforeEach(() => {
     h.demuxers.length = 0;
+    h.probe = async () => true;
     vi.spyOn(settingsService, 'hydrateDevice').mockResolvedValue();
     // As a browser does: opening moves focus into the dialog, closing gives it back.
     let previous: Element | null = null;
@@ -98,8 +113,8 @@ afterEach(() => {
 
 const running: Array<() => void> = [];
 
-async function build() {
-    const index = h.demuxers.length;
+/** Starts a stream and waits for its toolbar, which is there before the socket is. */
+async function begin() {
     const videoSettings = new VideoSettings({ bitrate: 8000000, maxFps: 30, iFrameInterval: 2, bounds: null });
     const touchable = document.createElement('canvas');
     const player = {
@@ -126,16 +141,19 @@ async function build() {
         undefined,
         'phone',
     );
-    // The fake socket never reports its close, which is what detaches a real UHID keyboard.
-    running.push(() => {
-        instance.toggleUhid(false);
-        stop();
-    });
+    running.push(stop);
+    await waitFor(() => expect(container.querySelector('.control-buttons-list')).toBeTruthy());
+    const holder = container.querySelector<HTMLElement>('.control-buttons-list')!;
+    return { client: instance, holder, stop };
+}
+
+async function build() {
+    const index = h.demuxers.length;
+    const stream = await begin();
     // startStream is async; the socket exists, and the keyboard is captured, once it settles.
     await waitFor(() => expect(h.demuxers.length).toBe(index + 1));
-    const holder = container.querySelector<HTMLElement>('.control-buttons-list')!;
     const socket = h.demuxers[index]!;
-    return { client: instance, holder, stop, socket, sent: socket.sent as ControlMessage[] };
+    return { ...stream, socket, sent: socket.sent as ControlMessage[] };
 }
 
 function sendTextButton(holder: HTMLElement): HTMLButtonElement {
@@ -431,7 +449,9 @@ describe('a key held down while the dialog opens is released on the phone', () =
         it('but not once its UHID keyboard is detached', async () => {
             const { owner, other } = await startTwo();
             key('keydown', document.body, 'KeyA');
+            const attached = UhidKeyboardHandler.attachedCount;
             other.client.toggleUhid(false);
+            expect(UhidKeyboardHandler.attachedCount).toBe(attached - 1);
             other.sent.length = 0;
 
             const { textarea } = openDialog(owner.holder);
@@ -512,6 +532,14 @@ describe('the dialog lives no longer than its stream', () => {
         expect(findDialog()).toBeNull();
     });
 
+    it('does not open once the stream is stopping, before the socket reports its close', async () => {
+        const { client, stop } = await build();
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        stop();
+        client.openSendText();
+        expect(findDialog()).toBeNull();
+    });
+
     it.each([1000, 1006, 4005])('closes when the stream disconnects (code %i), and sends nothing', async (code) => {
         const { holder, socket, sent } = await build();
         const { textarea, send } = openDialog(holder);
@@ -549,6 +577,94 @@ describe('the dialog lives no longer than its stream', () => {
         expect(findDialog()).toBeTruthy();
         send.click();
         expect(texts(h.demuxers[1]!.sent as ControlMessage[])).toEqual(['still here']);
+    });
+});
+
+describe('UHID input ends with its stream', () => {
+    /** The UHID checkbox, clicked as a user clicks it. */
+    function uhidBox(holder: HTMLElement): HTMLInputElement {
+        const label = holder.querySelector<HTMLLabelElement>('label[title^="UHID"]')!;
+        return Array.from(holder.querySelectorAll('input')).find((input) => input.id === label.htmlFor)!;
+    }
+
+    /** Presses a key on the page; true if a stream took it from the browser. */
+    function isKeyTaken(): boolean {
+        const down = key('keydown', document.body, 'KeyA');
+        key('keyup', document.body, 'KeyA');
+        return down.defaultPrevented;
+    }
+
+    const keyReports = (messages: ControlMessage[]) => messages.filter((m) => m instanceof UhidInputMessage).length;
+
+    it('at once when it is stopped, while the socket can still carry the release', async () => {
+        const { holder, stop, socket, sent } = await build();
+        uhidBox(holder).click();
+        expect(UhidKeyboardHandler.attachedCount).toBe(1);
+        key('keydown', document.body, 'KeyA');
+        sent.length = 0;
+
+        stop();
+
+        // The socket has not reported its close.
+        expect(UhidKeyboardHandler.attachedCount).toBe(0);
+        expect(sent.map((m) => m.constructor)).toEqual([UhidInputMessage, UhidDestroyMessage, UhidDestroyMessage]);
+        expect(Array.from(sent[0]!.toUint8Array().slice(5)), 'every key up').toEqual([0, 0, 0, 0, 0, 0, 0, 0]);
+        expect(socket.sentBeforeClose, 'all of it before the socket was closed').toBe(3);
+        expect(isKeyTaken(), 'the page has its keyboard back').toBe(false);
+
+        socket.fireClose(1000);
+        expect(sent, 'the close event has nothing left to send').toHaveLength(3);
+    });
+
+    it('when it is stopped before it has a socket', async () => {
+        // The codec probe is still out. One that fails leaves the stream in the same state for good.
+        h.probe = () => new Promise(() => undefined);
+        const { holder, stop } = await begin();
+        uhidBox(holder).click();
+        expect(isKeyTaken(), 'control: the stream has the keyboard').toBe(true);
+
+        stop();
+
+        expect(h.demuxers).toHaveLength(0);
+        expect(UhidKeyboardHandler.attachedCount).toBe(0);
+        expect(isKeyTaken()).toBe(false);
+    });
+
+    it('when its connection is lost', async () => {
+        const { holder, socket } = await build();
+        uhidBox(holder).click();
+        socket.fireClose(1006);
+        expect(UhidKeyboardHandler.attachedCount).toBe(0);
+        expect(isKeyTaken()).toBe(false);
+    });
+
+    it('but not on a refresh, which keeps it on and its box ticked', async () => {
+        const { client, holder, socket } = await build();
+        uhidBox(holder).click();
+
+        client.refreshStream();
+        socket.fireClose(1000);
+
+        expect(uhidBox(holder).checked).toBe(true);
+        expect(isKeyTaken()).toBe(true);
+        expect(keyReports(h.demuxers[1]!.sent as ControlMessage[])).toBe(2);
+    });
+
+    it('and after a lost connection and a refresh, unticking and ticking the box turns it on again', async () => {
+        const { client, holder, socket } = await build();
+        uhidBox(holder).click();
+        socket.fireClose(1006);
+        client.refreshStream();
+        expect(uhidBox(holder).checked).toBe(true);
+        expect(isKeyTaken()).toBe(false);
+
+        uhidBox(holder).click();
+        uhidBox(holder).click();
+
+        const sent = h.demuxers[1]!.sent as ControlMessage[];
+        expect(sent.map((m) => m.constructor)).toEqual([UhidCreateMessage, UhidCreateMessage]);
+        expect(isKeyTaken()).toBe(true);
+        expect(keyReports(sent)).toBe(2);
     });
 });
 

@@ -8,6 +8,14 @@ export class UhidKeyboardHandler {
     private static readonly attached = new Set<UhidKeyboardHandler>();
 
     /**
+     * How many handlers are attached. A handler left behind by its stream sends
+     * nothing, so nothing else shows that it was never let go.
+     */
+    static get attachedCount(): number {
+        return UhidKeyboardHandler.attached.size;
+    }
+
+    /**
      * Release every key any stream's device has down, for when the page is about
      * to take the keyboard and the real releases will not get here. Returns
      * those keys by `KeyboardEvent.code`, each once: the user may still be

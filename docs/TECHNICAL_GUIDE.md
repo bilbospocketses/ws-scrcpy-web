@@ -463,7 +463,7 @@ UHID (User-space HID) creates virtual USB devices on the Android device via scrc
 
 **UhidManager** orchestrates the lifecycle:
 - On enable: sends `UhidCreateMessage` for keyboard (ID=1) and mouse (ID=2)
-- On disable: sends `UhidDestroyMessage` for both
+- On disable, and when the stream stops (before its socket is closed): sends `UhidDestroyMessage` for both
 - When active, disables the regular touch handler and keyboard handler
 
 **UhidKeyboardHandler:**
