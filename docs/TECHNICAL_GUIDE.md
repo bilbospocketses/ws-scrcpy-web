@@ -4053,7 +4053,34 @@ cross-algorithm mismatch (an RSA cert paired with an EC key, or the reverse), wh
 bind a listener that accepts a TLS connection and then fails every handshake. Any failure here
 degrades to HTTP-only, logged, never a crash.
 
-### 28.7 Key Files
+### 28.7 TLS 1.3 only
+
+Every HTTPS listener the app makes accepts TLS 1.3 and nothing older. `HttpServer.start()` holds the
+one `https.createServer` call in the app, and it passes each secure entry's options through
+`tls13OnlyOptions` (`src/server/tls/tls13Only.ts`), which sets `minVersion` and `maxVersion` to
+`TLSv1.3`. That covers the generated Local HTTPS entry and a hand-written `server[]` entry alike. A
+client that knows only TLS 1.2 is refused during the handshake with a `protocol_version` alert; the
+browser shows its own connection error, and the server logs nothing. Any other client of this port,
+`curl` included, has to speak TLS 1.3 too. The plain-HTTP listener is unchanged, and a reverse proxy in
+front of the app has its own TLS settings.
+
+Four options of a `server[]` entry can ask for an older version. None is honored, and none stops the
+boot:
+
+| Option | What it would do if passed on | What happens |
+|---|---|---|
+| `minVersion` below `TLSv1.3` | bring TLS 1.2 back | ignored |
+| `maxVersion` below `TLSv1.3` | leave a listener that refuses every client | ignored |
+| `secureProtocol` | make `https.createServer` throw, which ends the boot | ignored |
+| `secureOptions` with `SSL_OP_NO_TLSv1_3` | leave a listener that refuses every client | that bit is cleared, the others are kept |
+
+The log then has one WARN for the entry: `HTTPS listener on port 443 accepts TLS 1.3 only. Ignored from
+its config.json entry: minVersion "TLSv1.2".` An entry that already says `TLSv1.3` logs nothing. The
+entry's other options are passed on as they are. TLS 1.2 suite names in `ciphers` have no effect on a
+TLS 1.3 connection, which keeps its default suites; a `sigalgs` or `ecdhCurve` that names nothing TLS 1.3
+can use still leaves a listener that refuses every client.
+
+### 28.8 Key Files
 
 | File | Purpose |
 |---|---|
@@ -4061,6 +4088,7 @@ degrades to HTTP-only, logged, never a crash.
 | `src/server/tls/certPaths.ts` | `resolveCertPaths` — POSIX vs. per-user-Windows CAROOT/leaf placement, the containment guard |
 | `src/server/tls/createCertService.ts` | The composition root: binds `CertServiceDeps` to real `fs`/`child_process`; memoized `getCertService()`; `ensureMkcertInstalled()`, the server-side backstop that installs a missing mkcert before a generate (the UI installs it from the Dependencies tab since 0.5.1) |
 | `src/server/tls/httpExposure.ts` | `HttpExposure`, `HTTP_EXPOSURE_KEY`, the pure `decideHttpRequest` decision function |
+| `src/server/tls/tls13Only.ts` | `tls13OnlyOptions` — a listener's options with the version held to TLS 1.3, and the entry's options it ignored (§28.7) |
 | `src/server/api/TlsApi.ts` | The `/api/tls/*` routes: reads admin-gated, writes operator-gated (item 153), and every route refused with 409 in a container, reads included (§26.5); CA-root rate limiting; the hostname-only `allowedHosts` auto-add (issue #691); `buildHttpsListenerField`'s `httpsListener` contract on `/state` and `/generate`, including the stale-leaf `restart-required` case |
 | `src/server/network/candidateLanIps.ts` | RFC1918 LAN-IP candidates for the subject picker, excluding CGNAT (`100.64.0.0/10`) and link-local |
 | `src/server/services/HttpServer.ts` | Exposure enforcement on the plain-HTTP listener, the listen-error handler, `getHttpsListenerStatus`, the bound leaf's `leafFingerprint` capture |

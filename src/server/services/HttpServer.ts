@@ -17,6 +17,7 @@ import { hostnameOf, isHostAllowed } from '../security/originGuard';
 import { evaluateHttpRequest } from '../security/requestGate';
 import type { HttpExposure } from '../tls/httpExposure';
 import { decideHttpRequest, HTTP_EXPOSURE_KEY } from '../tls/httpExposure';
+import { tls13OnlyOptions } from '../tls/tls13Only';
 import { Utils } from '../Utils';
 import type { Service } from './Service';
 
@@ -642,7 +643,16 @@ export class HttpServer extends TypedEmitter<HttpServerEvents> implements Servic
                     throw Error('Must provide option for secure server configuration');
                 }
                 const requestHandler = this.createRequestHandler(this.mainHandler, true);
-                server = https.createServer(serverItem.options, requestHandler);
+                // The one place the app makes an HTTPS listener, so the one
+                // place that has to hold it to TLS 1.3.
+                const { options, ignored } = tls13OnlyOptions(serverItem.options);
+                if (ignored.length > 0) {
+                    Logger.for('HttpServer').warn(
+                        `HTTPS listener on port ${port} accepts TLS 1.3 only. ` +
+                            `Ignored from its config.json entry: ${ignored.join(', ')}.`,
+                    );
+                }
+                server = https.createServer(options, requestHandler);
                 proto = 'https';
             } else {
                 const options = serverItem.options ? { ...serverItem.options } : {};
