@@ -120,12 +120,7 @@ export interface ServiceActionSuccess {
  * - `unknown`: catch-all for legacy / uncategorized failure paths.
  */
 export type ServiceFailureReason =
-    | 'unsupported'
-    | 'uac-declined'
-    | 'handoff-no-target'
-    | 'servy-failure'
-    | 'service-start-failed'
-    | 'unknown';
+    'unsupported' | 'uac-declined' | 'handoff-no-target' | 'servy-failure' | 'service-start-failed' | 'unknown';
 
 /** Failure response shape for /api/service/install and /api/service/uninstall. */
 export interface ServiceActionFailure {

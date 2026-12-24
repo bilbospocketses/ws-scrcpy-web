@@ -4,8 +4,7 @@ import { blindVerify, verifyPassword } from './password';
 import { SessionStore } from './session';
 
 export type LoginResult =
-    | { ok: true; token: string; userId: number }
-    | { ok: false; reason: 'invalid' | 'disabled' | 'locked' };
+    { ok: true; token: string; userId: number } | { ok: false; reason: 'invalid' | 'disabled' | 'locked' };
 
 export function login(db: Db, username: string, password: string, now: number): LoginResult {
     const user = db.users.getByUsername(username);

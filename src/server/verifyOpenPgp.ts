@@ -190,10 +190,7 @@ async function madeAt(checks: readonly { signature: OpenPgp.SignaturePacket; che
  *   - `none`     nothing verifies at all.
  */
 type Judged<T> =
-    | { how: 'then'; at: Date; value: T }
-    | { how: 'renewed'; at: Date; value: T }
-    | { how: 'expired' }
-    | { how: 'none' };
+    { how: 'then'; at: Date; value: T } | { how: 'renewed'; at: Date; value: T } | { how: 'expired' } | { how: 'none' };
 
 async function judgedAtSigning<T>(
     created: Date,

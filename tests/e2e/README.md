@@ -18,6 +18,7 @@ npx playwright test --ui    # pick through it interactively
 the pure functions. These specs exist for the layer underneath that: a real server
 process, real sockets, and the config file it actually writes. Two failures that a
 unit test cannot see, and that this suite would:
+
 - `securityHeaders()` once applied only to the static handler, so the login page and
   its 401 shipped with no framing headers at all. The function was fine; the wiring
   was not.
@@ -151,6 +152,7 @@ other's prompts and race each other's writes.
 serial group. 18.2 secures the admin account and turns login on, every row until
 18.11 runs against a locked server, and 18.11 returns it to open mode. Four facts
 follow from that, and the config relies on all of them:
+
 1. **The database is wiped before `webServer` starts.** `wipeE2EDatabase()` runs
    in the same runner-only block that seeds `config.json`. Securing the admin
    account renames user 1 and gives it a password hash, and nothing in the API
@@ -295,7 +297,6 @@ environment, and carry `@docker-host` beside `@docker`. When qa-harness owns the
 config filters that tag out. A partition by tag, the same mechanism that keeps `@docker` out
 of the fast tier — not a skip. Before this, every harness run reported the first two as
 `spawnSync docker ENOENT`, a failure naming nothing near its cause.
-
 
 Three `@docker` stacks exist beside the main one, from `tests/docker/`
 (`support/dockerStack.ts`):

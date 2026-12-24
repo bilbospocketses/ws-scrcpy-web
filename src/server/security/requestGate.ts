@@ -8,8 +8,7 @@ import {
 import { isHostAllowed, isRequestAllowed, requiresOriginCheck } from './originGuard';
 
 export type HttpGateDecision =
-    | { allowed: true; setCookie?: string }
-    | { allowed: false; status: number; reason: string };
+    { allowed: true; setCookie?: string } | { allowed: false; status: number; reason: string };
 
 export interface WsGateDecision {
     allowed: boolean;

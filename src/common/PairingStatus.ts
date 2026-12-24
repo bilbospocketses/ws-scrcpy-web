@@ -22,13 +22,7 @@
  *   pairing handshake is running each remaining step has its own timeout.
  */
 export type PairingState =
-    | 'awaiting-scan'
-    | 'pairing'
-    | 'connecting'
-    | 'paired'
-    | 'paired-not-connected'
-    | 'failed'
-    | 'expired';
+    'awaiting-scan' | 'pairing' | 'connecting' | 'paired' | 'paired-not-connected' | 'failed' | 'expired';
 
 /**
  * The public, pollable view of a pairing session.

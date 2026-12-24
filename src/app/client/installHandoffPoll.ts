@@ -47,10 +47,7 @@ export const INSTALL_HANDOFF_TIMEOUT_MESSAGE =
  * "port discovery timed out" failure (beta.47).
  */
 export type PollOutcome =
-    | { kind: 'keep-polling' }
-    | { kind: 'navigate'; port: number }
-    | { kind: 'reconnect' }
-    | { kind: 'timeout' };
+    { kind: 'keep-polling' } | { kind: 'navigate'; port: number } | { kind: 'reconnect' } | { kind: 'timeout' };
 
 export function classifyInstallPoll(args: {
     reachable: boolean;

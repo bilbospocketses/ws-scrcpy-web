@@ -91,10 +91,7 @@ export function resolveCertPaths(opts: CertPathOpts): CertPaths {
 }
 
 export type TlsHomeMigration =
-    | { outcome: 'none' }
-    | { outcome: 'moved' }
-    | { outcome: 'kept-both' }
-    | { outcome: 'failed'; detail: string };
+    { outcome: 'none' } | { outcome: 'moved' } | { outcome: 'kept-both' } | { outcome: 'failed'; detail: string };
 
 /**
  * One-time move of a Windows TLS home from its pre-2026-09-27 location inside

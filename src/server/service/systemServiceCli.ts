@@ -393,9 +393,7 @@ export async function systemServiceStatus(
 // ---------------------------------------------------------------------------
 
 export type ParsedSystemServiceArgs =
-    | { op: 'install'; port: number | undefined }
-    | { op: 'uninstall'; keepState: boolean }
-    | { op: 'status' };
+    { op: 'install'; port: number | undefined } | { op: 'uninstall'; keepState: boolean } | { op: 'status' };
 
 export function parseSystemServiceArgs(argv: string[]): ParsedSystemServiceArgs | null {
     if (argv.includes('--install-system-service')) {
