@@ -479,7 +479,7 @@ UHID (User-space HID) creates virtual USB devices on the Android device via scrc
 - Uses Pointer Lock API (`canvas.requestPointerLock()`) for relative mouse movement
 - Maps `event.movementX/Y` to signed 8-bit deltas (clamped to -127..127)
 - Sends 4-byte mouse reports: `[buttons, dx, dy, wheel]`
-- Button state tracked as bitmask: bit 0 = left, bit 1 = right, bit 2 = middle
+- Button state tracked as bitmask: bit 0 = left, bit 1 = right, bit 2 = middle, bit 3 = back, bit 4 = forward, the five the descriptor declares; any further button is ignored. `MouseEvent.button` counts middle before right, so `buttonBit()` (`src/app/mouseButtons.ts`) translates
 - On pointer lock release, sends a zero report to release all buttons
 
 **HID Descriptors** (in `UhidCreateMessage.ts`):

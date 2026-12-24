@@ -1,7 +1,9 @@
 // src/app/googDevice/UhidMouseHandler.ts
+import { buttonBit } from '../mouseButtons';
 import type { UhidManager } from './UhidManager';
 
 export class UhidMouseHandler {
+    /** The buttons byte of the report: the buttons the device has down. */
     private buttonState = 0;
     private readonly canvas: HTMLElement;
 
@@ -72,12 +74,17 @@ export class UhidMouseHandler {
     }
 
     private onMouseDown(event: MouseEvent): void {
-        this.buttonState |= 1 << event.button;
+        const bit = buttonBit(event.button);
+        // More buttons than the report descriptor declares (UhidCreateMessage).
+        if (bit === 0) return;
+        this.buttonState |= bit;
         this.manager.sendMouseReport(this.buttonState, 0, 0, 0);
     }
 
     private onMouseUp(event: MouseEvent): void {
-        this.buttonState &= ~(1 << event.button);
+        const bit = buttonBit(event.button);
+        if (bit === 0) return;
+        this.buttonState &= ~bit;
         this.manager.sendMouseReport(this.buttonState, 0, 0, 0);
     }
 
