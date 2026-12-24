@@ -616,6 +616,154 @@ describe('a key held down while the dialog opens is released on the phone', () =
             expect(stop).not.toThrow();
         });
     });
+
+    describe('and when the window loses the focus', () => {
+        const blur = () => window.dispatchEvent(new Event('blur'));
+        const hide = () => {
+            const hidden = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+            document.dispatchEvent(new Event('visibilitychange'));
+            hidden.mockRestore();
+        };
+
+        describe.each(['captured keyboard', 'UHID keyboard'])('%s', (mode) => {
+            /** The release of these keys: an up message each, or one report with nothing in it. */
+            const released = (...codes: string[]) =>
+                mode === 'UHID keyboard'
+                    ? [EMPTY_REPORT]
+                    : codes.map((code) => `up ${KeyToCodeMap.get(code) as number}`);
+
+            it.each([
+                ['blur', blur],
+                ['a hidden page', hide],
+                ['both', () => [hide(), blur()]],
+            ])('once, on %s, and nothing stale after the return', async (_name, leave) => {
+                const { sent } = await startIn(mode);
+                key('keydown', document.body, 'ShiftLeft');
+                key('keydown', document.body, 'KeyA');
+                sent.length = 0;
+
+                leave();
+                expect(events(sent)).toEqual(released('ShiftLeft', 'KeyA'));
+
+                // Back, with shift let go elsewhere and A still down.
+                sent.length = 0;
+                window.dispatchEvent(new Event('focus'));
+                key('keydown', document.body, 'KeyA', { repeat: true });
+                key('keyup', document.body, 'KeyA');
+                expect(sent).toEqual([]);
+
+                // A new press works at once, and without shift.
+                key('keydown', document.body, 'KeyA');
+                key('keyup', document.body, 'KeyA');
+                expect(events(sent)).toEqual(
+                    mode === 'UHID keyboard'
+                        ? ['report 0,0,4,0,0,0,0,0', EMPTY_REPORT]
+                        : [`down ${KeyToCodeMap.get('KeyA') as number}`, ...released('KeyA')],
+                );
+            });
+
+            it('with AltGr down, which Windows reports as two keys', async () => {
+                const { sent } = await startIn(mode);
+                const altGr = ['ControlLeft', 'AltRight'];
+                for (const code of altGr) key('keydown', document.body, code);
+                expect(sent, 'control').toHaveLength(2);
+                sent.length = 0;
+
+                blur();
+                expect(events(sent)).toEqual(released(...altGr));
+
+                sent.length = 0;
+                for (const code of altGr) key('keyup', document.body, code);
+                expect(sent).toEqual([]);
+                for (const code of altGr) key('keydown', document.body, code);
+                for (const code of altGr) key('keyup', document.body, code);
+                expect(sent).toHaveLength(4);
+                expect(events(sent).at(-1)).toBe(released('AltRight')[0]);
+            });
+
+            it('on every stream that listens, and not on one that no longer does', async () => {
+                const first = await startIn(mode);
+                const second = await startIn(mode);
+                const gone = await startIn(mode);
+                key('keydown', document.body, 'ShiftLeft');
+                if (mode === 'UHID keyboard') gone.client.toggleUhid(false);
+                else gone.client.setHandleKeyboardEvents(false);
+                for (const { sent } of [first, second, gone]) sent.length = 0;
+
+                blur();
+
+                expect(events(first.sent)).toEqual(released('ShiftLeft'));
+                expect(events(second.sent)).toEqual(released('ShiftLeft'));
+                expect(gone.sent).toEqual([]);
+            });
+
+            it('and nothing is sent when no key is held', async () => {
+                const { sent } = await startIn(mode);
+                blur();
+                hide();
+                key('keydown', document.body, 'KeyA');
+                key('keyup', document.body, 'KeyA');
+                sent.length = 0;
+                blur();
+                hide();
+                expect(sent).toEqual([]);
+            });
+
+            it('and nothing when the page only becomes visible', async () => {
+                const { sent } = await startIn(mode);
+                key('keydown', document.body, 'KeyA');
+                sent.length = 0;
+                document.dispatchEvent(new Event('visibilitychange'));
+                expect(sent).toEqual([]);
+            });
+
+            it('and nothing more with the send text dialog open, which already released them', async () => {
+                const { holder, sent } = await startIn(mode);
+                key('keydown', document.body, 'KeyA');
+                sent.length = 0;
+                const { dialog, textarea } = openDialog(holder);
+                expect(events(sent)).toEqual(released('KeyA'));
+
+                key('keydown', textarea, 'KeyB');
+                blur();
+                hide();
+                dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
+                key('keyup', focused(), 'KeyB');
+                key('keyup', focused(), 'KeyA');
+                expect(events(sent)).toEqual(released('KeyA'));
+            });
+
+            it('leaves no listener behind once the last stream has stopped', async () => {
+                const active = new Set<unknown>();
+                for (const [target, type] of [
+                    [window, 'blur'],
+                    [document, 'visibilitychange'],
+                ] as const) {
+                    const { addEventListener, removeEventListener } = target;
+                    vi.spyOn(target, 'addEventListener').mockImplementation((name: string, listener, options) => {
+                        if (name === type) active.add(listener);
+                        addEventListener.call(target, name, listener as EventListener, options);
+                    });
+                    vi.spyOn(target, 'removeEventListener').mockImplementation((name: string, listener, options) => {
+                        if (name === type) active.delete(listener);
+                        removeEventListener.call(target, name, listener as EventListener, options);
+                    });
+                }
+                const first = await startIn(mode);
+                const second = await startIn(mode);
+                expect(active.size, 'control: they are there while the streams run').toBeGreaterThan(0);
+
+                first.stop();
+                key('keydown', document.body, 'KeyA');
+                second.sent.length = 0;
+                blur();
+                expect(events(second.sent), 'the other stream keeps its own').toEqual(released('KeyA'));
+
+                second.stop();
+                expect(active.size).toBe(0);
+            });
+        });
+    });
 });
 
 describe('text is sent only while the device takes it', () => {

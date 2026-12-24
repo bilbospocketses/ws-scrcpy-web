@@ -70,13 +70,24 @@ export class KeyInputHandler {
         for (const [listener] of receivers) listener.onKeyEvent(controlMessage);
         event.preventDefault();
     };
+    /** The window or the page is left with keys down: another window gets their releases. */
+    private static readonly onBlur = (): void => {
+        KeyInputHandler.releaseAll();
+    };
+    private static readonly onVisibilityChange = (): void => {
+        if (document.visibilityState === 'hidden') KeyInputHandler.releaseAll();
+    };
     private static attachListeners(): void {
         document.body.addEventListener('keydown', this.handler);
         document.body.addEventListener('keyup', this.handler);
+        window.addEventListener('blur', this.onBlur);
+        document.addEventListener('visibilitychange', this.onVisibilityChange);
     }
     private static detachListeners(): void {
         document.body.removeEventListener('keydown', this.handler);
         document.body.removeEventListener('keyup', this.handler);
+        window.removeEventListener('blur', this.onBlur);
+        document.removeEventListener('visibilitychange', this.onVisibilityChange);
         // Their releases are no longer seen, so what is left here would be stale.
         this.repeatCounter.clear();
     }

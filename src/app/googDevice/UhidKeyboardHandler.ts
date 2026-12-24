@@ -24,9 +24,8 @@ export class UhidKeyboardHandler {
     static releaseAll(): string[] {
         const held = new Set<string>();
         for (const handler of UhidKeyboardHandler.attached) {
-            if (handler.heldCodes.size === 0) continue;
             for (const code of handler.heldCodes) held.add(code);
-            handler.sendEmptyReport();
+            handler.releaseHeld();
         }
         return [...held];
     }
@@ -39,19 +38,34 @@ export class UhidKeyboardHandler {
     constructor(private readonly manager: UhidManager) {
         this.onKeyDown = this.onKeyDown.bind(this);
         this.onKeyUp = this.onKeyUp.bind(this);
+        this.releaseHeld = this.releaseHeld.bind(this);
+        this.onVisibilityChange = this.onVisibilityChange.bind(this);
     }
 
     attach(): void {
         document.addEventListener('keydown', this.onKeyDown);
         document.addEventListener('keyup', this.onKeyUp);
+        // The window or the page is left with keys down: another window gets their releases.
+        window.addEventListener('blur', this.releaseHeld);
+        document.addEventListener('visibilitychange', this.onVisibilityChange);
         UhidKeyboardHandler.attached.add(this);
     }
 
     detach(): void {
         document.removeEventListener('keydown', this.onKeyDown);
         document.removeEventListener('keyup', this.onKeyUp);
+        window.removeEventListener('blur', this.releaseHeld);
+        document.removeEventListener('visibilitychange', this.onVisibilityChange);
         UhidKeyboardHandler.attached.delete(this);
         this.sendEmptyReport();
+    }
+
+    private releaseHeld(): void {
+        if (this.heldCodes.size > 0) this.sendEmptyReport();
+    }
+
+    private onVisibilityChange(): void {
+        if (document.visibilityState === 'hidden') this.releaseHeld();
     }
 
     private sendEmptyReport(): void {

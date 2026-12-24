@@ -473,6 +473,7 @@ UHID (User-space HID) creates virtual USB devices on the Android device via scrc
 - Sends 8-byte keyboard reports: `[modifier, reserved, key1, key2, key3, key4, key5, key6]`
 - Maximum 6 simultaneous keys (USB HID boot protocol limit)
 - On detach, sends an empty report to release all keys
+- When the window loses the focus or the page is hidden, sends one if a key is held: the release will go to another window. `KeyInputHandler` does the same with an up message per key. That covers the focus moving into an iframe of the page and, for `embed.html`, out to its host page. Back on the page, a repeat or a release of such a key is ignored until it is pressed again
 
 **UhidMouseHandler:**
 - Uses Pointer Lock API (`canvas.requestPointerLock()`) for relative mouse movement
