@@ -233,11 +233,17 @@ describe('StreamCongestion (real ws socket)', () => {
         // packet cap instead and the assertions below fail on what it buffered.
         const SHED_ENOUGH = 50;
         const PACKET_CAP = 2000;
-        const flooding = new Promise<void>((resolve) => {
+        const flooding = new Promise<void>((resolve, reject) => {
             wss?.on('connection', (ws) => {
                 let n = 0;
                 const iv = setInterval(() => {
-                    if (ws.readyState !== ws.OPEN) return;
+                    if (ws.readyState !== ws.OPEN) {
+                        clearInterval(iv);
+                        reject(
+                            new Error(`the socket closed during the flood, after ${n} packets, ${shed} of them shed`),
+                        );
+                        return;
+                    }
                     const d = gate.video(n++ % 30 === 0 ? 'keyframe' : 'frame', ws.bufferedAmount);
                     if (d.send) ws.send(frame);
                     else shed += 1;
