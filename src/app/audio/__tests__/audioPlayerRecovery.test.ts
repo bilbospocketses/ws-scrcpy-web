@@ -242,6 +242,33 @@ describe('AudioPlayer after a decoder error', () => {
         expect(errors).toHaveLength(logged);
     });
 
+    it('closes a frame from a decoder that has been replaced, and does not count it as decoded', async () => {
+        const player = await started('opus');
+        await push(player, ...Array(MAX_DECODER_ERRORS_IN_A_ROW - 1).fill(REJECTED));
+        const late = { numberOfChannels: 2, numberOfFrames: 960, copyTo() {}, close: vi.fn() };
+
+        decoders()[0]!.init.output(late);
+
+        expect(late.close).toHaveBeenCalledTimes(1);
+        expect(played).toEqual([]);
+        // Still nothing decoded in between, so the next error is the last one.
+        await push(player, REJECTED);
+        expect(errors.at(-1)).toContain('sound is off');
+        expect(decoders()).toHaveLength(MAX_DECODER_ERRORS_IN_A_ROW);
+    });
+
+    it('does not play a frame from before a restart', async () => {
+        const player = await started('opus');
+        player.stop();
+        await player.start();
+        const late = { numberOfChannels: 2, numberOfFrames: 960, copyTo() {}, close: vi.fn() };
+
+        decoders()[0]!.init.output(late);
+
+        expect(late.close).toHaveBeenCalledTimes(1);
+        expect(played).toEqual([]);
+    });
+
     it('rebuilds nothing after stop()', async () => {
         const player = await started('opus');
         player.pushFrame(packet(REJECTED), 0n, false);
@@ -396,7 +423,8 @@ describe.each(['before', 'after'])('AudioPlayer with an empty first config packe
         player.pushFrame(real, 0n, true);
         await push(player, 1);
 
-        expect(decoders()[0]!.configs.at(-1)!.description).toEqual(real);
+        // Both, in order: the empty one was applied, then replaced.
+        expect(decoders()[0]!.configs.map((c) => c.description)).toEqual([new Uint8Array(0), real]);
         expect(decoded).toEqual([1]);
     });
 });

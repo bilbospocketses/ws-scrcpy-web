@@ -66,6 +66,12 @@ export class AudioPlayer {
     private createDecoder(): void {
         const decoder: AudioDecoder = new AudioDecoder({
             output: (audioData: AudioData) => {
+                // From a decoder replaced or stopped since: stale sound, and no sign
+                // that the current decoder works.
+                if (this.decoder !== decoder) {
+                    audioData.close();
+                    return;
+                }
                 this.decoderErrors = 0;
                 this.postDecodedAudio(audioData);
             },

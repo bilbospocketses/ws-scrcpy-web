@@ -29,7 +29,7 @@ describe('StreamCongestion', () => {
         for (const kind of ['config', 'keyframe', 'frame', 'frame'] as const) {
             expect(c.video(kind, HIGH).send).toBe(true);
         }
-        expect(c.audio('frame', HIGH)).toBe(true);
+        expect(c.audio('frame', HIGH).send).toBe(true);
         expect(c.state).toBe('flowing');
     });
 
@@ -37,20 +37,20 @@ describe('StreamCongestion', () => {
         const c = make();
         const first = c.video('frame', HIGH + 1);
         expect(first.send).toBe(false);
-        expect(first.event).toEqual({ type: 'congested', bufferedAmount: HIGH + 1 });
+        expect(first.events).toEqual([{ type: 'congested', bufferedAmount: HIGH + 1 }]);
         expect(c.state).toBe('congested');
         const second = c.video('frame', HIGH + 5);
         expect(second.send).toBe(false);
-        expect(second.event).toBeUndefined();
+        expect(second.events).toEqual([]);
         expect(c.video('keyframe', HIGH).send).toBe(false);
-        expect(c.audio('frame', HIGH)).toBe(false);
+        expect(c.audio('frame', HIGH).send).toBe(false);
     });
 
     it('never sheds a config packet, video or audio: it is tiny and a decoder cannot start without it', () => {
         const c = make();
         c.video('frame', HIGH + 1);
         expect(c.video('config', HIGH * 2).send).toBe(true);
-        expect(c.audio('config', HIGH * 2)).toBe(true);
+        expect(c.audio('config', HIGH * 2).send).toBe(true);
     });
 
     it('stays congested until the backlog is back under the LOW mark, not merely under high', () => {
@@ -71,24 +71,27 @@ describe('StreamCongestion', () => {
         expect(drained.requestKeyframe).toBe(true);
         // The drain packet itself is not congestion shedding: it is the first
         // delta skipped while waiting for a keyframe, reported on 'resumed'.
-        expect(drained.event).toMatchObject({
-            type: 'drained',
-            videoShed: 2,
-            audioShed: 1,
-            peakBufferedAmount: HIGH + 2,
-        });
+        expect(drained.events).toMatchObject([
+            {
+                type: 'drained',
+                videoShed: 2,
+                audioShed: 1,
+                peakBufferedAmount: HIGH + 2,
+                awaitingKeyframe: true,
+            },
+        ]);
         expect(c.state).toBe('awaiting-keyframe');
 
         const stillWaiting = c.video('frame', 0);
         expect(stillWaiting.send).toBe(false);
-        expect(stillWaiting.requestKeyframe).toBeFalsy();
-        expect(c.audio('frame', 0)).toBe(true); // audio resumes as soon as the backlog drains
+        expect(stillWaiting.requestKeyframe).toBe(false);
+        expect(c.audio('frame', 0).send).toBe(true); // audio resumes as soon as the backlog drains
         expect(c.video('config', 0).send).toBe(true); // the reset's config comes first
         expect(c.state).toBe('awaiting-keyframe');
 
         const key = c.video('keyframe', 0);
         expect(key.send).toBe(true);
-        expect(key.event).toMatchObject({ type: 'resumed', deltasSkipped: 2 });
+        expect(key.events).toMatchObject([{ type: 'resumed', deltasSkipped: 2 }]);
         expect(c.state).toBe('flowing');
         expect(c.video('frame', 0).send).toBe(true);
     });
@@ -100,8 +103,82 @@ describe('StreamCongestion', () => {
         expect(c.state).toBe('awaiting-keyframe');
         const again = c.video('keyframe', HIGH + 1);
         expect(again.send).toBe(false);
-        expect(again.event).toMatchObject({ type: 'congested' });
+        expect(again.events).toMatchObject([{ type: 'congested' }]);
         expect(c.state).toBe('congested');
+    });
+
+    // Whichever packet meets a water mark makes the transition, so each of them
+    // has to report it: a transition nobody reports is a keyframe nobody asks for.
+    it.each([
+        ['an audio packet', (c: StreamCongestion) => c.audio('frame', LOW), true],
+        ['an audio config packet', (c: StreamCongestion) => c.audio('config', LOW), true],
+        ['a video delta frame', (c: StreamCongestion) => c.video('frame', LOW), false],
+        ['a video config packet', (c: StreamCongestion) => c.video('config', LOW), true],
+    ])('the drain seen by %s reports it and asks for the one keyframe', (_name, drain, sent) => {
+        const c = make();
+        c.video('frame', HIGH + 1);
+
+        const drained = drain(c);
+        expect(drained.send).toBe(sent);
+        expect(drained.requestKeyframe).toBe(true);
+        expect(drained.events).toMatchObject([{ type: 'drained', videoShed: 1, awaitingKeyframe: true }]);
+
+        const after = [c.audio('frame', 0), c.video('frame', 0), c.audio('frame', 0), c.video('config', 0)];
+        expect(after.map((d) => d.requestKeyframe)).toEqual([false, false, false, false]);
+        expect(after.flatMap((d) => d.events)).toEqual([]);
+        expect(c.video('keyframe', 0).send).toBe(true);
+        expect(c.state).toBe('flowing');
+    });
+
+    it('a drain seen by the keyframe itself resumes at once: both events, nothing to ask for', () => {
+        const c = make();
+        c.video('frame', HIGH + 1);
+
+        const key = c.video('keyframe', LOW);
+
+        expect(key.send).toBe(true);
+        expect(key.requestKeyframe).toBe(false);
+        expect(key.events).toMatchObject([{ type: 'drained' }, { type: 'resumed', deltasSkipped: 0 }]);
+        expect(c.state).toBe('flowing');
+    });
+
+    it('congestion seen by an audio packet is reported once, for both streams', () => {
+        const c = make();
+        const first = c.audio('frame', HIGH + 1);
+
+        expect(first.send).toBe(false);
+        expect(first.requestKeyframe).toBe(false);
+        expect(first.events).toEqual([{ type: 'congested', bufferedAmount: HIGH + 1 }]);
+        expect(c.video('frame', HIGH + 1).events).toEqual([]);
+    });
+
+    it('a backlog that shed no video leaves no gap: no keyframe is asked for and the next delta is sent', () => {
+        const c = make();
+        c.audio('frame', HIGH + 1);
+
+        const drained = c.audio('frame', LOW);
+
+        expect(drained.send).toBe(true);
+        expect(drained.requestKeyframe).toBe(false);
+        expect(drained.events).toMatchObject([
+            { type: 'drained', videoShed: 0, audioShed: 1, awaitingKeyframe: false },
+        ]);
+        expect(c.state).toBe('flowing');
+        expect(c.video('frame', LOW).send).toBe(true);
+    });
+
+    it('a gap left from the backlog before still counts, even if the second one shed only audio', () => {
+        const c = make();
+        c.video('frame', HIGH + 1);
+        c.audio('frame', LOW); // drained; the keyframe is asked for but has not come
+        c.audio('frame', HIGH + 1); // congested again
+
+        const drained = c.audio('frame', LOW);
+
+        expect(drained.requestKeyframe).toBe(true);
+        expect(drained.events).toMatchObject([{ type: 'drained', videoShed: 0, awaitingKeyframe: true }]);
+        expect(c.video('frame', 0).send).toBe(false);
+        expect(c.video('keyframe', 0).send).toBe(true);
     });
 
     it('rejects a low-water mark that is not below the high-water mark', () => {

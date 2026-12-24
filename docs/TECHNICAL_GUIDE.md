@@ -2867,11 +2867,18 @@ current `bufferedAmount`) now gates video and audio:
 | state | video | audio | leaves when |
 |---|---|---|---|
 | flowing | sent | sent | unsent > **4 MiB** → congested |
-| congested | shed | shed | unsent ≤ **1 MiB** → awaiting-keyframe, and one `TYPE_RESET_VIDEO` is sent |
+| congested | shed | shed | unsent ≤ **1 MiB** → awaiting-keyframe, and one `TYPE_RESET_VIDEO` is sent; if no video is missing, → flowing and nothing is sent |
 | awaiting-keyframe | delta frames shed, the keyframe resumes | sent | a keyframe arrives → flowing; unsent > 4 MiB → congested |
 
 Config packets are never shed, because they are tiny and a decoder cannot start
 without one. Device messages and session packets never pass through the gate.
+
+The marks are checked only when a packet arrives, and the first packet to find the
+backlog gone makes the transition, whether it is video or audio.
+`ScrcpyConnection.passesCongestion` therefore handles the answer for both. Up to
+0.5.13 the audio side dropped it: with sound on, often no keyframe was requested and
+nothing was logged, and the picture stayed frozen until the device sent a keyframe
+for another reason.
 
 **Why shed rather than pause the device socket.** Pausing pushes the backlog back
 into scrcpy-server and delivers it later, so a live mirror would show a picture
@@ -2885,7 +2892,8 @@ no control socket the video resumes at the device's own periodic keyframe
 
 **What the log says.** `the browser is not keeping up (<n> bytes unsent); shedding
 video and audio …` when shedding starts, `backlog drained after <ms>ms (shed <v> video
-and <a> audio packets, peak <n> bytes unsent)` when it drains, and `video resumed at a
+and <a> audio packets, peak <n> bytes unsent); resuming at the next keyframe` when it
+drains (or `; no video was shed` when only sound was), and `video resumed at a
 keyframe after <ms>ms (<d> delta frames skipped while waiting)`. These are separate
 lines: the `stream summary` line's format is parsed by qa-harness (row 8.15) and is
 unchanged.

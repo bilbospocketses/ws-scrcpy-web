@@ -16,7 +16,7 @@ import { Logger } from './Logger';
 import { liveStreams, SHUTDOWN_CLOSE_CODE, SHUTDOWN_CLOSE_REASON } from './liveStreams';
 import { Mw, type RequestParameters } from './mw/Mw';
 import { describeEffectiveOptions, type ScrcpyOptions, serializeOptions } from './ScrcpyOptions';
-import { type CongestionEvent, StreamCongestion } from './StreamCongestion';
+import { type CongestionDecision, type CongestionEvent, StreamCongestion } from './StreamCongestion';
 import { StreamDiagnostics } from './StreamDiagnostics';
 import { scrcpyOptionsFromQuery } from './scrcpyOptionsFromQuery';
 import { getInstalledScrcpyServerVersion } from './scrcpyServerVersion';
@@ -710,10 +710,7 @@ export class ScrcpyConnection extends Mw {
             const line = this.diagnostics.noteFrame(frame.type, frame.data.length);
             if (line) log.info(line);
             // Counted above as produced; gated here on what the browser can take.
-            const decision = this.congestion.video(frame.type, this.ws.bufferedAmount);
-            if (decision.event) this.logCongestion(decision.event);
-            if (decision.requestKeyframe) this.requestKeyframeAfterBacklog();
-            if (!decision.send) return;
+            if (!this.passesCongestion(this.congestion.video(frame.type, this.ws.bufferedAmount))) return;
             let pts = frame.pts;
             if (frame.type === 'config') pts |= ScrcpyConnection.PTS_FLAG_CONFIG;
             else if (frame.type === 'keyframe') pts |= ScrcpyConnection.PTS_FLAG_KEYFRAME;
@@ -743,7 +740,7 @@ export class ScrcpyConnection extends Mw {
             // Counted as the device sent it, before the gate below can shed it.
             const line = this.diagnostics.noteAudio(frame.type, frame.data.length);
             if (line) log.info(line);
-            if (!this.congestion.audio(frame.type, this.ws.bufferedAmount)) return;
+            if (!this.passesCongestion(this.congestion.audio(frame.type, this.ws.bufferedAmount))) return;
             let pts = frame.pts;
             if (frame.type === 'config') pts |= ScrcpyConnection.PTS_FLAG_CONFIG;
             const header = Buffer.alloc(12);
@@ -756,6 +753,18 @@ export class ScrcpyConnection extends Mw {
         this.controlSocket!.on('data', (data: Buffer) => {
             this.sendChannel(ChannelId.DEVICE_MSG, data);
         });
+    }
+
+    /**
+     * Act on the gate's answer for one packet, and say whether to send it. Video
+     * and audio both come through here: a backlog starts and ends once for the
+     * session, on whichever packet meets it first, so either can carry the log
+     * line and the keyframe request.
+     */
+    private passesCongestion(decision: CongestionDecision): boolean {
+        for (const event of decision.events) this.logCongestion(event);
+        if (decision.requestKeyframe) this.requestKeyframeAfterBacklog();
+        return decision.send;
     }
 
     /**
@@ -772,7 +781,7 @@ export class ScrcpyConnection extends Mw {
             log.info(
                 `${this.serial}: backlog drained after ${event.afterMs}ms (shed ${event.videoShed} video and ` +
                     `${event.audioShed} audio packets, peak ${event.peakBufferedAmount} bytes unsent); ` +
-                    'resuming at the next keyframe',
+                    (event.awaitingKeyframe ? 'resuming at the next keyframe' : 'no video was shed'),
             );
         } else {
             log.info(
