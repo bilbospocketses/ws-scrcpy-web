@@ -388,16 +388,57 @@ describe('settings and names never move to a different device', () => {
     });
 
     for (const where of ['host', 'container'] as const) {
-        it(`a held name does not replace the name the device already has (${where})`, async () => {
+        it(`a name typed at connect replaces the saved one of the first device that answers (${where})`, async () => {
             setup(where);
             Config.getInstance().db.devices.setLabel(IMPLICIT_ADMIN_ID, SERIAL, 'phone');
             await connect({ address: A, label: 'typed' });
             await sight(A, SERIAL);
 
-            expect((await labels())[SERIAL]).toBe('phone');
-            expect(rescan(B, where === 'host' ? MAC : null)).toBe(where === 'host' ? 'phone' : '');
+            expect((await labels())[SERIAL]).toBe('typed');
+            expect(rescan(B, where === 'host' ? MAC : null)).toBe(where === 'host' ? 'typed' : '');
         });
     }
+
+    it('an empty answer identifies nobody, so the first real one still takes the typed name', async () => {
+        setup();
+        Config.getInstance().db.devices.setLabel(IMPLICIT_ADMIN_ID, SERIAL, 'phone');
+        await connect({ address: A, label: 'typed' });
+        const device = await sight(A, NO_ANSWER);
+
+        device.setState('offline');
+        serials.set(A, SERIAL);
+        device.setState('device');
+
+        await waitFor(async () => expect(await labels()).toEqual({ [SERIAL]: 'typed' }));
+    });
+
+    for (const first of ['', 'OTHER0SERIAL']) {
+        it(`a device that answers second keeps its saved name (${first || 'the first had no serial'})`, async () => {
+            setup();
+            Config.getInstance().db.devices.setLabel(IMPLICIT_ADMIN_ID, SERIAL, 'phone');
+            await connect({ address: A, label: 'typed' });
+            const device = await sight(A, first);
+
+            device.setState('offline');
+            serials.set(A, SERIAL);
+            device.setState('device');
+            await waitFor(() => expect(serialReadOn(A)).toBe(SERIAL));
+            await settle();
+
+            expect(await labels()).toEqual({ [first || A]: 'typed', [SERIAL]: 'phone' });
+        });
+    }
+
+    it('a rename made after an mDNS connect is not undone when the device confirms its serial', async () => {
+        setup();
+        await sight(SERIAL, SERIAL);
+        await connect({ address: A, serial: SERIAL, label: 'typed' });
+        await put(SERIAL, 'renamed over USB');
+
+        await sight(A, SERIAL);
+
+        expect(await labels()).toEqual({ [SERIAL]: 'renamed over USB' });
+    });
 
     it('settings from before M11 still follow a device whose serial was only read late', async () => {
         setup();

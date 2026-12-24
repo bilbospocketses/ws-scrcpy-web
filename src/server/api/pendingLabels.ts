@@ -103,10 +103,12 @@ export function withdrawAdvertisedName(db: Db, userId: number, label: string, ad
 /**
  * File any name waiting on `address` under `serial`, which the device itself
  * reported, and record the address (and MAC) a rescan will reach the device by.
- * A name the device already has stays: the one that waited was typed before
- * anyone knew which device answers there. An expired entry is dropped without
+ * This is the first real answer since the name was typed, so the name is this
+ * device's and replaces a saved one. The entry is then done with: a device that
+ * answers there later does not get it. An expired entry is dropped without
  * touching the store. A name already filed under the transport moves to the
- * serial as it is now, a rename or clear included.
+ * serial as it is now, and one already filed under the advertised serial stays as
+ * it is now, a rename or clear included.
  */
 export function applyPendingLabels(db: Db, address: string, serial: string, now: number = Date.now()): void {
     const key = transportKey(address);
@@ -117,7 +119,7 @@ export function applyPendingLabels(db: Db, address: string, serial: string, now:
     for (const [userId, e] of byUser) {
         if (e.advertised && e.advertised.serial !== serial) withdrawAdvertisedName(db, userId, e.label, e.advertised);
         if (e.expiresAt <= now) continue;
-        if (db.devices.getLabel(userId, serial) === undefined) {
+        if (!e.advertised || e.advertised.serial !== serial) {
             const label = e.underTransport ? db.devices.getLabel(userId, key) : e.label;
             if (e.underTransport) db.devices.deleteLabel(userId, key);
             if (label) db.devices.setLabel(userId, serial, label);
@@ -139,10 +141,10 @@ export function applyPendingLabels(db: Db, address: string, serial: string, now:
  * MAC goes, since containers behind one host share that MAC and a rename made by
  * transport would not reach it.
  *
- * `settled` says the device really answered. `ro.serialno` is set before adbd
- * starts, so a device that answers without one never reports one later: the entry
- * is done with, and another device that takes the address over does not get the
- * name. After an empty answer the entry stays, in case the serial is only late.
+ * `settled` says the device really answered, so the name is this device's: the
+ * entry is done with, and another device that takes the address over does not get
+ * the name. After an empty answer the entry stays, in case the serial is only
+ * late.
  */
 export function filePendingUnderTransport(db: Db, address: string, settled: boolean, now: number = Date.now()): void {
     const key = transportKey(address);
