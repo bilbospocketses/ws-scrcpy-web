@@ -154,6 +154,9 @@ export class ConfigureScrcpy extends Modal {
 
     protected override onBeforeClose(): void {
         this.gone = true;
+        // A label finds its field by id in the whole page: hand the ids over to
+        // the next dialog for this device, which can open before this one is gone.
+        for (const element of this.dialog.querySelectorAll('[id]')) element.removeAttribute('id');
     }
 
     /** Probe the device and fill the form from it. One at a time: a second answer would undo edits. */
@@ -441,11 +444,16 @@ export class ConfigureScrcpy extends Modal {
     }
 
     private getBasicInput(id: string): HTMLInputElement | null {
-        const element = document.getElementById(`${id}_${this.escapedUdid}`);
-        if (!element) {
-            return null;
-        }
-        return element as HTMLInputElement;
+        return this.findField<HTMLInputElement>(id);
+    }
+
+    /**
+     * A field of this dialog. Not document.getElementById: the ids name the
+     * device, so for the length of its fade-out the last dialog for the same
+     * device has the same ones, and it comes first in the page.
+     */
+    private findField<T extends HTMLElement>(name: string): T | null {
+        return this.bodyEl.querySelector<T>(`[id="${name}_${this.escapedUdid}"]`);
     }
 
     private fillInputsFromVideoSettings(videoSettings: VideoSettings, fitToScreen: boolean): void {
@@ -557,16 +565,16 @@ export class ConfigureScrcpy extends Modal {
     }
 
     private getNumberValueFromInput(name: string): number {
-        const value = (document.getElementById(`${name}_${this.escapedUdid}`) as HTMLInputElement).value;
+        const value = this.findField<HTMLInputElement>(name)!.value;
         return Number.parseInt(value, 10);
     }
 
     private getStringValueFromInput(name: string): string {
-        return (document.getElementById(`${name}_${this.escapedUdid}`) as HTMLInputElement).value;
+        return this.findField<HTMLInputElement>(name)!.value;
     }
 
     private getValueFromSelect(name: string): string {
-        const select = document.getElementById(`${name}_${this.escapedUdid}`) as HTMLSelectElement;
+        const select = this.findField<HTMLSelectElement>(name)!;
         return select.options[select.selectedIndex]!.value;
     }
 

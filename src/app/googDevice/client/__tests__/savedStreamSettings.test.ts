@@ -293,25 +293,28 @@ beforeEach(() => {
     HTMLDialogElement.prototype.close = vi.fn();
     vi.stubGlobal('fetch', vi.fn(fakeServer));
     vi.spyOn(StreamClientScrcpy, 'getPlayers').mockReturnValue([WebCodecsPlayer]);
-    vi.spyOn(StreamClientScrcpy, 'createPlayer').mockImplementation(
-        (_name, udid) =>
-            ({
-                getVideoSettings: () => {
-                    stream.reach('getVideoSettings');
-                    return WebCodecsPlayer.loadVideoSettings(udid);
-                },
-                setVideoSettings: () => stream.reach('setVideoSettings'),
-                on: () => stream.reach('on'),
-                setParent: () => stream.reach('setParent'),
-                pause: () => {},
-                stop: () => {
-                    playerStop();
-                    // A player that was never set up may not stop cleanly either.
-                    if (stream.breakAt === 'setParent') throw new Error('stop broke');
-                },
-                getName: () => 'fake',
-            }) as unknown as BasePlayer,
-    );
+    vi.spyOn(StreamClientScrcpy, 'createPlayer').mockImplementation((_name, udid) => {
+        let settings = WebCodecsPlayer.loadVideoSettings(udid);
+        return {
+            getVideoSettings: () => {
+                stream.reach('getVideoSettings');
+                return settings;
+            },
+            setVideoSettings: (next: typeof settings) => {
+                stream.reach('setVideoSettings');
+                settings = next;
+            },
+            on: () => stream.reach('on'),
+            setParent: () => stream.reach('setParent'),
+            pause: () => {},
+            stop: () => {
+                playerStop();
+                // A player that was never set up may not stop cleanly either.
+                if (stream.breakAt === 'setParent') throw new Error('stop broke');
+            },
+            getName: () => 'fake',
+        } as unknown as BasePlayer;
+    });
     rows = {};
     settingsGate = undefined;
     sockets.length = 0;
@@ -1183,6 +1186,67 @@ describe('the dialog probes until one probe has finished', () => {
         await waitFor(() => expect(status()).toBe('ready'));
         settingsButton('load').click();
         expect(probeMock).toHaveBeenCalledOnce();
+    });
+});
+
+describe('a dialog opened while the last one for the device is still fading out', () => {
+    const row = (): Row => ({
+        video: {
+            codec: 'vp8',
+            settings: {
+                bitrate: 1048576,
+                maxFps: 30,
+                iFrameInterval: 7,
+                bounds: { width: 800, height: 600 },
+                displayId: 0,
+                codecOptions: 'profile:int=1',
+                encoderName: VP8,
+            },
+            fit: false,
+        },
+    });
+
+    /** Close a dialog, open the next at once, and return it ready, with the old one still on the page. */
+    async function reopen(): Promise<HTMLDialogElement> {
+        const first = await openDialog();
+        const old = document.querySelector('dialog')!;
+        // The fade ends when the test does, however slow the box is.
+        old.remove = () => {};
+        (first as unknown as { close(): void }).close();
+        newDialog();
+        const [stillThere, dialog] = document.querySelectorAll('dialog');
+        expect(stillThere).toBe(old);
+        await waitFor(() => expect(dialog!.querySelector('.status-text')?.textContent).toBe('ready'));
+        return dialog!;
+    }
+
+    beforeEach(() => {
+        rows[SERIAL] = row();
+    });
+
+    it('shows the saved values, and save stores them again', async () => {
+        const dialog = await reopen();
+        const value = (name: string) => dialog.querySelector<HTMLInputElement>(`[id^="${name}_"]`)?.value;
+        expect([value('maxFps'), value('bitrate'), value('maxWidth')]).toEqual(['30', '1048576', '800']);
+        dialog.querySelectorAll<HTMLButtonElement>('.modal-settings button')[2]!.click();
+        expect(rows[SERIAL]?.video).toMatchObject(row().video!);
+    });
+
+    it('connects with the values it shows', async () => {
+        const dialog = await reopen();
+        const fps = dialog.querySelector<HTMLInputElement>('[id^="maxFps_"]')!;
+        fps.value = '24';
+        dialog.querySelector<HTMLButtonElement>('.connect-btn')!.click();
+        await waitFor(() => expect(sockets).toHaveLength(1));
+        const query = new URL(sockets[0]!).searchParams;
+        expect([query.get('maxFps'), query.get('bitrate')]).toEqual(['24', '1048576']);
+    });
+
+    it('has labels that point at its own fields', async () => {
+        const dialog = await reopen();
+        const labels = Array.from(dialog.querySelectorAll('label'));
+        expect(labels.length).toBeGreaterThan(10);
+        for (const label of labels) expect(dialog.contains(label.control), label.textContent ?? '').toBe(true);
     });
 });
 
