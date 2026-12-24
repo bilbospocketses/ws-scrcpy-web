@@ -178,11 +178,13 @@ export class RemoteShell extends Mw {
                 // Only kill() makes node-pty stop the worker thread that reads the
                 // console's output; an exit by itself leaves it running (measured
                 // on Windows 11 build 26300, node-pty 1.1.0). The console host
-                // process stays either way, until this server ends.
+                // process stays either way, until this server ends. kill() also
+                // signals the pid here, up to 5 s later, when it may belong to
+                // another process: accepted, as nothing else stops the worker.
                 this.endTerminal();
             } else {
-                // Here kill() does nothing but signal the pid, which may already
-                // belong to another process.
+                // Here kill() does nothing but signal the pid, so the same risk
+                // would buy nothing.
                 this.term = undefined;
             }
             if (code === 0) {

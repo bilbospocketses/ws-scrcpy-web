@@ -71,7 +71,8 @@ const CONSOLE_FIRST_BYTES = '\x1b[?9001h\x1b[?1004h';
  * it throws; elsewhere each runs at once. The input is a real stream, as on
  * Windows, where the data goes to net.Socket.write as it came: that takes a
  * string or a view, and throws for a bare ArrayBuffer. And on Windows the console
- * writes CONSOLE_FIRST_BYTES soon after the spawn, so the queue does run.
+ * writes CONSOLE_FIRST_BYTES soon after the spawn, so the queue does run. Output
+ * is a string on Windows, where node-pty decodes it itself, and a Buffer elsewhere.
  */
 class FakePty {
     /** Windows: how often a kill closed the console, and stopped the output worker. */
@@ -100,7 +101,7 @@ class FakePty {
     });
     /** Reached only by a resize that node-pty really carries out. */
     public readonly resized = vi.fn();
-    private readonly dataListeners: Array<(data: Buffer) => void> = [];
+    private readonly dataListeners: Array<(data: string | Buffer) => void> = [];
     private readonly exitListeners: Array<(event: { exitCode: number }) => void> = [];
     private deferred: Array<() => void> = [];
     private ready = !this.windows;
@@ -120,7 +121,7 @@ class FakePty {
         if (!this.ready) this.output(CONSOLE_FIRST_BYTES);
     }
 
-    onData(listener: (data: Buffer) => void): { dispose(): void } {
+    onData(listener: (data: string | Buffer) => void): { dispose(): void } {
         this.dataListeners.push(listener);
         return { dispose() {} };
     }
@@ -148,7 +149,8 @@ class FakePty {
     }
 
     output(text: string): void {
-        for (const listener of [...this.dataListeners]) listener(Buffer.from(text));
+        const data = this.windows ? text : Buffer.from(text);
+        for (const listener of [...this.dataListeners]) listener(data);
         this.ready = true;
         const deferred = this.deferred;
         this.deferred = [];
@@ -569,6 +571,7 @@ describe.each(PLATFORMS)('RemoteShell types what the user sent on %s', (platform
         '{"type":"shell","data":null}',
         '{"type":"shell","data":{"type":"stop"}}',
         '{"id":1,"type":"shell","data":{"type":"restart"}}',
+        '{"id":1,"type":"other","data":{"type":"stop"}}',
         '{"id":1,"type":"shell","data":{"type":"stop"}}\r',
         '{"a":1}',
         '{',
