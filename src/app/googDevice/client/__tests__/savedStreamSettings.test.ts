@@ -113,12 +113,27 @@ const descriptor = {
 type Row = { video?: Record<string, unknown>; audio?: Record<string, unknown> };
 let rows: Record<string, Row> = {};
 
-function fakeServer(input: string, init?: RequestInit): Promise<Response> {
+/** While set, a read of the saved settings is answered only once this resolves. */
+let settingsGate: Promise<void> | undefined;
+
+async function fakeServer(input: string, init?: RequestInit): Promise<Response> {
     const url = new URL(input, 'http://localhost');
-    if (url.pathname !== '/api/settings/device') return Promise.resolve(new Response('{}', { status: 200 }));
-    const key = url.searchParams.get('udid') as string;
+    if (url.pathname !== '/api/settings/device') return new Response('{}', { status: 200 });
+    // The server knows the serial of the device on this address (settingsKeyFor).
+    const requested = url.searchParams.get('udid') as string;
+    const key = requested === UDID ? SERIAL : requested;
     if (init?.method === 'PATCH') rows[key] = { ...rows[key], ...(JSON.parse(init.body as string) as Row) };
-    return Promise.resolve(new Response(JSON.stringify(rows[key] ?? {}), { status: 200 }));
+    else await settingsGate;
+    return new Response(JSON.stringify(rows[key] ?? {}), { status: 200 });
+}
+
+/** Hold every read of the saved settings until the returned function is called. */
+function holdSettings(): () => void {
+    let release = () => {};
+    settingsGate = new Promise((resolve) => {
+        release = resolve;
+    });
+    return () => release();
 }
 
 /** Forget what this page has read, as a reload does; the server's rows stay. */
@@ -264,6 +279,7 @@ beforeEach(() => {
             }) as unknown as BasePlayer,
     );
     rows = {};
+    settingsGate = undefined;
     sockets.length = 0;
     undecodable.clear();
     touchRelease.mockClear();
@@ -476,6 +492,96 @@ describe('the reset button', () => {
         answer(PROBE);
         await waitFor(() => expect(status()).toBe('ready'));
         expect(formState()).toEqual(defaults);
+    });
+});
+
+describe('a device whose serial becomes known late', () => {
+    const OTHER = 'ZY22OTHER01';
+    const saved = (): Row => ({
+        video: videoRow('vp8', VP8),
+        audio: { enabled: false, source: 'mic', codec: 'aac' },
+    });
+    const shown = () => [videoCodec(), encoder(), field<HTMLInputElement>('maxFps').value, ...audioChoice()];
+
+    beforeEach(() => {
+        settingsService.bindSerial(UDID, '');
+        rows[SERIAL] = saved();
+    });
+
+    it('opens the dialog on the saved settings, and save keeps them', async () => {
+        const release = holdSettings();
+        newDialog();
+        await waitFor(() => expect(fetch).toHaveBeenCalled());
+        settingsService.bindSerial(UDID, SERIAL);
+        release();
+        await waitFor(() => expect(status()).toBe('ready'));
+        expect(shown()).toEqual(['vp8', VP8, '30', false, 'mic', 'aac']);
+
+        settingsButton('save').click();
+        expect(rows[SERIAL]?.audio).toEqual(saved().audio);
+        expect(rows[SERIAL]?.video).toMatchObject({ codec: 'vp8', settings: { encoderName: VP8, maxFps: 30 } });
+    });
+
+    it('streams from the card with the saved settings', async () => {
+        const release = holdSettings();
+        const pressed = pressConnect();
+        await waitFor(() => expect(fetch).toHaveBeenCalled());
+        settingsService.bindSerial(UDID, SERIAL);
+        release();
+        await pressed;
+        await waitFor(() => expect(sockets).toHaveLength(1));
+        expect(asked(sockets[0]!)).toEqual({
+            videoCodec: 'vp8',
+            encoderName: VP8,
+            audioEnabled: false,
+            audioSource: 'mic',
+            audioCodec: 'aac',
+        });
+    });
+
+    it('shows the saved settings when the serial arrives while the device is probed', async () => {
+        const answer = holdProbe();
+        newDialog();
+        await waitFor(() => expect(status()).toBe('probing...'));
+        settingsService.bindSerial(UDID, SERIAL);
+        answer(PROBE);
+        await waitFor(() => expect(status()).toBe('ready'));
+        expect(shown()).toEqual(['vp8', VP8, '30', false, 'mic', 'aac']);
+    });
+
+    it('shows another device its own settings when the address passes to it while probing', async () => {
+        settingsService.bindSerial(UDID, SERIAL);
+        rows[OTHER] = {
+            video: videoRow('h264', AVC),
+            audio: { enabled: true, source: 'output', codec: 'flac' },
+        };
+        const answer = holdProbe();
+        newDialog();
+        await waitFor(() => expect(status()).toBe('probing...'));
+        settingsService.bindSerial(UDID, OTHER);
+        answer(PROBE);
+        await waitFor(() => expect(status()).toBe('ready'));
+        expect(shown()).toEqual(['h264', AVC, '30', true, 'output', 'flac']);
+    });
+
+    it('keeps save disabled when the settings for the new serial cannot be read', async () => {
+        const answer = holdProbe();
+        newDialog();
+        await waitFor(() => expect(status()).toBe('probing...'));
+        settingsService.bindSerial(UDID, SERIAL);
+        vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('server gone')));
+        answer(PROBE);
+        await waitFor(() => expect(status()).toBe('probe failed: server gone'));
+        expect(settingsButton('save').disabled).toBe(true);
+    });
+
+    it('load reads the saved settings of a serial bound since the dialog opened', async () => {
+        await openDialog();
+        choose('videoCodec', 'h264');
+        settingsService.bindSerial(UDID, SERIAL);
+        settingsButton('load').click();
+        await waitFor(() => expect(videoCodec()).toBe('vp8'));
+        expect(shown()).toEqual(['vp8', VP8, '30', false, 'mic', 'aac']);
     });
 });
 

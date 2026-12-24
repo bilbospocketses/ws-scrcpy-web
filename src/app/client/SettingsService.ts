@@ -10,6 +10,12 @@ async function ok(res: Response): Promise<Response> {
  * Each wait follows `Retry-After`, capped at `DEVICE_RETRY_CAP_MS`.
  */
 export const DEVICE_SETTINGS_ATTEMPTS = 4;
+/**
+ * Keys one hydrateDevice call asks for when the udid's binding keeps changing
+ * under it. A real change happens once or twice (no serial yet, then the
+ * serial); this only stops a binding that never settles.
+ */
+export const HYDRATE_ATTEMPTS = 5;
 const DEVICE_RETRY_DEFAULT_MS = 1000;
 const DEVICE_RETRY_CAP_MS = 5000;
 
@@ -72,11 +78,19 @@ export class SettingsService {
     private readonly deviceCache = new Map<string, Record<string, unknown>>();
     // Deduplicates concurrent hydrateDevice() calls for the same udid so only
     // one GET is issued even if multiple callers race before the first resolves.
-    private readonly pendingHydrations = new Map<string, Promise<void>>();
+    private readonly pendingHydrations = new Map<string, Promise<boolean>>();
     // adb transport udid -> the device's real serial (M11). Stream settings are
     // keyed by the serial, so one device keeps one set across USB, Wi-Fi and IP
     // changes; every device accessor below maps its udid through `keyFor`.
     private readonly serialByUdid = new Map<string, string>();
+    // How often each udid's key has changed (bindingOf).
+    private readonly bindings = new Map<string, number>();
+    // Writes to a key whose saved settings have not been read yet. Kept apart
+    // from deviceCache, where an entry means "read", and laid over the answer
+    // when it comes, so a late answer never undoes what the user just chose.
+    private readonly unmergedWrites = new Map<string, Record<string, unknown>>();
+    // Per udid, settles once every write made through it has been answered.
+    private readonly writesOut = new Map<string, Promise<unknown>>();
 
     /**
      * Record that the device on transport `udid` has serial `serial`, so its
@@ -88,8 +102,24 @@ export class SettingsService {
      * from a direct link).
      */
     bindSerial(udid: string, serial: string): void {
+        const before = this.keyFor(udid);
         if (serial) this.serialByUdid.set(udid, serial);
         else this.serialByUdid.delete(udid);
+        if (this.keyFor(udid) === before) return;
+        this.bindings.set(udid, this.bindingOf(udid) + 1);
+        // What was read or written under the address itself was some device's
+        // that was on it: the next one there must not be shown it.
+        this.deviceCache.delete(udid);
+        this.unmergedWrites.delete(udid);
+        this.pendingHydrations.delete(udid);
+    }
+
+    /**
+     * Changes whenever `udid` starts to mean another device key. A reader that
+     * keeps settings on screen compares it to know when to hydrate again.
+     */
+    bindingOf(udid: string): number {
+        return this.bindings.get(udid) ?? 0;
     }
 
     private keyFor(udid: string): string {
@@ -157,21 +187,86 @@ export class SettingsService {
      * clobber a setting the user just wrote (whose fire-and-forget PATCH may not
      * have landed yet). Sequential re-calls are no-ops; concurrent calls for the
      * same udid share one in-flight GET rather than issuing duplicates.
+     *
+     * The serial can be bound while the request is out. When this resolves, the
+     * key the udid has THEN is hydrated: it is asked for on its own, never
+     * filled from the old key's answer, since an address can pass to another
+     * device. Rejects when the key changes `HYDRATE_ATTEMPTS` times in a row.
      */
     async hydrateDevice(udid: string): Promise<void> {
-        const key = this.keyFor(udid);
-        if (this.deviceCache.has(key)) return; // once-guard: first hydrate wins
+        for (let attempt = 1; attempt <= HYDRATE_ATTEMPTS; attempt++) {
+            const key = this.keyFor(udid);
+            if (this.deviceCache.has(key)) return; // once-guard: first hydrate wins
+            try {
+                await this.hydrateKey(udid, key);
+            } catch (err) {
+                if (this.keyFor(udid) === key) throw err;
+            }
+        }
+        if (this.deviceCache.has(this.keyFor(udid))) return;
+        throw new Error(`device settings for ${udid} are unavailable: the device on it kept changing`);
+    }
+
+    /**
+     * One GET for `key`, shared by concurrent callers. False when its answer
+     * was dropped, because the address it asked about was bound meanwhile.
+     */
+    private hydrateKey(udid: string, key: string): Promise<boolean> {
         const inflight = this.pendingHydrations.get(key);
-        if (inflight) return inflight; // concurrent caller — share the same GET
-        const p = this.fetchDevice(key)
-            .then((v) => {
-                this.deviceCache.set(key, v);
+        if (inflight) return inflight;
+        // A write made through this udid, maybe under its previous key, is filed
+        // first, so the answer includes it.
+        const p: Promise<boolean> = Promise.resolve(this.writesOut.get(udid))
+            .then(() => this.fetchDevice(key))
+            .then((saved) => {
+                if (this.pendingHydrations.get(key) !== p) return false;
+                const written = this.unmergedWrites.get(key);
+                this.unmergedWrites.delete(key);
+                const record = { ...saved, ...written };
+                // The video scope is written in parts: keep the saved parts that were not.
+                if (saved['video'] && written?.['video']) record['video'] = { ...saved['video'], ...written['video'] };
+                this.deviceCache.set(key, record);
+                return true;
             })
             .finally(() => {
-                this.pendingHydrations.delete(key);
+                if (this.pendingHydrations.get(key) === p) this.pendingHydrations.delete(key);
             });
         this.pendingHydrations.set(key, p);
         return p;
+    }
+
+    /** What is known for `key`: the saved settings, or only the writes made before they were read. */
+    private recordFor(key: string): Record<string, unknown> | undefined {
+        return this.deviceCache.get(key) ?? this.unmergedWrites.get(key);
+    }
+
+    /** recordFor, created when there is none, for a write to change. */
+    private writableRecord(key: string): Record<string, unknown> {
+        const known = this.recordFor(key);
+        if (known) return known;
+        const record: Record<string, unknown> = {};
+        this.unmergedWrites.set(key, record);
+        return record;
+    }
+
+    /**
+     * PATCH the whole video scope. The server replaces it, so a write made
+     * before the saved settings were read waits for them: sent alone, it would
+     * erase every saved field it does not carry.
+     */
+    private async sendVideo(udid: string, key: string, video: StoredVideo): Promise<void> {
+        if (this.deviceCache.has(key)) return this.sendDevicePatch(key, { video });
+        const read = await this.hydrateKey(udid, key).catch(() => false);
+        // Without an answer to merge with, send what was written.
+        return this.sendDevicePatch(key, { video: (read && this.deviceCache.get(key)?.['video']) || video });
+    }
+
+    /** Remember an outstanding write, so a read for the same udid waits for it. */
+    private track(udid: string, sent: Promise<void>): void {
+        const all: Promise<unknown> = Promise.all([this.writesOut.get(udid), sent]).then(() => {
+            if (this.writesOut.get(udid) === all) this.writesOut.delete(udid);
+        });
+        this.writesOut.set(udid, all);
     }
 
     /**
@@ -181,7 +276,7 @@ export class SettingsService {
      * and fall back to their existing default path.
      */
     getDeviceVideo(udid: string): StoredVideo | undefined {
-        return this.deviceCache.get(this.keyFor(udid))?.['video'] as StoredVideo | undefined;
+        return this.recordFor(this.keyFor(udid))?.['video'] as StoredVideo | undefined;
     }
 
     /**
@@ -190,7 +285,7 @@ export class SettingsService {
      * the shape via isValidStored before use.
      */
     getDeviceAudio(udid: string): Record<string, unknown> | undefined {
-        return this.deviceCache.get(this.keyFor(udid))?.['audio'] as Record<string, unknown> | undefined;
+        return this.recordFor(this.keyFor(udid))?.['audio'] as Record<string, unknown> | undefined;
     }
 
     /**
@@ -208,16 +303,18 @@ export class SettingsService {
      */
     setDeviceVideo(udid: string, video: StoredVideo): void {
         const key = this.keyFor(udid);
-        const cur = this.deviceCache.get(key) ?? {};
+        const cur = this.writableRecord(key);
         const previous = (cur['video'] as StoredVideo | undefined) ?? {};
         const merged: StoredVideo = { ...previous };
         if (video.settings !== undefined) merged.settings = video.settings;
         if (video.fit !== undefined) merged.fit = video.fit;
         if (video.codec !== undefined) merged.codec = video.codec;
         cur['video'] = merged;
-        this.deviceCache.set(key, cur);
-        void this.sendDevicePatch(key, { video: merged }).catch((e) =>
-            console.error('[SettingsService] setDeviceVideo PATCH failed', e),
+        this.track(
+            udid,
+            this.sendVideo(udid, key, merged).catch((e) =>
+                console.error('[SettingsService] setDeviceVideo PATCH failed', e),
+            ),
         );
     }
 
@@ -229,11 +326,12 @@ export class SettingsService {
      */
     setDeviceAudio(udid: string, audio: Record<string, unknown>): void {
         const key = this.keyFor(udid);
-        const cur = this.deviceCache.get(key) ?? {};
-        cur['audio'] = audio;
-        this.deviceCache.set(key, cur);
-        void this.sendDevicePatch(key, { audio }).catch((e) =>
-            console.error('[SettingsService] setDeviceAudio PATCH failed', e),
+        this.writableRecord(key)['audio'] = audio;
+        this.track(
+            udid,
+            this.sendDevicePatch(key, { audio }).catch((e) =>
+                console.error('[SettingsService] setDeviceAudio PATCH failed', e),
+            ),
         );
     }
 }

@@ -27,6 +27,7 @@ const { settingsVideo, probeMock, getPlayersMock, setDeviceVideoMock, webCodecsL
 vi.mock('../../../client/SettingsService', () => ({
     settingsService: {
         hydrateDevice: vi.fn().mockResolvedValue(undefined),
+        bindingOf: () => 0,
         getDeviceVideo: vi.fn(() => settingsVideo.value),
         getDeviceAudio: vi.fn(() => undefined),
         setDeviceVideo: setDeviceVideoMock,

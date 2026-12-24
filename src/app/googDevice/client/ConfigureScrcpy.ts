@@ -52,6 +52,8 @@ export class ConfigureScrcpy extends Modal {
     private readonly deviceKind?: 'phone' | 'tablet' | 'tv' | undefined;
     private readonly sdkInt: number;
     private savedAudio: ReturnType<typeof AudioSettingsStore.load>;
+    /** Which binding of the address the saved settings were read under (SettingsService.bindingOf). */
+    private binding = 0;
     /** False after a reset: a probe that answers later must not bring the saved values back. */
     private showsSaved = true;
     private displayInfo?: DisplayInfo;
@@ -105,9 +107,21 @@ export class ConfigureScrcpy extends Modal {
      */
     private async init(): Promise<void> {
         await settingsService.hydrateDevice(this.udid);
+        this.binding = settingsService.bindingOf(this.udid);
         this.savedAudio = AudioSettingsStore.load(this.udid);
         this.populateUI();
         this.runProbe();
+    }
+
+    /**
+     * Have the saved settings at hand again when the device list has bound this
+     * address to another serial since they were read. False when it has not.
+     */
+    private async followBinding(): Promise<boolean> {
+        if (settingsService.bindingOf(this.udid) === this.binding) return false;
+        await settingsService.hydrateDevice(this.udid);
+        this.binding = settingsService.bindingOf(this.udid);
+        return true;
     }
 
     public getTracker(): DeviceTracker {
@@ -122,7 +136,7 @@ export class ConfigureScrcpy extends Modal {
                 port: this.params.port || Number.parseInt(window.location.port, 10) || 80,
                 secure: this.params.secure || false,
             });
-            this.onProbeResult(result);
+            await this.onProbeResult(result);
         } catch (err) {
             this.setStatus(`Probe failed: ${(err as Error).message}`);
         }
@@ -137,12 +151,19 @@ export class ConfigureScrcpy extends Modal {
         this.populateEncoderDropdown('');
         let child;
 
+        // Every wait comes first: from here on the saved settings are read, and
+        // the address must not change hands between two of those reads.
+        const videoCodecs = await this.filterSupportedCodecs(this.detectVideoCodecs(result.videoEncoders));
+        if ((await this.followBinding()) && this.showsSaved) {
+            this.savedAudio = AudioSettingsStore.load(this.udid);
+            this.applyAudioSettings(this.savedAudio);
+        }
+
         // Populate video codec dropdown; one is selected further down
         if (this.videoCodecSelect) {
             while ((child = this.videoCodecSelect.firstChild)) {
                 this.videoCodecSelect.removeChild(child);
             }
-            const videoCodecs = await this.filterSupportedCodecs(this.detectVideoCodecs(result.videoEncoders));
             videoCodecs.forEach((codec) => {
                 const opt = document.createElement('option');
                 opt.value = codec;
@@ -826,6 +847,12 @@ export class ConfigureScrcpy extends Modal {
     };
 
     private loadSettings = (): void => {
+        if (settingsService.bindingOf(this.udid) !== this.binding) {
+            this.followBinding().then(this.loadSettings, (err: Error) =>
+                this.setStatus(`Load failed: ${err.message}`, 'error'),
+            );
+            return;
+        }
         this.showsSaved = true;
         this.updateVideoSettingsForPlayer();
         // With no saved codec to restore, the chosen one stays, with its best encoder
