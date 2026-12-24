@@ -636,6 +636,89 @@ describe('StayAwakeManager: recovering what an earlier session left', () => {
         expect(phone.commands).toEqual([]);
     });
 
+    it('nothing saved leaves no trace, however often it is asked', async () => {
+        const { settings, manager, settled } = setup('3');
+        for (let i = 0; i < 5; i++) manager.recover(SERIAL);
+        expect((manager as unknown as { devices: Map<string, unknown> }).devices.size).toBe(0);
+        await settled();
+        expect(settings.set).not.toHaveBeenCalled();
+        expect([...h.infos, ...h.warnings]).toEqual([]);
+    });
+
+    it('a phone that refuses is asked again every time, and warned about once until it gives in', async () => {
+        const { phone, manager, settled, saved } = setup('7', { [stayAwakeKey(SERIAL)]: '0' });
+        const refuse = () => {
+            throw new Error('SecurityException');
+        };
+        phone.before = refuse;
+        for (let i = 0; i < 4; i++) {
+            manager.recover(SERIAL);
+            await settled();
+        }
+        expect(phone.commands).toHaveLength(4);
+        expect(h.warnings).toHaveLength(1);
+        expect(saved()).toBe('0');
+
+        phone.before = undefined;
+        manager.recover(SERIAL);
+        await settled();
+        expect(phone.value).toBe('0');
+        expect(saved()).toBeNull();
+
+        // A new failure is a new streak.
+        const hold = manager.acquire(SERIAL);
+        await settled();
+        phone.before = refuse;
+        hold.release();
+        await settled();
+        manager.recover(SERIAL);
+        await settled();
+        expect(h.warnings).toHaveLength(2);
+    });
+
+    it('a saved value that cannot be cleared is one streak as well', async () => {
+        const { settings, phone, manager, settled } = setup('7', { [stayAwakeKey(SERIAL)]: '0' });
+        settings.set.mockImplementation(() => {
+            throw new Error('database is locked');
+        });
+        for (let i = 0; i < 3; i++) {
+            manager.recover(SERIAL);
+            await settled();
+        }
+        expect(phone.value).toBe('0');
+        expect(h.warnings).toHaveLength(1);
+    });
+
+    it('a session that turns it on again ends the streak too', async () => {
+        const { phone, manager, settled } = setup('0');
+        for (let i = 0; i < 2; i++) {
+            phone.before = undefined;
+            const hold = manager.acquire(SERIAL);
+            await settled();
+            phone.before = () => {
+                throw new Error('device offline');
+            };
+            hold.release();
+            await settled();
+        }
+        expect(h.warnings).toHaveLength(2);
+    });
+
+    it('a settings store that throws does not reach the caller, and is warned about once', async () => {
+        const phone = fakePhone('7');
+        const manager = new StayAwakeManager({
+            settings: () => {
+                throw new Error('database is not open');
+            },
+            adb: () => phone,
+        });
+        trackerReads(SERIAL);
+        for (let i = 0; i < 3; i++) expect(() => manager.recover(SERIAL)).not.toThrow();
+        expect(await manager.drain(120_000)).toEqual([]);
+        expect(phone.commands).toEqual([]);
+        expect(h.warnings).toHaveLength(1);
+    });
+
     it('does nothing while a session holds the device', async () => {
         const { phone, manager, settled, saved } = setup('0');
         manager.acquire(SERIAL);

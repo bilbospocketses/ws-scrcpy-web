@@ -4,6 +4,7 @@ import { serialReadOn } from './api/pendingLabels';
 import { Config } from './Config';
 import type { AppSettingsStore } from './db/AppSettingsStore';
 import { Logger } from './Logger';
+import { liveStreams } from './liveStreams';
 
 /**
  * "Stay awake" (#1020): while a stream that asked for it is open, Android's
@@ -17,8 +18,9 @@ import { Logger } from './Logger';
  *
  * The original value is saved in `app_settings` before the setting is changed,
  * and cleared only once it is back on the device. So a server that is killed,
- * or a device that drops off mid-stream, leaves a record: `recover` puts the
- * value back when the device is next seen (ControlCenter calls it).
+ * or a device that drops off mid-stream, leaves a record: `recoverAny` puts the
+ * value back, trying on every device poll while the device is connected
+ * (ControlCenter calls it).
  *
  * Everything is keyed by the device's real serial, and only by it, because one
  * phone can be connected over USB and Wi-Fi at once and keeps its serial when
@@ -60,6 +62,12 @@ interface DeviceState {
     tail: Promise<void>;
     /** Steps queued or running. */
     pending: number;
+    /**
+     * The address the last restore failed at, until one succeeds or a session
+     * turns the setting on again. While it is set, further failures are the
+     * same streak and are not logged.
+     */
+    failedAt: string | undefined;
 }
 
 export function stayAwakeKey(serial: string): string {
@@ -86,7 +94,10 @@ function knownSerial(udid: string): string | undefined {
 
 export class StayAwakeManager {
     private readonly log = Logger.for('StayAwake');
+    /** A device is here while it is held, has steps to run, or failed to restore. */
     private readonly devices = new Map<string, DeviceState>();
+    /** The last `recoverAny` could not read the store: said once, not on every poll. */
+    private lookupFailed = false;
 
     constructor(private readonly deps: StayAwakeDeps) {}
 
@@ -136,21 +147,62 @@ export class StayAwakeManager {
 
     /**
      * Put back a value an earlier session left behind on the device at `udid`,
-     * unless a live session is keeping it awake. Does nothing, and runs no adb
-     * command, when nothing is saved for the device or its serial is not known
-     * yet; the tracker calls again once it has read it.
+     * unless a live session is keeping it awake; see `recoverAny`.
      */
     public recover(udid: string): void {
-        const serial = knownSerial(udid);
-        if (!serial) return;
-        const device = this.stateFor(serial);
-        this.enqueue(device, () => this.restoreIfUnheld(device, udid));
+        this.recoverAny([udid]);
+    }
+
+    /**
+     * Put back what earlier sessions left behind on the devices at these
+     * addresses. ControlCenter calls it on every device poll with every
+     * connected address, so a restore that failed is tried again until it
+     * succeeds. Never throws and waits for nothing.
+     *
+     * Almost always nothing is saved, and then a device costs one lookup in the
+     * settings store. A device is also passed over while its serial is not
+     * known, while a live session holds it, and while a step for it is queued
+     * or running, so a slow adb never piles steps up.
+     *
+     * One attempt per device and call. A phone connected twice (USB and Wi-Fi)
+     * is tried at the address after the one that failed last, so a dead
+     * transport never keeps the other from its turn.
+     *
+     * Nothing starts while the streams are stopped, which is when adb is about
+     * to be stopped or is being replaced: the value stays saved for the first
+     * call after that, or for the next server.
+     */
+    public recoverAny(udids: Iterable<string>): void {
+        if (liveStreams.isStopping()) return;
+        const addressesOf = new Map<string, string[]>();
+        for (const udid of udids) {
+            const serial = knownSerial(udid);
+            if (serial) addressesOf.set(serial, [...(addressesOf.get(serial) ?? []), udid]);
+        }
+        try {
+            for (const [serial, addresses] of addressesOf) {
+                const known = this.devices.get(serial);
+                if (known && (known.pending > 0 || known.holders.size > 0)) continue;
+                const settings = this.deps.settings();
+                if (!settings || this.savedOriginal(settings, serial) === undefined) continue;
+                const device = this.stateFor(serial);
+                const last = device.failedAt === undefined ? -1 : addresses.indexOf(device.failedAt);
+                const udid = addresses[(last + 1) % addresses.length]!;
+                this.enqueue(device, () => this.restoreIfUnheld(device, udid));
+            }
+            this.lookupFailed = false;
+        } catch (err) {
+            if (!this.lookupFailed) {
+                this.log.warn(`could not look up the saved stay-awake values: ${(err as Error).message}`);
+            }
+            this.lookupFailed = true;
+        }
     }
 
     /**
      * Wait until every queued step has run, or `timeoutMs` has passed. Returns
-     * the devices whose steps had not finished, which a shutdown leaves for
-     * `recover` at the next start.
+     * the devices whose steps had not finished, whose values stay saved for
+     * `recoverAny`, in this server or the next.
      *
      * A device still being asked for its serial is not waited for. A shutdown
      * releases every session before it drains, and a released session changes
@@ -193,6 +245,7 @@ export class StayAwakeManager {
             on: false,
             tail: Promise.resolve(),
             pending: 0,
+            failedAt: undefined,
         };
         this.devices.set(serial, device);
         return device;
@@ -209,7 +262,9 @@ export class StayAwakeManager {
             .catch((err: unknown) => this.log.warn(`${device.key}: stay awake failed: ${(err as Error).message}`))
             .then(() => {
                 device.pending--;
-                if (device.pending === 0 && device.holders.size === 0) this.devices.delete(device.key);
+                if (device.pending === 0 && device.holders.size === 0 && device.failedAt === undefined) {
+                    this.devices.delete(device.key);
+                }
             });
     }
 
@@ -243,6 +298,7 @@ export class StayAwakeManager {
         // session stays a holder and its release puts the original back.
         await this.deps.adb().shell(udid, `settings put global ${SETTING} ${ON_ANY_CHARGER}`);
         device.on = true;
+        device.failedAt = undefined;
         this.log.info(`${device.key}: stay awake turned on (${SETTING} was ${original})`);
     }
 
@@ -262,14 +318,18 @@ export class StayAwakeManager {
             original === UNSET ? `settings delete global ${SETTING}` : `settings put global ${SETTING} ${original}`;
         try {
             await this.deps.adb().shell(udid, command);
+            settings.set(stayAwakeKey(device.key), null);
         } catch (err) {
-            this.log.warn(
-                `${device.key}: could not restore ${SETTING} to ${original}, will retry when the device is next ` +
-                    `seen: ${(err as Error).message}`,
-            );
+            if (device.failedAt === undefined) {
+                this.log.warn(
+                    `${device.key}: could not restore ${SETTING} to ${original}, will keep trying while the device ` +
+                        `is connected: ${(err as Error).message}`,
+                );
+            }
+            device.failedAt = udid;
             return;
         }
-        settings.set(stayAwakeKey(device.key), null);
+        device.failedAt = undefined;
         this.log.info(`${device.key}: ${SETTING} restored to ${original}`);
     }
 }

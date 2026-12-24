@@ -68,6 +68,10 @@ export class ControlCenter extends BaseControlCenter<GoogDeviceDescriptor> imple
 
             // Poll screen state + device kind for all connected devices (concurrent)
             const connected = Array.from(this.deviceMap.values()).filter((d) => d.isConnected());
+            // A stay-awake restore that failed (#1020) is tried again here: the
+            // device can be back before a poll sees it gone, so waiting for a
+            // state change could wait forever. Queued, never awaited.
+            stayAwake.recoverAny(connected.map((d) => d.udid));
             const checks: Promise<void>[] = [];
             for (const d of connected) {
                 checks.push(d.checkScreenState());
@@ -117,9 +121,10 @@ export class ControlCenter extends BaseControlCenter<GoogDeviceDescriptor> imple
     /**
      * A device that has come online may still hold the stay-awake setting of a
      * session whose restore never ran: the server was killed, or the device
-     * dropped off mid-stream (#1020). Put its own value back once its serial,
-     * which the value is saved under, has been read. Not awaited: tracking the
-     * device never waits for it, and `recover` logs its own outcome.
+     * dropped off mid-stream (#1020). Put its own value back as soon as its
+     * serial, which the value is saved under, has been read; `pollDevices` tries
+     * again if that fails. Not awaited: tracking the device never waits for it,
+     * and `recover` logs its own outcome.
      */
     private recoverStayAwake(device: Device): void {
         void device.whenSighted().then((sighted) => {

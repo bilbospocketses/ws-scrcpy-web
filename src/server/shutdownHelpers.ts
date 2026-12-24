@@ -63,7 +63,7 @@ export async function closeStreamsBeforeAdbStops(log: {
         if (unrestored.length > 0) {
             log.warn(
                 `stay awake not restored yet on ${unrestored.join(', ')}; the old value stays saved and goes back ` +
-                    'when the device is next seen',
+                    'when the server next reaches the device',
             );
         }
     } catch (err) {

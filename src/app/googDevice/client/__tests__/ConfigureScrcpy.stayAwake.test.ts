@@ -20,9 +20,19 @@ vi.mock('../../../player/webCodecsConfig', async (importOriginal) => ({
     probeDecodeSupport: async () => true,
 }));
 
+/** What each opened stream modal was given. */
+const opened = vi.hoisted(() => [] as { udid: string; stayAwake?: boolean }[]);
+vi.mock('../ConnectModal', () => ({
+    ConnectModal: class {
+        constructor(params: { udid: string; stayAwake?: boolean }) {
+            opened.push(params);
+        }
+    },
+}));
+
 import { waitFor } from '../../../../testSupport/waitFor';
 import { settingsService } from '../../../client/SettingsService';
-import type { PlayerClass } from '../../../player/BasePlayer';
+import type { BasePlayer, PlayerClass } from '../../../player/BasePlayer';
 import { WebCodecsPlayer } from '../../../player/WebCodecsPlayer';
 import { ConfigureScrcpy } from '../ConfigureScrcpy';
 import type { DeviceTracker } from '../DeviceTracker';
@@ -39,7 +49,8 @@ const params = { action: 'stream', udid: UDID, hostname: 'localhost', port: 8000
 /** The real dialog, populated and probed, for a device whose saved choice is `stayAwake`. */
 async function openDialog(stayAwake: boolean) {
     vi.spyOn(settingsService, 'getDeviceVideo').mockReturnValue({ stayAwake });
-    new ConfigureScrcpy({} as DeviceTracker, descriptor, 'Fake Phone', params);
+    const tracker = { getDescriptorByUdid: () => descriptor } as unknown as DeviceTracker;
+    new ConfigureScrcpy(tracker, descriptor, 'Fake Phone', params);
     await waitFor(() => expect(document.querySelector('.status-ready')).not.toBeNull());
     const checkbox = document.querySelector<HTMLInputElement>('input[id^="stayAwake_"]')!;
     const label = document.querySelector<HTMLLabelElement>(`label[for="${checkbox.id}"]`)!;
@@ -71,6 +82,33 @@ describe('config modal: stay awake', () => {
 
         button('load').click();
         expect(checkbox.checked).toBe(true);
+    });
+
+    it.each([true, false])('save stores the box as it stands (%s), not as it was saved before', async (ticked) => {
+        const stored = vi.spyOn(settingsService, 'setDeviceVideo').mockReturnValue();
+        const { checkbox, button } = await openDialog(!ticked);
+        checkbox.checked = ticked;
+
+        button('save').click();
+
+        expect(stored).toHaveBeenCalledTimes(1);
+        expect(stored).toHaveBeenCalledWith(UDID, expect.objectContaining({ stayAwake: ticked }));
+    });
+
+    it.each([true, false])('connect opens the stream with the box as it stands (%s)', async (ticked) => {
+        // jsdom has no video decoder, so the player itself is a stand-in.
+        vi.spyOn(StreamClientScrcpy, 'createPlayer').mockReturnValue({
+            setVideoSettings() {},
+        } as unknown as BasePlayer);
+        opened.length = 0;
+        const { checkbox, button } = await openDialog(!ticked);
+        checkbox.checked = ticked;
+
+        button('connect').click();
+
+        await waitFor(() => expect(opened).toHaveLength(1));
+        expect(opened[0]!.udid).toBe(UDID);
+        expect(opened[0]!.stayAwake).toBe(ticked);
     });
 
     it('the tooltip is lowercase and does not claim the setting is for USB power only', async () => {

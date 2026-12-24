@@ -5,9 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
  * A server killed mid-session leaves the phone awake and its old value saved.
- * The value goes back when the phone is next seen, whether it was connected
- * when the server started or came later, and whichever address it comes back
- * on. Drives the real ControlCenter, Device and settings store; only adb is
+ * The value goes back when the phone is connected, whether it was when the
+ * server started or came later, and whichever address it comes back on. A
+ * restore that failed is tried again on every device poll. Drives the real ControlCenter, Device and settings store; only adb is
  * faked.
  */
 vi.mock('../network/MacResolver', () => ({ resolveMac: vi.fn(async () => null) }));
@@ -23,6 +23,7 @@ import { _resetPendingLabelsForTest } from '../api/pendingLabels';
 import { Config } from '../Config';
 import { EnvName } from '../EnvName';
 import { ControlCenter } from '../goog-device/services/ControlCenter';
+import { liveStreams } from '../liveStreams';
 import { stayAwake, stayAwakeKey } from '../stayAwake';
 
 const SERIAL = 'R58N336CRYD';
@@ -143,6 +144,164 @@ describe('a value left by a killed server is restored when the phone is seen', (
         expect(center.getDevice('OTHER0PHONE')?.isConnected()).toBe(true);
         answer('');
         await waitFor(() => expect(savedValue()).toBeNull());
+    });
+
+    describe('while the phone stays connected, on every poll', () => {
+        /** The phone itself: the setting's value, and the addresses it answers at. */
+        let value: string;
+        let answersAt: Set<string>;
+
+        beforeEach(() => {
+            value = '0';
+            answersAt = new Set();
+            onSettings = async (address, cmd) => {
+                if (!answersAt.has(address)) throw new Error(`device '${address}' not found`);
+                if (cmd.startsWith('settings get')) return value;
+                value = cmd.split(' ').pop()!;
+                return '';
+            };
+        });
+
+        /** Connect the phone at `addresses`, in that order, and hold it awake over `held`. */
+        async function heldOver(addresses: string[], held: string) {
+            connected = addresses.map((serial) => ({ serial, state: 'device' }));
+            for (const address of addresses) answersAt.add(address);
+            await center.init();
+            for (const address of addresses) await center.getDevice(address)!.whenSighted(120_000);
+            const hold = stayAwake.acquire(held);
+            await waitFor(() => expect(value).toBe('7'));
+            return hold;
+        }
+
+        async function poll(): Promise<void> {
+            await center.refreshNow();
+            expect(await stayAwake.drain(120_000)).toEqual([]);
+        }
+
+        // Review round 3, case A.
+        it('a USB phone that dropped mid-stream and was back before the next poll', async () => {
+            const hold = await heldOver([SERIAL], SERIAL);
+            answersAt.delete(SERIAL);
+            hold.release();
+            expect(await stayAwake.drain(120_000)).toEqual([]);
+            expect(value).toBe('7');
+
+            // Back before `adb devices` is asked again: no poll sees a change.
+            answersAt.add(SERIAL);
+            await poll();
+
+            expect(value).toBe('0');
+            expect(savedValue()).toBeNull();
+        });
+
+        // Review round 3, case B.
+        it('a phone on USB and Wi-Fi whose Wi-Fi went away for good', async () => {
+            const hold = await heldOver([SERIAL, WIFI], WIFI);
+            answersAt.delete(WIFI);
+            hold.release();
+            expect(await stayAwake.drain(120_000)).toEqual([]);
+
+            connected = [{ serial: SERIAL, state: 'device' }];
+            await poll();
+
+            expect(value).toBe('0');
+            expect(savedValue()).toBeNull();
+        });
+
+        it.each([
+            ['the first', SERIAL, WIFI],
+            ['the second', WIFI, SERIAL],
+        ])('of two transports adb still lists, %s is dead: the other one is reached', async (_which, dead, alive) => {
+            const hold = await heldOver([SERIAL, WIFI], dead);
+            answersAt.delete(dead);
+            hold.release();
+            expect(await stayAwake.drain(120_000)).toEqual([]);
+
+            await poll();
+            await poll();
+            expect(value).toBe('0');
+            expect(savedValue()).toBeNull();
+
+            // Done over one of them, so the other has nothing left to do.
+            const commands = settingsCommands.length;
+            expect(settingsCommands.at(-1)).toBe(`${alive} ${RESTORE}`);
+            await poll();
+            await poll();
+            expect(settingsCommands).toHaveLength(commands);
+        });
+
+        it('a phone with nothing saved costs no command', async () => {
+            connected = [{ serial: SERIAL, state: 'device' }];
+            await center.init();
+            await center.getDevice(SERIAL)!.whenSighted(120_000);
+            for (let i = 0; i < 5; i++) await poll();
+            expect(settingsCommands).toEqual([]);
+        });
+
+        it('a restore that hangs holds up no poll, and no second one is queued behind it', async () => {
+            const hold = await heldOver([SERIAL], SERIAL);
+            answersAt.delete(SERIAL);
+            hold.release();
+            expect(await stayAwake.drain(120_000)).toEqual([]);
+            let fail!: (err: Error) => void;
+            onSettings = () => new Promise((_resolve, reject) => (fail = reject));
+            settingsCommands.length = 0;
+
+            // Each poll resolves although the restore has not been answered.
+            for (let i = 0; i < 5; i++) await center.refreshNow();
+            expect(settingsCommands).toEqual([`${SERIAL} ${RESTORE}`]);
+
+            // It fails, so any step queued behind it would now try in turn.
+            onSettings = async () => '';
+            fail(new Error('adb timed out'));
+            expect(await stayAwake.drain(120_000)).toEqual([]);
+            expect(settingsCommands).toHaveLength(1);
+            expect(savedValue()).toBe('0');
+
+            await poll();
+            expect(settingsCommands).toHaveLength(2);
+            expect(savedValue()).toBeNull();
+        });
+
+        it('a live session is not disturbed', async () => {
+            const hold = await heldOver([SERIAL], SERIAL);
+            const commands = settingsCommands.length;
+            for (let i = 0; i < 5; i++) await poll();
+            expect(settingsCommands).toHaveLength(commands);
+            expect(value).toBe('7');
+            hold.release();
+            await poll();
+            expect(value).toBe('0');
+        });
+
+        it('waits while adb is being stopped, and goes on once the server carries on', async () => {
+            const hold = await heldOver([SERIAL], SERIAL);
+            answersAt.delete(SERIAL);
+            hold.release();
+            expect(await stayAwake.drain(120_000)).toEqual([]);
+            answersAt.add(SERIAL);
+            const commands = settingsCommands.length;
+
+            liveStreams.closeAllForShutdown();
+            try {
+                for (let i = 0; i < 3; i++) await poll();
+                // A phone coming online in that window must not start one either.
+                connected = [];
+                await poll();
+                connected = [{ serial: SERIAL, state: 'device' }];
+                await poll();
+                await center.getDevice(SERIAL)!.whenSighted(120_000);
+                await poll();
+                expect(settingsCommands).toHaveLength(commands);
+                expect(savedValue()).toBe('0');
+            } finally {
+                liveStreams.cancelStop();
+            }
+
+            await poll();
+            expect(value).toBe('0');
+            expect(savedValue()).toBeNull();
+        });
     });
 
     it('leaves a phone alone that a live session is keeping awake', async () => {
