@@ -1,3 +1,4 @@
+import { AdbDaemonManager } from './AdbDaemonManager';
 import { liveStreams } from './liveStreams';
 import { stayAwake } from './stayAwake';
 import { type ReapOwnAdbDeps, reapOwnAdbOnWindows } from './util/reapOwnAdb';
@@ -89,8 +90,8 @@ export interface GracefulShutdownSteps {
 
 /**
  * The teardown `gracefulShutdown` in index.ts runs: close the open streams, put
- * back the stay-awake settings they held, stop the adb daemon we own and
- * release the running services, then the store.
+ * back the stay-awake settings they held, stop the adb daemon we own for good
+ * and release the running services, then the store.
  * Lives here rather than in index.ts so its ORDER can be tested; index.ts keeps
  * the run-once guard.
  */
@@ -99,6 +100,9 @@ export async function runGracefulShutdown(steps: GracefulShutdownSteps): Promise
     const platform = steps.platform ?? process.platform;
     // FIRST, before kill-server.
     await closeStreamsBeforeAdbStops(log);
+    // For the rest of this process: a device poll or any other call that comes
+    // late would start adb again and leave it behind.
+    AdbDaemonManager.keepStopped();
     log.info('Stopping adb daemon (kill-server) ...');
     try {
         await steps.killAdbServer();

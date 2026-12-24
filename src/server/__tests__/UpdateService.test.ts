@@ -6,6 +6,7 @@ import type { UpdateInfo, UpdateOptions, VelopackAsset } from 'velopack';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { waitFor } from '../../testSupport/waitFor';
 import { AdbClient } from '../AdbClient';
+import { AdbDaemonManager } from '../AdbDaemonManager';
 import { _resetPendingLabelsForTest, applyPendingLabels } from '../api/pendingLabels';
 import { getAppVersion } from '../appVersion';
 import { Config } from '../Config';
@@ -268,6 +269,8 @@ describe('UpdateService', () => {
         // next test.
         liveStreams.closeAllForShutdown();
         liveStreams.cancelStop();
+        // An apply that worked keeps adb stopped until the process exits.
+        AdbDaemonManager._resetForTest();
         vi.unstubAllGlobals();
         // Back to the real version (vi.fn's original implementation).
         vi.mocked(getAppVersion).mockReset();
@@ -2570,6 +2573,7 @@ describe('UpdateService', () => {
         };
         liveStreams.add(stream);
         const killSpy = vi.spyOn(AdbClient.prototype, 'killServer').mockResolvedValue(undefined);
+        const adbKeptStopped: boolean[] = [];
         const svc = new UpdateService({
             platform: 'win32',
             installRoot: '/fake',
@@ -2578,6 +2582,7 @@ describe('UpdateService', () => {
                 fakeMgr({
                     checkForUpdatesAsync: async () => fakeUpdateInfo('0.2.0'),
                     waitExitThenApplyUpdate: () => {
+                        adbKeptStopped.push(AdbDaemonManager.isKeptStopped());
                         throw new Error('velopack apply failed');
                     },
                 }),
@@ -2595,6 +2600,9 @@ describe('UpdateService', () => {
 
         expect(closed).toBe(1);
         expect(liveStreams.isStopping()).toBe(false);
+        // Nothing could start adb up to the hand-off; now it may again.
+        expect(adbKeptStopped).toEqual([true]);
+        expect(AdbDaemonManager.isKeptStopped()).toBe(false);
         // The hand-off did not happen, so its markers are gone too.
         expect(fs.existsSync(Config.getInstance().applyUpdatePendingMarkerPath)).toBe(false);
         expect(fs.existsSync(Config.getInstance().suppressBrowserOpenMarkerPath)).toBe(false);

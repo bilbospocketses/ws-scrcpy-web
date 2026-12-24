@@ -12,6 +12,8 @@ const WAIT_FOR_BINARY_MS = 5 * 60 * 1000;
 const DAEMON_START_TIMEOUT_MS = 30_000;
 const KILL_SERVER_TIMEOUT_MS = 5_000;
 const POLL_INTERVAL_MS = 250;
+/** How long a stop waits for adb clients that were already running (`stopServer`). */
+const CLIENTS_END_MS = 1_000;
 
 export interface EnsureReadyOpts {
     /**
@@ -37,11 +39,18 @@ export interface EnsureReadyOpts {
  *  - ready: daemon believed up; ensureReady() returns immediately.
  *  - killed: kill() invoked; next ensureReady() re-spawns.
  *
+ * Over all of it stands `keepStopped()`: while a shutdown or an update needs adb
+ * to stay stopped, ensureReady() refuses in every state.
+ *
  * Single-flight: concurrent ensureReady() callers share one in-flight spawn
  * via the `inflight` field.
  */
 export class AdbDaemonManager {
     private static instances = new Map<string, AdbDaemonManager>();
+    /** Everyone who needs adb to stay stopped just now; see `keepStopped`. */
+    private static readonly stops = new Set<symbol>();
+    /** adb processes this server started that have not ended yet. */
+    private static readonly clients = new Set<Promise<unknown>>();
 
     private state: State = 'idle';
     private inflight: Promise<void> | null = null;
@@ -63,6 +72,106 @@ export class AdbDaemonManager {
     /** Test-only: clear instance cache so each test starts fresh. */
     static _resetForTest(): void {
         AdbDaemonManager.instances.clear();
+        AdbDaemonManager.stops.clear();
+        AdbDaemonManager.clients.clear();
+    }
+
+    /**
+     * From now until the returned function is called, nothing in this server
+     * starts adb. For a graceful shutdown (which never calls it), an app update
+     * (when the apply failed) and an adb update (when it is over, done or
+     * failed). Each has its own, so an update that ends does not let adb start
+     * under a shutdown that began meanwhile.
+     *
+     * Every adb CLIENT is refused, not only `start-server`: a client that finds
+     * no server starts one by itself. On Windows either would also hold
+     * `adb.exe` while it is being replaced. A refused call fails at once with
+     * `AdbExecError('stopped')`.
+     */
+    static keepStopped(): () => void {
+        const stop = Symbol('adb stop');
+        AdbDaemonManager.stops.add(stop);
+        return () => {
+            AdbDaemonManager.stops.delete(stop);
+        };
+    }
+
+    static isKeptStopped(): boolean {
+        return AdbDaemonManager.stops.size > 0;
+    }
+
+    /**
+     * Throws while adb is kept stopped. Anything that runs the adb binary
+     * outside `AdbClient` calls this immediately before it does.
+     */
+    static assertMayRun(adbPath: string, args: readonly string[]): void {
+        if (AdbDaemonManager.isKeptStopped()) {
+            throw new AdbExecError(
+                'stopped',
+                adbPath,
+                args,
+                new Error('adb is stopped while the server shuts down or an update replaces files'),
+            );
+        }
+    }
+
+    /** Note a running adb process, so that a stop can wait for it (`stopServer`). */
+    static track<T>(client: Promise<T>): Promise<T> {
+        AdbDaemonManager.clients.add(client);
+        const forget = () => void AdbDaemonManager.clients.delete(client);
+        client.then(forget, forget);
+        return client;
+    }
+
+    /**
+     * Stop the adb server with `kill` (an `adb kill-server`), for good while it
+     * is kept stopped.
+     *
+     * One kill is not enough then: a client started a moment earlier may not
+     * have reached the server yet, find it gone and start a new one. So this
+     * waits for the clients that were running, which end quickly once their
+     * server is gone, and if there were any it kills once more. No client can
+     * start after that. The wait is bounded, because one that hangs has long
+     * been connected and cannot start a server any more.
+     *
+     * Throws what the first kill threw, unless the second one succeeded.
+     */
+    static async stopServer(kill: () => Promise<unknown>): Promise<void> {
+        for (const manager of AdbDaemonManager.instances.values()) manager.forgetServer();
+        const running = [...AdbDaemonManager.clients];
+        if (!AdbDaemonManager.isKeptStopped() || running.length === 0) {
+            await kill();
+            return;
+        }
+        let failure: unknown;
+        try {
+            await kill();
+        } catch (err) {
+            // Not the end of it: a server that is only just starting is not
+            // there to be killed yet.
+            failure = err;
+        }
+        let timer: NodeJS.Timeout | undefined;
+        await Promise.race([
+            Promise.allSettled(running),
+            new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, CLIENTS_END_MS);
+            }),
+        ]);
+        clearTimeout(timer);
+        try {
+            await kill();
+        } catch {
+            // Usual: none was started again, and adb exits 1 for that.
+            if (failure !== undefined) throw failure;
+        }
+    }
+
+    /** The server is about to be gone, whoever started it. */
+    private forgetServer(): void {
+        if (this.state === 'idle') return;
+        this.state = 'killed';
+        this.inflight = null;
     }
 
     isReady(): boolean {
@@ -74,6 +183,7 @@ export class AdbDaemonManager {
     }
 
     async ensureReady(opts: EnsureReadyOpts = {}): Promise<void> {
+        AdbDaemonManager.assertMayRun(this.adbPath, ['start-server']);
         if (this.state === 'ready') return;
         if (!this.inflight) {
             this.inflight = this.spawnLifecycle();
@@ -129,16 +239,16 @@ export class AdbDaemonManager {
      */
     async kill(): Promise<void> {
         if (this.state === 'idle' || this.state === 'killed') return;
-        this.state = 'killed';
-        this.inflight = null;
-        await this.executeKillServer();
+        this.forgetServer();
+        await AdbDaemonManager.stopServer(() => this.executeKillServer());
     }
 
     private async spawnLifecycle(): Promise<void> {
         this.state = 'starting';
         try {
             await this.waitForBinary(WAIT_FOR_BINARY_MS);
-            await this.spawnDetachedDaemon(DAEMON_START_TIMEOUT_MS);
+            AdbDaemonManager.assertMayRun(this.adbPath, ['start-server']);
+            await AdbDaemonManager.track(this.spawnDetachedDaemon(DAEMON_START_TIMEOUT_MS));
             // If kill() ran during the in-flight spawn, state is already
             // 'killed' — don't overwrite it back to 'ready'.
             if (this.state === 'starting') {
@@ -162,6 +272,8 @@ export class AdbDaemonManager {
     protected async waitForBinary(timeoutMs: number): Promise<void> {
         const deadline = Date.now() + timeoutMs;
         while (!fs.existsSync(this.adbPath)) {
+            // A stop ends the wait too, or it would keep the process alive.
+            AdbDaemonManager.assertMayRun(this.adbPath, ['start-server']);
             if (Date.now() >= deadline) {
                 throw new AdbExecError(
                     'spawn',

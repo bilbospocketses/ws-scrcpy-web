@@ -6,6 +6,7 @@ import { ChannelCode } from '../../../common/ChannelCode';
 import type { Multiplexer } from '../../../packages/multiplexer/Multiplexer';
 import type { Message } from '../../../types/Message';
 import type { XtermClientMessage, XtermServiceParameters } from '../../../types/XtermMessage';
+import { AdbDaemonManager } from '../../AdbDaemonManager';
 import { Config } from '../../Config';
 import { Logger } from '../../Logger';
 import { Mw, type RequestParameters } from '../../mw/Mw';
@@ -119,7 +120,15 @@ export class RemoteShell extends Mw {
         // don't have. Resolves to <deps>/adb/adb.exe per the Local
         // Dependencies Only rule.
         const file = Config.getInstance().adbPath;
-        const term = handle.pty.spawn(file, ['-s', params.udid, 'shell'], {
+        const args = ['-s', params.udid, 'shell'];
+        try {
+            AdbDaemonManager.assertMayRun(file, args);
+        } catch (err) {
+            // Say so in the terminal's window instead of leaving it blank.
+            this.ws.close(4500, closeReason(`[${RemoteShell.TAG}] ${(err as Error).message}`));
+            throw err;
+        }
+        const term = handle.pty.spawn(file, args, {
             name: 'xterm-256color',
             cols,
             rows,

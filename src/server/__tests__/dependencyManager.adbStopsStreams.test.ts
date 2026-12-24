@@ -53,6 +53,7 @@ vi.mock('../Config', () => ({
 
 import { waitFor } from '../../testSupport/waitFor';
 import { AdbClient } from '../AdbClient';
+import { AdbDaemonManager } from '../AdbDaemonManager';
 import { _resetPendingLabelsForTest, applyPendingLabels } from '../api/pendingLabels';
 import { DependencyManager } from '../DependencyManager';
 import { liveStreams } from '../liveStreams';
@@ -149,6 +150,28 @@ describe('DependencyManager.update("adb") with a stream open', () => {
         expect(stopping).toBe(true);
         expect(liveStreams.isStopping()).toBe(false);
     });
+
+    it.each(['works', 'has a file that cannot be copied'] as const)(
+        'keeps adb stopped until its files are replaced, and no longer (the copy %s)',
+        async (copy) => {
+            const during: boolean[] = [];
+            const mgr = manager(copy);
+            h.onKillServer = () => during.push(AdbDaemonManager.isKeptStopped());
+            const replace = (mgr as any).replaceAdbFiles.bind(mgr);
+            vi.spyOn(mgr as any, 'replaceAdbFiles').mockImplementation(async (...args: unknown[]) => {
+                try {
+                    await replace(...args);
+                } finally {
+                    during.push(AdbDaemonManager.isKeptStopped());
+                }
+            });
+            // The restore, before it, still ran adb.
+            await mgr.update('adb');
+            expect(h.order).toContain('restore');
+            expect(during).toEqual([true, true]);
+            expect(AdbDaemonManager.isKeptStopped()).toBe(false);
+        },
+    );
 
     it('accepts streams again after an install that failed', async () => {
         const result = await manager('has a file that cannot be copied').update('adb');

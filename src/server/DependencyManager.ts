@@ -9,6 +9,7 @@ import { promisify } from 'util';
 import { SERVER_JAR_SHA256, SERVER_VERSION } from '../common/Constants';
 import type { DependencyInfo, LatestLookup, UpdateResult } from '../common/DependencyTypes';
 import { compareVersions, DependencyStatus } from '../common/DependencyTypes';
+import { AdbDaemonManager } from './AdbDaemonManager';
 import {
     type AuthenticodeChecker,
     defaultAuthenticodeChecker,
@@ -1312,15 +1313,21 @@ export class DependencyManager {
         // server goes on running, so the stop is cancelled afterwards, unless
         // it was already under way for another reason.
         const startsTheStop = !liveStreams.isStopping();
+        let allowAdb: (() => void) | undefined;
         try {
             await closeStreamsBeforeAdbStops(log);
+            // Until the files are replaced or that has failed, nothing in the
+            // server runs adb: the next device poll would start the old one
+            // again, and on Windows hold adb.exe under the swap.
+            allowAdb = AdbDaemonManager.keepStopped();
             try {
-                await execFileAsync(adbExe, ['kill-server'], { timeout: 5000 });
+                await AdbDaemonManager.stopServer(() => execFileAsync(adbExe, ['kill-server'], { timeout: 5000 }));
             } catch {
                 // ADB may not be running
             }
             await this.replaceAdbFiles(platformToolsDir, destDir, adbExe, platform);
         } finally {
+            allowAdb?.();
             if (startsTheStop) liveStreams.cancelStop();
         }
     }

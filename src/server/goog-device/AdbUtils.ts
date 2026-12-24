@@ -5,6 +5,7 @@ import AdbProtocol from '../../common/AdbProtocol';
 import type { Multiplexer } from '../../packages/multiplexer/Multiplexer';
 import type { FileStats } from '../../types/FileStats';
 import { AdbClient } from '../AdbClient';
+import { AdbDaemonManager } from '../AdbDaemonManager';
 import { Config } from '../Config';
 import { shArg } from '../security/deviceInput';
 
@@ -148,13 +149,14 @@ export class AdbUtils {
     public static async pipePullFileToStream(serial: string, pathString: string, stream: Multiplexer): Promise<void> {
         try {
             // Use adb exec-out to stream binary file content
-            const { stdout } = await execFileAsync(
-                Config.getInstance().adbPath,
-                ['-s', serial, 'exec-out', `cat ${shArg(pathString)}`],
-                {
+            const adbPath = Config.getInstance().adbPath;
+            const args = ['-s', serial, 'exec-out', `cat ${shArg(pathString)}`];
+            AdbDaemonManager.assertMayRun(adbPath, args);
+            const { stdout } = await AdbDaemonManager.track(
+                execFileAsync(adbPath, args, {
                     maxBuffer: 50 * 1024 * 1024,
                     encoding: 'buffer',
-                },
+                }),
             );
             const data = stdout as unknown as Buffer;
             // Send in chunks of 64KB (matches ADB sync protocol typical chunk size)

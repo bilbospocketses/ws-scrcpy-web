@@ -33,6 +33,7 @@ export class Device extends TypedEmitter<DeviceEvents> {
     private static readonly INITIAL_UPDATE_TIMEOUT = 1500;
     private static readonly MAX_UPDATES_COUNT = 7;
     private connected = true;
+    private released = false;
     private pidDetectionVariant: PID_DETECTION = PID_DETECTION.UNKNOWN;
     private adbClient: AdbClient;
     private properties?: Record<string, string> | undefined;
@@ -111,6 +112,23 @@ export class Device extends TypedEmitter<DeviceEvents> {
 
     public isConnected(): boolean {
         return this.connected;
+    }
+
+    /**
+     * The tracker is stopping. Ends what this device still has pending, above
+     * all the retries of a read, which go on for minutes on a phone with no
+     * network address and kept the process alive that long. Nothing is read or
+     * emitted afterwards.
+     */
+    public release(): void {
+        this.released = true;
+        this.connected = false;
+        this.stateGeneration++;
+        clearTimeout(this.updateTimeoutId);
+        this.updateTimeoutId = undefined;
+        clearTimeout(this.throttleTimeoutId);
+        this.throttleTimeoutId = undefined;
+        this.settleSightingWaiters(false);
     }
 
     /**
@@ -476,6 +494,7 @@ export class Device extends TypedEmitter<DeviceEvents> {
     }
 
     private emitUpdate(setUpdateTime = true): void {
+        if (this.released) return;
         const THROTTLE = 300;
         const now = Date.now();
         const time = now - this.lastEmit;

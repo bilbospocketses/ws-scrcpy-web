@@ -845,7 +845,24 @@ adb daemon with `adb kill-server`, then on Windows reaps whatever is left of
 The streams go first because `kill-server` kills each session's scrcpy-server, and a session still open then took its
 failure path (§11.4) and the viewer saw `stream failed: scrcpy-server exited (...)` over a stop they asked for. Closing
 with 1001 (Going Away, a normal end to the browser) also releases the session, so the exit that `kill-server` causes
-finds it already released. Every path that stops adb takes these first two steps through one function,
+finds it already released.
+
+**Once adb is stopped, it stays stopped.** While a shutdown, an app update or an adb update needs adb stopped, nothing in
+the server starts it: each holds `AdbDaemonManager.keepStopped()`, taken after the stay-awake restores and before
+`kill-server`. A shutdown never gives it back; an app update does when the apply fails, an adb update when the files are
+replaced or that has failed. Meanwhile every adb call is refused at once with `AdbExecError('stopped')`, the clients that run
+the binary themselves included (`shellSpawn`, a terminal, a file download), because an adb client that finds no server
+starts one. On Windows this also keeps `adb.exe` free during the file swap. A client that was just starting at that moment
+could still start a server, so `AdbDaemonManager.stopServer()` waits up to 1 s for the clients already running to end and
+then runs `kill-server` a second time. Before this, the next 5 s device poll started adb again after every stop.
+
+**What ends with the process.** `ControlCenter.release()` clears its poll timer and releases its devices, whose retries of a
+failed read run for minutes. There is one start and one timer however many callers `init()` has: the service start and the
+first browser's device list used to run a start each, `release()` cleared one of the two timers, and the other kept the process
+alive until the 10 s exit watchdog. A signal stop now takes about 2 s, the pause `index.ts` makes on purpose. Work that
+is still running can make it longer, up to the watchdog: a dependency download or install, and a network scan.
+
+Every path that stops adb takes the first two steps, closing the streams and waiting for the restores, through one function,
 `closeStreamsBeforeAdbStops()`: this shutdown, an update's pre-apply hygiene, and an adb update from the Dependencies
 panel (`DependencyManager.installAdb`). It never throws, so it cannot fail an update. The exit-75 restarts (`DependencyManager.requestRestart`, and `scheduleRestart` in
 `src/server/api/restartRequest.ts`, which both a port change (`scheduleRestartForPortChange`) and Settings → Server's
@@ -2285,7 +2302,7 @@ The in-app updater uses [Velopack](https://velopack.io/) to apply full-applicati
   - Windows local mode: after `apply-update-verify.json` is written, just before the operation-server is spawned. A manifest that cannot be written fails the apply before this point: `applyUpdate` throws, the API answers 500 and the server keeps running with its streams and adb untouched. (Until the U1 merge that failure was answered like a hand-off, so the server exited without an update.)
   - Linux, every mode: after the AppImage download and its `SHA256SUMS` check and, on a machine-wide install, after the `pkexec` swap, just before the `--linux-apply` helper is spawned (section 22.5).
 
-  Until then it ran first thing in `applyUpdate`. So a canceled password prompt, a failed download or a bad checksum left the server running with adb stopped and every stream closed, and with markers telling the next start an update was under way. One failure can still follow the hygiene and leave the server up: `waitExitThenApplyUpdate` throwing in Windows service mode. Its hand-off markers are removed, as on the other failed paths, and a second apply started while one is running is refused (`apply already in progress`). adb then comes back by itself, because `kill-server` leaves `AdbDaemonManager` in `killed` and the next adb call (the device poll included) restarts the daemon. New streams are accepted, but the streams that were closed stay closed.
+  Until then it ran first thing in `applyUpdate`. So a canceled password prompt, a failed download or a bad checksum left the server running with adb stopped and every stream closed, and with markers telling the next start an update was under way. One failure can still follow the hygiene and leave the server up: `waitExitThenApplyUpdate` throwing in Windows service mode. Its hand-off markers are removed, as on the other failed paths, and a second apply started while one is running is refused (`apply already in progress`). adb then comes back by itself: the failed apply lets it start again (section 9.1), and the next adb call, at the latest the next device poll, starts the daemon. New streams are accepted, but the streams that were closed stay closed.
 - **A settings change reaches the running service (beta.179).** `channel`, `githubOwner` and
   `updateCheckIntervalMinutes` live in `config.json`, but the timer and the feed belong to the running
   `UpdateService`, so every route that writes them also calls `applyUpdaterConfigChange(svc, before, after)`
