@@ -32,6 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **docs: the README's glibc requirement says 2.34, not 2.31.** The node-pty prebuilts have had a 2.34 floor since 0.5.12 (#992), so RHEL 9, Ubuntu 22.04 and Debian 12 or newer work, and Ubuntu 20.04 or Debian 11 cannot load the terminal binary.
 - **docs(e2e): the e2e README says how a spec waits.** A new section, "Waits are hang guards, never speed checks", points at `WAIT_MS` and `TEST_MS` in `support/timeouts.ts` and at the no-progress download waits in `support/downloadWait.ts` (#996), so a new spec does not reintroduce a short timeout.
 
+### Fixed
+- **One sound packet the browser cannot decode no longer silences the rest of the stream.** The browser closes its audio decoder when it rejects a packet, and the page only logged the error, so a single empty or invalid Opus, AAC or FLAC packet meant no sound until the stream was reopened. An empty packet is now dropped, and after an error a new decoder takes over with the same codec settings, so the packets after it play. A stream that is rejected throughout does not retry forever: after 10 errors in a row with nothing decoded, the browser console says once that sound is off and why. Closing a stream while its audio is still starting no longer logs `Failed to start audio` (`src/app/audio/AudioPlayer.ts`).
+- **The server log now shows whether the device sent any sound.** It named only the audio codec, so "the device sends no sound" and "the browser does not play it" looked the same. It now logs the first audio config packet and the first audio packet, and every session ends with an `audio summary` line (config, packets, bytes) after its `stream summary`, whose format is unchanged (`src/server/StreamDiagnostics.ts`).
+
 ### Security
 - **Three npm packages with known advisories are updated:** `minimatch` 11.0.19 (GHSA-g3hv-75wg-m249, GHSA-c859-jr93-m5j4), `parse5` 8.1.1 (GHSA-wp8c-jm64-5g84) and `semver` 7.8.6 (GHSA-rfgr-cjwv-66j6). `npm audit` reports none.
 

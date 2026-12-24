@@ -740,6 +740,9 @@ export class ScrcpyConnection extends Mw {
         // Audio: TCP → channel 1 → WS
         this.audioReader = new FrameReader(this.audioSocket!);
         this.audioReader.onFrame((frame) => {
+            // Counted as the device sent it, before the gate below can shed it.
+            const line = this.diagnostics.noteAudio(frame.type, frame.data.length);
+            if (line) log.info(line);
             if (!this.congestion.audio(frame.type, this.ws.bufferedAmount)) return;
             let pts = frame.pts;
             if (frame.type === 'config') pts |= ScrcpyConnection.PTS_FLAG_CONFIG;
@@ -882,6 +885,7 @@ export class ScrcpyConnection extends Mw {
             this.keyframeTimer = undefined;
         }
         log.info(`${this.serial}: ${this.diagnostics.summary()}`);
+        log.info(`${this.serial}: ${this.diagnostics.audioSummary()}`);
 
         this.releaseResources();
         super.release();

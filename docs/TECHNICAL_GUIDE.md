@@ -378,12 +378,15 @@ See [8.3](#83-codec-support-probing-and-the-firefox-quirk) for the check that ru
 ```
 ScrcpyDemuxer (channel 1)
     -> AudioPlayer.pushFrame(data, pts, isConfig)
-        -> isConfig? Store configData, (re)configure decoder
+        -> empty? Drop it
         -> raw? pushRawPcm() -> convert S16LE -> Float32 -> worklet
+        -> isConfig? Store configData, (re)configure decoder
         -> else: AudioDecoder.decode() -> postDecodedAudio() -> worklet
 ```
 
 The `AudioContext` is created with `latencyHint: 'interactive'` and `sampleRate: 48000`. A `GainNode` between the worklet and destination provides volume control.
+
+**Decoder errors.** WebCodecs closes an `AudioDecoder` that reports an error, and a closed decoder never decodes again. `AudioPlayer` therefore replaces it with a new one, configured with the same codec and the stored config packet, so the next packet plays; a `decode()` or `configure()` that throws is handled the same way. The console gets one `[AudioPlayer] Decoder error` line per run of errors. After `MAX_DECODER_ERRORS_IN_A_ROW` (10) errors with no decoded frame in between, the player stops rebuilding and logs once that sound is off and why. Nothing in the UI reports it. Whether the device sent any sound at all is in the server log's `audio summary` line (25.6).
 
 ### 4.3 PcmWorklet Ring Buffer
 
@@ -2655,6 +2658,19 @@ handed to the device, so it can be diffed directly against a working
 `scrcpy --verbosity=debug` run on the same hardware — `serializeOptions` alone
 cannot be, since it omits anything left at its default.
 
+A second line does the same for a stream with a picture and no sound. It counts
+what the device sent, before anything is shed for a slow browser (25.12):
+
+```
+audio summary after 15005ms: codec=opus config=1 packets=702
+  total=214.6 kB (first config 2391ms, first packet 2402ms)
+```
+
+`packets=0` means the device sent no sound. Packets counted and nothing heard puts
+the fault in the browser, whose console then has the `[AudioPlayer]` lines of 4.2.
+`config=0` matters for AAC and FLAC, which cannot be decoded without it; raw audio
+has no config packet. With audio off the line reads `codec=disabled` and all zeros.
+
 ### 25.7 `TypedEmitter` and Node's reserved `'error'` event
 
 Not a black-screen cause, but it lives in the same failure neighborhood and is
@@ -2708,7 +2724,7 @@ its type map says.
 | `src/app/player/WebCodecsPlayer.ts` | Keyframe gate, decode watchdog, `recoverDecoder` |
 | `src/app/player/webCodecsConfig.ts` | `CONFIGLESS_CODECS`, decode-support probe |
 | `src/common/StreamUrlParams.ts` | `buildVideoCodecOptions` and why the interval is not a lever |
-| `src/server/StreamDiagnostics.ts` | Server-side frame-path counters; names which of these causes is in play |
+| `src/server/StreamDiagnostics.ts` | Server-side frame-path counters; names which of these causes is in play, and counts the audio packets the device sent |
 | `src/server/audioCodecFallback.ts` | `chooseAudioCodec` — 25.10; empty encoder list means unknown, not none |
 | `src/server/util/closingWatchdog.ts` | `watchForStuckClosing` — 25.11; terminates a stream socket stuck in CLOSING so the device is released |
 | `src/server/StreamCongestion.ts` | Sheds video and audio past 4 MiB unsent and resumes at a keyframe — 25.12 |

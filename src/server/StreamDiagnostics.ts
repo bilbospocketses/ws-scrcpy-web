@@ -42,6 +42,9 @@ export class StreamDiagnostics {
     private readonly counts: Record<FrameKind, number> = { config: 0, keyframe: 0, frame: 0 };
     private readonly firstAt: Partial<Record<FrameKind, number>> = {};
     private bytes = 0;
+    private readonly audioCounts = { config: 0, packet: 0 };
+    private readonly audioFirstAt: Partial<Record<'config' | 'packet', number>> = {};
+    private audioBytes = 0;
     private dropped = 0;
     private droppedReported = false;
     private stallReported = false;
@@ -79,6 +82,29 @@ export class StreamDiagnostics {
         this.firstAt[kind] = elapsed;
         const label = kind === 'config' ? 'CONFIG packet' : kind === 'keyframe' ? 'KEYFRAME' : 'media frame';
         return `first ${label} after ${elapsed}ms (${human(byteLength)})`;
+    }
+
+    /**
+     * Records one packet from the device's audio socket, and returns a line for
+     * the first config and the first sound packet only. Kept apart from the
+     * video counters: `stallReport` and the keyframe request read those, and
+     * sound must not make a stream with no picture look healthy.
+     *
+     * With no sound in the browser, `packets=0` means the device sends none and a
+     * growing count means it does, so the fault is in the browser. For AAC and
+     * FLAC the config matters as well: the browser cannot decode without it.
+     */
+    noteAudio(kind: FrameKind, byteLength: number): string | undefined {
+        const audioKind = kind === 'config' ? 'config' : 'packet';
+        this.audioCounts[audioKind] += 1;
+        this.audioBytes += byteLength;
+        if (this.audioFirstAt[audioKind] !== undefined) {
+            return undefined;
+        }
+        const elapsed = this.now() - this.startedAt;
+        this.audioFirstAt[audioKind] = elapsed;
+        const label = audioKind === 'config' ? 'CONFIG packet' : 'packet';
+        return `first audio ${label} after ${elapsed}ms (${human(byteLength)})`;
     }
 
     /**
@@ -159,6 +185,23 @@ export class StreamDiagnostics {
             `stream summary after ${total}ms:${codec} config=${this.counts.config} keyframe=${this.counts.keyframe} ` +
             `frame=${this.counts.frame} total=${human(this.bytes)}${drops} ` +
             `(first config ${el('config')}, first keyframe ${el('keyframe')}, first frame ${el('frame')})`
+        );
+    }
+
+    /**
+     * End-of-session line for the audio socket, the companion of `summary()`. A
+     * line of its own because qa-harness parses the stream summary (row 8.15),
+     * whose format must not change.
+     */
+    audioSummary(): string {
+        const el = (k: 'config' | 'packet') =>
+            this.audioFirstAt[k] === undefined ? 'never' : `${this.audioFirstAt[k]}ms`;
+        const total = this.now() - this.startedAt;
+        const codec = this.metadata ? ` codec=${this.metadata.audioCodec}` : '';
+        return (
+            `audio summary after ${total}ms:${codec} config=${this.audioCounts.config} ` +
+            `packets=${this.audioCounts.packet} total=${human(this.audioBytes)} ` +
+            `(first config ${el('config')}, first packet ${el('packet')})`
         );
     }
 

@@ -2,6 +2,12 @@
 import { PCM_WORKLET_NAME, PCM_WORKLET_SOURCE } from './PcmWorklet';
 import { decodeS16LEToFloat32Planar } from './pcmConvert';
 
+/**
+ * After this many decoder errors in a row, with nothing decoded in between, the
+ * browser is not going to play this stream and the player stops rebuilding.
+ */
+export const MAX_DECODER_ERRORS_IN_A_ROW = 10;
+
 export class AudioPlayer {
     // Explicit `| undefined` (matching `configData` below) because
     // `exactOptionalPropertyTypes` is on: stop() clears these back to
@@ -13,6 +19,8 @@ export class AudioPlayer {
     private started = false;
     private workletReady = false;
     private configData?: Uint8Array | undefined;
+    /** Decoder errors since the last decoded frame. */
+    private decoderErrors = 0;
 
     constructor(private readonly codec: string) {}
 
@@ -20,40 +28,91 @@ export class AudioPlayer {
         if (this.started) return;
         this.started = true;
 
-        this.audioContext = new AudioContext({ latencyHint: 'interactive', sampleRate: 48000 });
+        const context = new AudioContext({ latencyHint: 'interactive', sampleRate: 48000 });
+        this.audioContext = context;
 
         // Load worklet via Blob URL
         const blob = new Blob([PCM_WORKLET_SOURCE], { type: 'application/javascript' });
         const url = URL.createObjectURL(blob);
-        await this.audioContext.audioWorklet.addModule(url);
-        URL.revokeObjectURL(url);
+        try {
+            await context.audioWorklet.addModule(url);
+        } catch (err) {
+            // stop() closed this context while it was loading: not a failure.
+            if (this.audioContext !== context) return;
+            throw err;
+        } finally {
+            URL.revokeObjectURL(url);
+        }
+        // Stopped, or stopped and started again, during the load: this start is
+        // over, and building on would leave nodes and a decoder nobody closes.
+        if (this.audioContext !== context) return;
 
-        this.workletNode = new AudioWorkletNode(this.audioContext, PCM_WORKLET_NAME, {
+        this.workletNode = new AudioWorkletNode(context, PCM_WORKLET_NAME, {
             outputChannelCount: [2],
         });
-        this.gainNode = this.audioContext.createGain();
+        this.gainNode = context.createGain();
         this.workletNode.connect(this.gainNode);
-        this.gainNode.connect(this.audioContext.destination);
+        this.gainNode.connect(context.destination);
         this.workletReady = true;
 
         // Raw PCM doesn't need a decoder
         if (this.codec === 'raw') return;
 
-        // Configure audio decoder
-        this.decoder = new AudioDecoder({
+        this.createDecoder();
+    }
+
+    /** Build a decoder, make it the current one, and configure it if it can be yet. */
+    private createDecoder(): void {
+        const decoder: AudioDecoder = new AudioDecoder({
             output: (audioData: AudioData) => {
+                this.decoderErrors = 0;
                 this.postDecodedAudio(audioData);
             },
             error: (err: DOMException) => {
-                console.error('[AudioPlayer] Decoder error:', err.message);
+                this.onDecoderError(decoder, err);
             },
         });
-
+        this.decoder = decoder;
         this.configureDecoder();
     }
 
+    /**
+     * WebCodecs closes a decoder that reports an error, and a closed decoder
+     * never decodes again, so one rejected packet used to end the sound for the
+     * session. Replace it, so that the next packet plays.
+     *
+     * Bounded: a browser that rejects every packet of a stream would otherwise
+     * have a decoder built for it per packet, forever. After giving up there is
+     * no current decoder, which is what makes `pushFrame` drop the rest.
+     */
+    private onDecoderError(decoder: AudioDecoder, err: unknown): void {
+        // Replaced already, or the player was stopped: nothing to recover.
+        if (this.decoder !== decoder) return;
+        this.decoder = undefined;
+        // Already closed when the error callback reports it, but not when
+        // decode() or configure() threw.
+        if (decoder.state !== 'closed') decoder.close();
+
+        const reason = err instanceof Error ? err.message : String(err);
+        this.decoderErrors += 1;
+        if (this.decoderErrors >= MAX_DECODER_ERRORS_IN_A_ROW) {
+            console.error(
+                '[AudioPlayer]',
+                `sound is off until the stream is reopened: ${this.decoderErrors} ${this.codec} decoder errors in a ` +
+                    `row with nothing decoded in between, the last one: ${reason}`,
+            );
+            return;
+        }
+        // Once per run of errors, not once per packet.
+        if (this.decoderErrors === 1) {
+            console.error('[AudioPlayer] Decoder error, continuing with a new decoder:', reason);
+        }
+        this.createDecoder();
+    }
+
     private configureDecoder(): void {
-        if (!this.decoder) return;
+        const decoder = this.decoder;
+        if (!decoder) return;
 
         const config: AudioDecoderConfig = {
             codec: this.webCodecsCodecString(),
@@ -69,7 +128,11 @@ export class AudioPlayer {
         // Opus is self-contained; configure immediately
         // AAC/FLAC configure after receiving config packet (configureDecoder called from pushFrame)
         if (this.codec === 'opus' || this.configData) {
-            this.decoder.configure(config);
+            try {
+                decoder.configure(config);
+            } catch (err) {
+                this.onDecoderError(decoder, err);
+            }
         }
     }
 
@@ -107,6 +170,9 @@ export class AudioPlayer {
     }
 
     pushFrame(data: Uint8Array, pts: bigint, isConfig: boolean): void {
+        // Nothing to play or configure with, and a decoder rejects it.
+        if (data.length === 0) return;
+
         if (this.codec === 'raw') {
             this.pushRawPcm(data);
             return;
@@ -121,15 +187,20 @@ export class AudioPlayer {
             return;
         }
 
-        if (this.decoder?.state !== 'configured') return;
+        const decoder = this.decoder;
+        if (decoder?.state !== 'configured') return;
 
-        this.decoder.decode(
-            new EncodedAudioChunk({
-                type: 'key',
-                timestamp: Number(pts),
-                data,
-            }),
-        );
+        try {
+            decoder.decode(
+                new EncodedAudioChunk({
+                    type: 'key',
+                    timestamp: Number(pts),
+                    data,
+                }),
+            );
+        } catch (err) {
+            this.onDecoderError(decoder, err);
+        }
     }
 
     /** Raw PCM: convert S16LE samples to Float32 and post directly to worklet. */
@@ -191,5 +262,6 @@ export class AudioPlayer {
         this.started = false;
         this.workletReady = false;
         this.configData = undefined;
+        this.decoderErrors = 0;
     }
 }
