@@ -628,6 +628,9 @@ describe('SettingsService.hydrateDevice() while things change', () => {
         svc.setDeviceAudio(WIFI, { enabled: false });
         svc.bindSerial(WIFI, SERIAL);
         const hydrated = svc.hydrateDevice(SERIAL);
+        // Time enough for a read that does not wait to go out.
+        await new Promise((r) => setTimeout(r, 0));
+        expect(asked()).toEqual([`PATCH ${WIFI}`]);
         (await nth(0)).answer({});
         (await nth(1)).answer({ audio: { enabled: false } });
         await hydrated;

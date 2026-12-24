@@ -16,6 +16,9 @@ import type { StartStreamOptions, StreamHandle, StreamInfo } from './types';
 
 const ACTIVE_STREAM_ATTR = 'data-ws-scrcpy-active';
 
+/** Streams that ended by themselves and still have their view in the container: how to take it down. */
+const endedStreams = new WeakMap<HTMLElement, () => void>();
+
 // Optional async hooks that Task 3 will add to StreamClientScrcpy. We assign
 // them here defensively so the API contract is future-proof; they are no-ops
 // on the current StreamClientScrcpy instance until Task 3 wires them in.
@@ -40,10 +43,29 @@ export function startStream(container: HTMLElement, deviceId: string, options: S
     if (container.hasAttribute(ACTIVE_STREAM_ATTR)) {
         throw new Error('startStream: container already has an active stream; call stop() first');
     }
+    // A stream that ended by itself leaves its last picture up until now.
+    const takeDownEnded = endedStreams.get(container);
+    endedStreams.delete(container);
+    takeDownEnded?.();
     container.setAttribute(ACTIVE_STREAM_ATTR, '1');
 
     let isConnected = false;
     let stopFn: (() => void) | undefined;
+    // This stream marks the container once and unmarks it once: by then the
+    // mark can belong to the next stream, which an old handle, or an old
+    // socket's late close, must not touch.
+    let ownsContainer = true;
+    const release = () => {
+        if (!ownsContainer) return false;
+        ownsContainer = false;
+        container.removeAttribute(ACTIVE_STREAM_ATTR);
+        return true;
+    };
+    /** The stream ended without stop(): free the container before the caller hears of it. */
+    const endedByItself = () => {
+        isConnected = false;
+        if (release() && stopFn) endedStreams.set(container, stopFn);
+    };
 
     const codecMap: Record<NonNullable<StartStreamOptions['codec']>, string> = {
         h264: 'h264',
@@ -117,15 +139,17 @@ export function startStream(container: HTMLElement, deviceId: string, options: S
             videoSettings,
             container,
             () => {
-                isConnected = false;
+                endedByItself();
                 options.onDisconnect?.();
             },
             options.deviceKind,
         );
-        stopFn = () => {
+        const stopThis = () => {
             stop();
-            container.removeAttribute(ACTIVE_STREAM_ATTR);
+            release();
+            if (endedStreams.get(container) === stopThis) endedStreams.delete(container);
         };
+        stopFn = stopThis;
         // Task 3 will make these hooks functional on StreamClientScrcpy.
         // Until then, these assignments silently create inert properties on
         // the instance — no runtime error.
@@ -137,11 +161,11 @@ export function startStream(container: HTMLElement, deviceId: string, options: S
         hooked.onErrorReceived = (err: Error) => {
             // A failed stream reports here INSTEAD of the disconnect callback
             // above, so it must clear the flag too.
-            isConnected = false;
+            endedByItself();
             options.onError?.(err);
         };
     } catch (err) {
-        container.removeAttribute(ACTIVE_STREAM_ATTR);
+        release();
         // A start failure is reported through onError only, and the caller
         // still gets a handle (isConnected false, stop() a no-op). Rethrowing
         // here reported the one failure twice.

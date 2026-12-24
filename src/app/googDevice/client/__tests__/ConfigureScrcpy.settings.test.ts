@@ -9,20 +9,17 @@ import type { PlayerClass } from '../../../player/BasePlayer';
 import Size from '../../../Size';
 import VideoSettings from '../../../VideoSettings';
 
-const { settingsVideo, probeMock, getPlayersMock, setDeviceVideoMock, webCodecsLoadMock, webCodecsFitMock } =
-    vi.hoisted(() => {
-        const video: { value: Record<string, unknown> | undefined } = { value: undefined };
-        return {
-            settingsVideo: video,
-            probeMock: vi.fn(),
-            getPlayersMock: vi.fn(),
-            setDeviceVideoMock: vi.fn((_udid: string, patch: Record<string, unknown>) => {
-                video.value = { ...(video.value ?? {}), ...patch };
-            }),
-            webCodecsLoadMock: vi.fn(),
-            webCodecsFitMock: vi.fn(),
-        };
-    });
+const { settingsVideo, probeMock, getPlayersMock, setDeviceVideoMock } = vi.hoisted(() => {
+    const video: { value: Record<string, unknown> | undefined } = { value: undefined };
+    return {
+        settingsVideo: video,
+        probeMock: vi.fn(),
+        getPlayersMock: vi.fn(),
+        setDeviceVideoMock: vi.fn((_udid: string, patch: Record<string, unknown>) => {
+            video.value = { ...(video.value ?? {}), ...patch };
+        }),
+    };
+});
 
 vi.mock('../../../client/SettingsService', () => ({
     settingsService: {
@@ -43,13 +40,10 @@ vi.mock('../StreamClientScrcpy', () => ({
     StreamClientScrcpy: { getPlayers: getPlayersMock, createPlayer: vi.fn() },
 }));
 
-vi.mock('../../../player/WebCodecsPlayer', () => ({
-    WebCodecsPlayer: {
-        playerFullName: 'connect',
-        loadVideoSettings: webCodecsLoadMock,
-        getFitToScreenStatus: webCodecsFitMock,
-    },
-}));
+// The player is a chunk the page loads on demand. The dialog must not need it.
+vi.mock('../../../player/WebCodecsPlayer', () => {
+    throw new Error('the player chunk is not loaded');
+});
 
 import { ConfigureScrcpy } from '../ConfigureScrcpy';
 
@@ -95,8 +89,6 @@ beforeEach(() => {
     probeMock.mockResolvedValue(PROBE);
     getPlayersMock.mockReset();
     setDeviceVideoMock.mockClear();
-    webCodecsLoadMock.mockReset();
-    webCodecsFitMock.mockReset();
 });
 
 afterEach(() => {
@@ -160,23 +152,23 @@ describe('ConfigureScrcpy settings persistence', () => {
     });
 
     it('loads and saves video settings even when no player class is registered', async () => {
-        settingsVideo.value = { codec: 'h264' };
-        const fallback = new VideoSettings({
+        const stored = new VideoSettings({
             bitrate: 1_234_567,
             maxFps: 42,
             iFrameInterval: 7,
             bounds: new Size(640, 480),
         });
-        webCodecsLoadMock.mockReturnValue(fallback);
-        webCodecsFitMock.mockReturnValue(true);
+        settingsVideo.value = {
+            codec: 'h264',
+            fit: true,
+            settings: JSON.parse(JSON.stringify(stored)) as Record<string, unknown>,
+        };
         getPlayersMock.mockReturnValue([]);
 
         openModal();
 
         await waitFor(() => expect(byId<HTMLSelectElement>(`videoCodec_${ESCAPED}`).options.length).toBeGreaterThan(0));
-        await waitFor(() => expect(webCodecsLoadMock).toHaveBeenCalled());
 
-        expect(webCodecsLoadMock).toHaveBeenCalled();
         expect(byId<HTMLInputElement>(`maxFps_${ESCAPED}`).value).toBe('42');
         expect(byId<HTMLInputElement>(`fit_to_screen_${ESCAPED}`).checked).toBe(true);
         expect(byId<HTMLSelectElement>(`videoCodec_${ESCAPED}`).value).toBe('h264');

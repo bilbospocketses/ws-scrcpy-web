@@ -24,6 +24,43 @@ describe('document language (WCAG 3.1.1)', () => {
     });
 });
 
+describe('contrast (WCAG 1.4.3)', () => {
+    /** A theme's color tokens from app.css, `#rrggbb` ones only. */
+    const tokens = (theme: 'dark' | 'light'): Map<string, string> => {
+        const css = read('src/style/app.css');
+        const block = css.slice(css.indexOf(`[data-theme="${theme}"] {`)).match(/\{[^}]*\}/)![0];
+        return new Map([...block.matchAll(/(--[\w-]+):\s*(#[0-9a-f]{6});/gi)].map((m) => [m[1]!, m[2]!]));
+    };
+    const luminance = (hex: string): number => {
+        const [r, g, b] = [1, 3, 5].map((i) => {
+            const c = Number.parseInt(hex.slice(i, i + 2), 16) / 255;
+            return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+        });
+        return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+    };
+    const contrast = (a: string, b: string): number => {
+        const [low, high] = [luminance(a), luminance(b)].sort((x, y) => x - y);
+        return (high! + 0.05) / (low! + 0.05);
+    };
+
+    it.each([
+        ['dark', '.dep-update'],
+        ['dark', '.dep-update:hover:not(:disabled)'],
+        ['light', '.dep-update'],
+        ['light', '.dep-update:hover:not(:disabled)'],
+    ] as const)('the install and update buttons are readable in the %s theme (%s)', (theme, selector) => {
+        const css = read('src/style/dependencies.css');
+        const rule = css.slice(css.indexOf(`\n${selector} {`)).match(/\{[^}]*\}/)![0];
+        const value = (property: string): string => {
+            const name = rule.match(new RegExp(`[\\s;{]${property}:\\s*var\\((--[\\w-]+)\\);`))?.[1];
+            const color = name && tokens(theme).get(name);
+            if (!color) throw new Error(`${selector} sets no ${property} from a solid theme color`);
+            return color;
+        };
+        expect(contrast(value('color'), value('background-color'))).toBeGreaterThanOrEqual(4.5);
+    });
+});
+
 describe('reflow (WCAG 1.4.10)', () => {
     it('no auto-fill grid holds a fixed minimum column wider than a phone', () => {
         // `repeat(auto-fill, minmax(340px, 1fr))` never lays a column narrower than

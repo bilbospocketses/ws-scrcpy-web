@@ -22,10 +22,11 @@ import { WebCodecsPlayer } from '../../../player/WebCodecsPlayer';
  * URL is what the server would be asked for.
  */
 
-const { probeMock, sockets, undecodable, touchRelease, stream } = vi.hoisted(() => ({
+const { probeMock, sockets, undecodable, touchCreate, touchRelease, stream } = vi.hoisted(() => ({
     probeMock: vi.fn(),
     sockets: [] as string[],
     undecodable: new Set<string>(),
+    touchCreate: vi.fn(),
     touchRelease: vi.fn(),
     stream: {
         /** The stream the toolbar was built for, as its buttons hold it. */
@@ -34,6 +35,11 @@ const { probeMock, sockets, undecodable, touchRelease, stream } = vi.hoisted(() 
         kind: undefined as string | undefined,
         /** Thrown instead of answering whether the browser decodes a codec. */
         decodeError: undefined as Error | undefined,
+        /** The step of building the stream view that throws, if any. */
+        breakAt: undefined as string | undefined,
+        reach(step: string): void {
+            if (this.breakAt === step) throw new Error(`${step} broke`);
+        },
     },
 }));
 
@@ -42,6 +48,7 @@ vi.mock('../../../client/DeviceProbeClient', () => ({ DeviceProbeClient: { probe
 vi.mock('../../../ScrcpyDemuxer', () => ({
     ScrcpyDemuxer: class {
         constructor(url: string) {
+            stream.reach('socket');
             sockets.push(url);
         }
         onVideoFrame(): void {}
@@ -58,6 +65,7 @@ vi.mock('../../../ScrcpyDemuxer', () => ({
 vi.mock('../../toolbox/GoogToolBox', () => ({
     GoogToolBox: {
         createToolBox: (_udid: string, _player: unknown, client: { refreshStream(): void }, kind?: string) => {
+            stream.reach('toolbox');
             stream.client = client;
             stream.kind = kind;
             const holder = document.createElement('div');
@@ -68,6 +76,9 @@ vi.mock('../../toolbox/GoogToolBox', () => ({
 
 vi.mock('../../../interactionHandler/FeaturedInteractionHandler', () => ({
     FeaturedInteractionHandler: class {
+        constructor() {
+            touchCreate();
+        }
         release(): void {
             touchRelease();
         }
@@ -88,6 +99,8 @@ import { ConfigureScrcpy } from '../ConfigureScrcpy';
 import { DeviceTracker } from '../DeviceTracker';
 import { StreamClientScrcpy } from '../StreamClientScrcpy';
 
+const playerStop = vi.fn();
+const ACTIVE = 'data-ws-scrcpy-active';
 const UDID = '192.168.1.50:5555';
 const SERIAL = 'G4N0TEST';
 const AVC = 'c2.android.avc.encoder';
@@ -283,12 +296,19 @@ beforeEach(() => {
     vi.spyOn(StreamClientScrcpy, 'createPlayer').mockImplementation(
         (_name, udid) =>
             ({
-                getVideoSettings: () => WebCodecsPlayer.loadVideoSettings(udid),
-                setVideoSettings: () => {},
-                on: () => {},
-                setParent: () => {},
+                getVideoSettings: () => {
+                    stream.reach('getVideoSettings');
+                    return WebCodecsPlayer.loadVideoSettings(udid);
+                },
+                setVideoSettings: () => stream.reach('setVideoSettings'),
+                on: () => stream.reach('on'),
+                setParent: () => stream.reach('setParent'),
                 pause: () => {},
-                stop: () => {},
+                stop: () => {
+                    playerStop();
+                    // A player that was never set up may not stop cleanly either.
+                    if (stream.breakAt === 'setParent') throw new Error('stop broke');
+                },
                 getName: () => 'fake',
             }) as unknown as BasePlayer,
     );
@@ -296,9 +316,12 @@ beforeEach(() => {
     settingsGate = undefined;
     sockets.length = 0;
     undecodable.clear();
+    touchCreate.mockClear();
     touchRelease.mockClear();
     stream.client = undefined;
     stream.decodeError = undefined;
+    stream.breakAt = undefined;
+    playerStop.mockClear();
     probeMock.mockReset();
     probeMock.mockResolvedValue(PROBE);
     reloadPage();
@@ -628,7 +651,9 @@ describe('a device whose Android version is not known when the dialog opens', ()
         savedAudio();
         newDialog(young, () => withSdk('32'));
         await waitFor(() => expect(status()).toBe('ready'));
+        // 32 and nothing else: older has no audio, newer or unknown has playback.
         expect(sources()).toEqual(['output', 'mic']);
+        expect([box().checked, box().disabled, box().title]).toEqual([true, false, '']);
     });
 
     it('makes no claim about the version while it is unknown', async () => {
@@ -1036,6 +1061,207 @@ describe('a save made while the address has no serial', () => {
         expect([videoCodec(), field<HTMLInputElement>('audioEnabled').checked]).toEqual(['vp8', false]);
         await closeDialog(again);
         expect(await connectFromCard()).toMatchObject({ videoCodec: 'vp8', audioEnabled: false });
+    });
+});
+
+describe('a stream that breaks before it has a socket', () => {
+    /** Click and keydown listeners on the document that are still there. */
+    function trackDocumentListeners(): Set<unknown> {
+        const left = new Set<unknown>();
+        const { addEventListener: add, removeEventListener: remove } = document;
+        vi.spyOn(document, 'addEventListener').mockImplementation((type: string, fn: unknown, options?: unknown) => {
+            if (type === 'click' || type === 'keydown') left.add(fn);
+            add.call(document, type, fn as EventListener, options as AddEventListenerOptions);
+        });
+        vi.spyOn(document, 'removeEventListener').mockImplementation((type: string, fn: unknown) => {
+            left.delete(fn);
+            remove.call(document, type, fn as EventListener);
+        });
+        return left;
+    }
+
+    it.each(['on', 'getVideoSettings', 'toolbox', 'setParent', 'setVideoSettings', 'socket'])(
+        'takes down what is there and reports once, when it breaks at %s',
+        async (step) => {
+            const listeners = trackDocumentListeners();
+            stream.breakAt = step;
+            const container = document.createElement('div');
+            document.body.appendChild(container);
+            const onError = vi.fn();
+            const onDisconnect = vi.fn();
+            startStream(container, UDID, { codec: 'h264', onError, onDisconnect });
+            await waitFor(() => expect(onError).toHaveBeenCalled());
+
+            expect(onError).toHaveBeenCalledExactlyOnceWith(new Error(`${step} broke`));
+            expect(onDisconnect).not.toHaveBeenCalled();
+            expect(container.childElementCount).toBe(0);
+            expect(touchRelease).toHaveBeenCalledTimes(touchCreate.mock.calls.length);
+            // Up to getVideoSettings there is only a player that was never started.
+            expect(playerStop).toHaveBeenCalledTimes(step === 'on' || step === 'getVideoSettings' ? 0 : 1);
+            expect(listeners.size).toBe(0);
+            expect(sockets).toHaveLength(0);
+        },
+    );
+
+    it('can be started again on the same container from inside onError', async () => {
+        vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('server gone')));
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        let second: ReturnType<typeof startStream> | undefined;
+        const first = startStream(container, UDID, {
+            codec: 'vp8',
+            onError: () => {
+                expect(container.hasAttribute(ACTIVE)).toBe(false);
+                vi.stubGlobal('fetch', vi.fn(fakeServer));
+                second = startStream(container, UDID, { codec: 'vp8' });
+            },
+        });
+        await waitFor(() => expect(sockets).toHaveLength(1));
+
+        // The old handle has nothing left to stop, unmark or empty.
+        first.stop();
+        expect(container.hasAttribute(ACTIVE)).toBe(true);
+        expect(container.querySelectorAll('.device-view')).toHaveLength(1);
+        expect(playerStop).not.toHaveBeenCalled();
+        second!.stop();
+        expect(container.hasAttribute(ACTIVE)).toBe(false);
+        expect(container.childElementCount).toBe(0);
+    });
+});
+
+describe('the dialog probes until one probe has finished', () => {
+    const saved = (): Row => ({
+        video: videoRow('vp8', VP8),
+        audio: { enabled: false, source: 'mic', codec: 'aac' },
+    });
+    const usable = () => expect(settingsButton('save').disabled).toBe(false);
+
+    it('load probes again after the settings of a new serial could not be read', async () => {
+        rows[SERIAL] = saved();
+        settingsService.bindSerial(UDID, '');
+        const answer = holdProbe();
+        newDialog();
+        await waitFor(() => expect(status()).toBe('probing...'));
+        settingsService.bindSerial(UDID, SERIAL);
+        vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('server gone')));
+        answer(PROBE);
+        await waitFor(() => expect(status()).toBe('probe failed: server gone'));
+
+        vi.stubGlobal('fetch', vi.fn(fakeServer));
+        settingsButton('load').click();
+        await waitFor(() => expect(status()).toBe('ready'));
+        usable();
+        expect([videoCodec(), encoder(), ...audioChoice()]).toEqual(['vp8', VP8, false, 'mic', 'aac']);
+    });
+
+    it('load probes again after the device did not answer', async () => {
+        probeMock.mockRejectedValueOnce(new Error('down'));
+        newDialog();
+        await waitFor(() => expect(status()).toBe('probe failed: down'));
+        settingsButton('load').click();
+        await waitFor(() => expect(status()).toBe('ready'));
+        usable();
+    });
+
+    it('two clicks on load after unreadable settings start one probe', async () => {
+        vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('server gone')));
+        newDialog();
+        await waitFor(() => expect(status()).toContain('server gone'));
+        vi.stubGlobal('fetch', vi.fn(fakeServer));
+        settingsButton('load').click();
+        settingsButton('load').click();
+        await waitFor(() => expect(status()).toBe('ready'));
+        expect(probeMock).toHaveBeenCalledOnce();
+    });
+
+    it('load starts no second probe while one is out, nor once one has finished', async () => {
+        const answer = holdProbe();
+        newDialog();
+        await waitFor(() => expect(status()).toBe('probing...'));
+        settingsButton('load').click();
+        answer(PROBE);
+        await waitFor(() => expect(status()).toBe('ready'));
+        settingsButton('load').click();
+        expect(probeMock).toHaveBeenCalledOnce();
+    });
+});
+
+describe('a page whose video player is not loaded', () => {
+    it('shows and saves the settings, and connect says why it cannot stream', async () => {
+        vi.stubGlobal('isSecureContext', true);
+        vi.mocked(StreamClientScrcpy.getPlayers).mockReturnValue([]);
+        rows[SERIAL] = { video: videoRow('vp8', VP8) };
+        await openDialog();
+        expect([videoCodec(), encoder(), field<HTMLInputElement>('maxFps').value]).toEqual(['vp8', VP8, '30']);
+        choose('videoCodec', 'h264');
+        settingsButton('save').click();
+        expect(rows[SERIAL]?.video).toMatchObject({ codec: 'h264', settings: { maxFps: 30 } });
+
+        document.querySelector<HTMLButtonElement>('.modal-footer .connect-btn')!.click();
+        expect(status()).toBe('connect failed: the video player is not loaded');
+    });
+});
+
+describe('closing the dialog stops what is still to come', () => {
+    type Steps = { init(): Promise<void>; runProbe(): Promise<void> };
+    const spyOnStep = (step: keyof Steps) => vi.spyOn(ConfigureScrcpy.prototype as unknown as Steps, step);
+    const formFields = () => document.querySelectorAll('dialog input, dialog select').length;
+    const shut = (dialog: ConfigureScrcpy) => (dialog as unknown as { close(): void }).close();
+
+    it.each([
+        ['are read', fakeServer],
+        ['cannot be read', () => Promise.reject(new Error('server gone'))],
+    ])('while the saved settings load, when they then %s', async (_what, answer) => {
+        const init = spyOnStep('init');
+        let release = () => {};
+        const gate = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(async (url: string, options?: RequestInit) => {
+                await gate;
+                return answer(url, options);
+            }),
+        );
+        const dialog = newDialog();
+        shut(dialog);
+        release();
+        await init.mock.results[0]!.value;
+        expect(formFields()).toBe(0);
+        expect(probeMock).not.toHaveBeenCalled();
+    });
+
+    it('while the device is probed', async () => {
+        settingsService.bindSerial(UDID, '');
+        const probed = spyOnStep('runProbe');
+        const answer = holdProbe();
+        const dialog = newDialog();
+        await waitFor(() => expect(status()).toBe('probing...'));
+        settingsService.bindSerial(UDID, SERIAL);
+        vi.mocked(fetch).mockClear();
+        shut(dialog);
+        answer(PROBE);
+        await probed.mock.results[0]!.value;
+        // Neither the new serial's settings nor the form are wanted any more.
+        expect(fetch).not.toHaveBeenCalled();
+        expect(status()).toBe('probing...');
+        expect(settingsButton('save').disabled).toBe(true);
+    });
+
+    it('while load reads the settings again', async () => {
+        probeMock.mockRejectedValue(new Error('down'));
+        const dialog = newDialog();
+        await waitFor(() => expect(status()).toBe('probe failed: down'));
+        probeMock.mockClear();
+        settingsService.bindSerial(UDID, 'ZY22OTHER01');
+        const release = holdSettings();
+        settingsButton('load').click();
+        shut(dialog);
+        release();
+        await settingsService.hydrateDevice(UDID);
+        await new Promise((r) => setTimeout(r, 0));
+        expect(probeMock).not.toHaveBeenCalled();
     });
 });
 

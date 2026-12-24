@@ -215,6 +215,68 @@ describe('startStream routes a stream end to exactly one of onError / onDisconne
     });
 });
 
+describe('a container whose stream has ended by itself', () => {
+    const ACTIVE = 'data-ws-scrcpy-active';
+    const views = (container: HTMLElement) => container.querySelectorAll('.device-view');
+
+    it.each([
+        ['onError', 4005],
+        ['onDisconnect', 1000],
+    ] as const)('takes a new stream from inside %s', async (callback, code) => {
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        let second: ReturnType<typeof startStream> | undefined;
+        const first = startStream(container, 'device-1', {
+            codec: 'h264',
+            [callback]: () => {
+                expect(container.hasAttribute(ACTIVE)).toBe(false);
+                second = startStream(container, 'device-1', { codec: 'h264' });
+                // The old picture is gone before the new stream puts up its own.
+                expect(views(container)).toHaveLength(0);
+            },
+        });
+        const old = await socketOpened(1);
+        old.fireClose(code);
+        const socket = await socketOpened(2);
+        expect(views(container)).toHaveLength(1);
+
+        // The old handle is about the old stream only.
+        first.stop();
+        expect(socket.closed).toBe(false);
+        expect(container.hasAttribute(ACTIVE)).toBe(true);
+        expect(views(container)).toHaveLength(1);
+
+        second!.stop();
+        expect(socket.closed).toBe(true);
+        expect(container.hasAttribute(ACTIVE)).toBe(false);
+        expect(views(container)).toHaveLength(0);
+    });
+
+    it('keeps the last picture until stop() or a new stream', async () => {
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const handle = startStream(container, 'device-1', { codec: 'h264' });
+        (await socketOpened()).fireClose(4005);
+        expect(views(container)).toHaveLength(1);
+        handle.stop();
+        expect(views(container)).toHaveLength(0);
+    });
+
+    it('is not unmarked by the late close of a stream that was stopped', async () => {
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const first = startStream(container, 'device-1', { codec: 'h264' });
+        const old = await socketOpened(1);
+        first.stop();
+        startStream(container, 'device-1', { codec: 'h264' });
+        const socket = await socketOpened(2);
+        old.fireClose(1005);
+        expect(container.hasAttribute(ACTIVE)).toBe(true);
+        expect(socket.closed).toBe(false);
+        expect(views(container)).toHaveLength(1);
+    });
+});
+
 describe('a refresh does not end the session', () => {
     it('fires neither callback when the replaced socket closes, whatever its code', async () => {
         const container = document.createElement('div');

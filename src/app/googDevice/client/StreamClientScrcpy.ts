@@ -276,7 +276,12 @@ export class StreamClientScrcpy
         if (this.isStopping) return;
         const failure = err instanceof Error ? err : new Error(String(err));
         console.error(TAG, 'Stream did not start:', failure);
-        this.stopStream();
+        try {
+            this.stopStream();
+        } catch (stopError) {
+            // A player that was never set up may not stop; the failure is still reported.
+            console.error(TAG, 'Could not take the stream down cleanly:', stopError);
+        }
         if (this.onErrorReceived) {
             this.onErrorReceived(failure);
         } else {
@@ -494,7 +499,6 @@ export class StreamClientScrcpy
             player = p;
         }
         this.player = player;
-        this.setTouchListeners(player);
 
         // A stalled decoder can only resynchronise on a keyframe, and keyframes
         // are scarce for every codec — h264 measured 1 in 307 frames over 24s,
@@ -508,6 +512,14 @@ export class StreamClientScrcpy
         if (!videoSettings) {
             videoSettings = player.getVideoSettings();
         }
+
+        // Resume audio on first user interaction (autoplay policy). Declared
+        // ahead of stop(), which removes it however far the start has come.
+        const resumeAudio = () => {
+            this.audioPlayer?.resume();
+            document.removeEventListener('click', resumeAudio);
+            document.removeEventListener('keydown', resumeAudio);
+        };
 
         const deviceView = document.createElement('div');
         deviceView.className = 'device-view';
@@ -526,15 +538,18 @@ export class StreamClientScrcpy
             this.demuxer?.close();
             this.audioPlayer?.stop();
             this.audioPlayer = undefined;
-            if (this.player) this.player.stop();
             this.clipboardPrompt.dispose();
             // onDisconnected releases it too, but a stream stopped before its
             // socket exists gets no close event.
             this.touchHandler?.release();
             this.touchHandler = undefined;
+            // Last: a player that was never set up may throw here.
+            if (this.player) this.player.stop();
         };
 
         this.stopFn = () => stop();
+        // Only now that a stop can take it down again
+        this.setTouchListeners(player);
 
         const googToolBox = GoogToolBox.createToolBox(udid, player, this, deviceKind);
         this.controlButtons = googToolBox.getHolderElement();
@@ -569,12 +584,6 @@ export class StreamClientScrcpy
         }
         player.setVideoSettings(videoSettings, !!fitToScreen, false);
 
-        // Resume audio on first user interaction (autoplay policy)
-        const resumeAudio = () => {
-            this.audioPlayer?.resume();
-            document.removeEventListener('click', resumeAudio);
-            document.removeEventListener('keydown', resumeAudio);
-        };
         document.addEventListener('click', resumeAudio, { once: true });
         document.addEventListener('keydown', resumeAudio, { once: true });
 
@@ -631,10 +640,9 @@ export class StreamClientScrcpy
         // Here as well as in stopFn, which does not exist until startStream has
         // loaded the device's settings.
         this.isStopping = true;
-        if (this.stopFn) {
-            this.stopFn();
-            this.stopFn = undefined;
-        }
+        const stopFn = this.stopFn;
+        this.stopFn = undefined;
+        stopFn?.();
     }
 
     public sendMessage(message: ControlMessage): void {

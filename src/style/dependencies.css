@@ -93,13 +93,15 @@
 }
 
 .dep-update {
-    border-color: #2a6a2a;
+    border-color: var(--success-color);
     color: var(--success-color);
-    background-color: #1a3a1a;
+    background-color: var(--main-bg-color);
 }
 
+/* The two colors trade places, so the contrast is the same in both themes. */
 .dep-update:hover:not(:disabled) {
-    background-color: #1f451f;
+    color: var(--main-bg-color);
+    background-color: var(--success-color);
     opacity: 1;
 }
 

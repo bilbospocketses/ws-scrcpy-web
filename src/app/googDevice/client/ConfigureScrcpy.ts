@@ -15,9 +15,9 @@ import { AudioSettingsStore, type StoredAudioSettings } from '../../client/Audio
 import { DeviceProbeClient } from '../../client/DeviceProbeClient';
 import { settingsService } from '../../client/SettingsService';
 import { DisplayInfo } from '../../DisplayInfo';
-import type { PlayerClass } from '../../player/BasePlayer';
-import { WebCodecsPlayer } from '../../player/WebCodecsPlayer';
+import { BasePlayer, type PlayerClass } from '../../player/BasePlayer';
 import { CODEC_PROBE_STRINGS, probeDecodeSupport } from '../../player/webCodecsConfig';
+import { WEBCODECS_PREFERRED_SETTINGS } from '../../player/webCodecsDefaults';
 import Size from '../../Size';
 import { insecureOriginNotice, statusAfterProbe } from '../../secureContext';
 import Util from '../../Util';
@@ -64,6 +64,12 @@ export class ConfigureScrcpy extends Modal {
     private binding = NOT_READ;
     /** False after a reset: a probe that answers later must not bring the saved values back. */
     private showsSaved = true;
+    /** A probe is out. */
+    private probing = false;
+    /** A probe has answered and the form was filled from it. */
+    private probeDone = false;
+    /** The dialog was closed: whatever still answers is dropped. */
+    private gone = false;
     private displayInfo?: DisplayInfo;
     private connectButton?: HTMLButtonElement;
     private fitToScreenCheckbox?: HTMLInputElement;
@@ -117,12 +123,14 @@ export class ConfigureScrcpy extends Modal {
         try {
             await settingsService.hydrateDevice(this.udid);
         } catch (err) {
+            if (this.gone) return;
             // Without a probe, save and connect stay disabled: a save would
             // store defaults over settings that are only out of reach.
             this.populateUI();
             this.setStatus(`Could not read the saved settings: ${(err as Error).message}`, 'error');
             return;
         }
+        if (this.gone) return;
         this.binding = settingsService.bindingOf(this.udid);
         this.savedAudio = AudioSettingsStore.load(this.udid);
         this.populateUI();
@@ -144,7 +152,14 @@ export class ConfigureScrcpy extends Modal {
         return this.tracker;
     }
 
+    protected override onBeforeClose(): void {
+        this.gone = true;
+    }
+
+    /** Probe the device and fill the form from it. One at a time: a second answer would undo edits. */
     private async runProbe(): Promise<void> {
+        if (this.probing || this.gone) return;
+        this.probing = true;
         this.setStatus('Probing...');
         try {
             const result = await DeviceProbeClient.probe(this.udid, {
@@ -152,9 +167,11 @@ export class ConfigureScrcpy extends Modal {
                 port: this.params.port || Number.parseInt(window.location.port, 10) || 80,
                 secure: this.params.secure || false,
             });
-            await this.onProbeResult(result);
+            if (!this.gone) await this.onProbeResult(result);
         } catch (err) {
-            this.setStatus(`Probe failed: ${(err as Error).message}`);
+            if (!this.gone) this.setStatus(`Probe failed: ${(err as Error).message}`);
+        } finally {
+            this.probing = false;
         }
     }
 
@@ -170,7 +187,10 @@ export class ConfigureScrcpy extends Modal {
         // Every wait comes first: from here on the saved settings are read, and
         // the address must not change hands between two of those reads.
         const videoCodecs = await this.filterSupportedCodecs(this.detectVideoCodecs(result.videoEncoders));
-        if ((await this.followBinding()) && this.showsSaved) {
+        if (this.gone) return;
+        const rebound = await this.followBinding();
+        if (this.gone) return;
+        if (rebound && this.showsSaved) {
             this.savedAudio = AudioSettingsStore.load(this.udid);
         }
         // The descriptor this dialog was opened with can predate the properties
@@ -236,6 +256,7 @@ export class ConfigureScrcpy extends Modal {
         if (this.saveSettingsButton) {
             this.saveSettingsButton.disabled = false;
         }
+        this.probeDone = true;
     }
 
     /**
@@ -408,8 +429,10 @@ export class ConfigureScrcpy extends Modal {
         // fallback save path below can round-trip them. Previously this branch
         // only showed the insecure-origin notice and left every field at its
         // HTML default.
-        const storedOrPreferred = WebCodecsPlayer.loadVideoSettings(this.udid, this.displayInfo);
-        const fitToScreen = WebCodecsPlayer.getFitToScreenStatus(this.udid, this.displayInfo);
+        // Read as WebCodecsPlayer would, without importing it: it is a chunk of
+        // its own, and a static import here put it in the start bundle.
+        const storedOrPreferred = BasePlayer.getVideoSettingFromStorage(WEBCODECS_PREFERRED_SETTINGS, '', this.udid);
+        const fitToScreen = BasePlayer.getFitToScreenFromStorage('', this.udid);
         this.fillInputsFromVideoSettings(storedOrPreferred, fitToScreen);
         const notice = insecureOriginNotice(window);
         if (notice) {
@@ -860,8 +883,8 @@ export class ConfigureScrcpy extends Modal {
     private resetSettings = (): void => {
         // As if nothing were saved, whether or not a player is registered
         this.showsSaved = false;
-        const player = this.getPlayer() ?? WebCodecsPlayer;
-        this.fillInputsFromVideoSettings(player.getPreferredVideoSetting(), false);
+        const preferred = this.getPlayer()?.getPreferredVideoSetting() ?? WEBCODECS_PREFERRED_SETTINGS;
+        this.fillInputsFromVideoSettings(preferred, false);
         this.selectDefaultVideoCodec();
         this.savedAudio = null;
         this.chosenAudio = {};
@@ -870,14 +893,13 @@ export class ConfigureScrcpy extends Modal {
 
     private loadSettings = (): void => {
         if (settingsService.bindingOf(this.udid) !== this.binding) {
-            // Also the second try for a dialog that could not read them at all
-            const neverRead = this.binding === NOT_READ;
             this.followBinding().then(
                 () => {
-                    this.loadSettings();
-                    if (neverRead) void this.runProbe();
+                    if (!this.gone) this.loadSettings();
                 },
-                (err: Error) => this.setStatus(`Load failed: ${err.message}`, 'error'),
+                (err: Error) => {
+                    if (!this.gone) this.setStatus(`Load failed: ${err.message}`, 'error');
+                },
             );
             return;
         }
@@ -889,6 +911,9 @@ export class ConfigureScrcpy extends Modal {
         // With no saved audio to restore, the chosen values stay
         if (this.savedAudio) this.chosenAudio = {};
         this.showAudio();
+        // The second try for a dialog whose settings or device were out of
+        // reach: without a finished probe, save and connect stay disabled.
+        if (!this.probeDone) void this.runProbe();
     };
 
     private saveSettings = (): void => {
@@ -943,8 +968,8 @@ export class ConfigureScrcpy extends Modal {
             // A missing player name here is almost always the insecure-origin
             // case; returning silently is what made the connect button look
             // broken rather than blocked.
-            const notice = insecureOriginNotice(window);
-            if (!this.playerName && notice) {
+            if (!this.playerName) {
+                const notice = insecureOriginNotice(window) ?? 'Connect failed: the video player is not loaded';
                 this.setStatus(notice, 'error');
             }
             return;
