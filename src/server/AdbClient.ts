@@ -2,8 +2,10 @@ import { type ChildProcess, execFile, spawn } from 'child_process';
 import * as path from 'path';
 import { promisify } from 'util';
 import { AdbDaemonManager } from './AdbDaemonManager';
+import { Logger } from './Logger';
 import { assertSerial } from './security/deviceInput';
 
+const log = Logger.for('AdbClient');
 const execFileAsync = promisify(execFile);
 
 export interface AdbDevice {
@@ -307,7 +309,7 @@ export class AdbClient {
                 reject(new AdbExecError('aborted', this.adbPath, args));
                 return;
             }
-            const child = spawn(this.adbPath, args, {
+            const child: ChildProcess = spawn(this.adbPath, args, {
                 cwd: this.cwd,
                 stdio: ['ignore', 'pipe', 'pipe'],
                 windowsHide: true,
@@ -366,25 +368,9 @@ export class AdbClient {
                 noProgressMs,
             );
             noProgressTimer.unref();
-            child.stdout.on('data', (chunk: Buffer) => {
-                if (settled) return;
-                noProgressTimer.refresh();
-                size += chunk.length;
-                if (size > MAX_BUFFER) {
-                    fail('unknown', new Error(`adb output exceeded ${MAX_BUFFER} bytes`));
-                    return;
-                }
-                chunks.push(chunk);
-            });
-            child.stderr.on('data', (chunk: Buffer) => {
-                if (settled) return;
-                noProgressTimer.refresh();
-                if (stderr.length < 8192) stderr += chunk.toString();
-            });
-            child.on('error', (err) => {
-                const e = err as NodeJS.ErrnoException;
-                fail(e.code === 'ENOENT' || e.code === 'EACCES' ? 'spawn' : 'unknown', err);
-            });
+            // Before anything touches the streams: a spawn that fails with no
+            // file descriptor left returns a child that has none.
+            child.on('error', (err) => fail(child.pid === undefined ? 'spawn' : 'unknown', err));
             child.on('close', (code, killedBy) => {
                 // Our own kills settle in `fail`, so a signal seen here came
                 // from something else and is not a timeout.
@@ -396,6 +382,21 @@ export class AdbClient {
                     const ending = killedBy ? `adb was killed by ${killedBy}` : `adb exited with code ${code}`;
                     reject(new AdbExecError('exit', this.adbPath, args, new Error(stderr.trim() || ending)));
                 });
+            });
+            child.stdout?.on('data', (chunk: Buffer) => {
+                if (settled) return;
+                noProgressTimer.refresh();
+                size += chunk.length;
+                if (size > MAX_BUFFER) {
+                    fail('unknown', new Error(`adb output exceeded ${MAX_BUFFER} bytes`));
+                    return;
+                }
+                chunks.push(chunk);
+            });
+            child.stderr?.on('data', (chunk: Buffer) => {
+                if (settled) return;
+                noProgressTimer.refresh();
+                if (stderr.length < 8192) stderr += chunk.toString();
             });
         });
     }
@@ -461,14 +462,22 @@ export class AdbClient {
      * Device exists, which means `adbClient.devices()` already ran and
      * coordinated the daemon. If we ever add a code path that hits shellSpawn
      * pre-enumeration, this comment is the trip-wire to revisit the API.
+     *
+     * Throws when adb cannot be started. Node reports the reason only later, as
+     * an 'error' event, so that goes to the log.
      */
     shellSpawn(serial: string, command: string): ChildProcess {
         assertSerial(serial);
-        return spawn(this.adbPath, ['-s', serial, 'shell', command], {
+        const child = spawn(this.adbPath, ['-s', serial, 'shell', command], {
             stdio: ['ignore', 'pipe', 'pipe'],
             cwd: this.cwd,
             windowsHide: true,
         });
+        // With no listener, an 'error' event is an uncaught exception, and
+        // index.ts exits the server on one.
+        child.on('error', (err) => log.warn(`${serial}: adb shell: ${err.message}`));
+        if (child.pid === undefined) throw new Error('adb could not be started');
+        return child;
     }
 
     /**

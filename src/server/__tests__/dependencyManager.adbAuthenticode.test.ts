@@ -15,7 +15,7 @@ import { DependencyManager } from '../DependencyManager';
  * `os.platform` is stubbed so both branches run on either host; the checker is
  * the manager's `checkAuthenticode` constructor seam.
  */
-const execFileCalls = vi.hoisted(() => [] as { file: string; args: string[] }[]);
+const execFileCalls = vi.hoisted(() => [] as { file: string; args: string[]; options: unknown }[]);
 vi.mock('child_process', async (importOriginal) => {
     const actual = await importOriginal<typeof import('child_process')>();
     const { promisify } = await import('util');
@@ -24,8 +24,8 @@ vi.mock('child_process', async (importOriginal) => {
             throw new Error('only the promisified execFile is used');
         },
         {
-            [promisify.custom]: async (file: string, args: readonly string[]) => {
-                execFileCalls.push({ file, args: [...args] });
+            [promisify.custom]: async (file: string, args: readonly string[], options?: unknown) => {
+                execFileCalls.push({ file, args: [...args], options });
                 return { stdout: '', stderr: '' };
             },
         },
@@ -109,6 +109,17 @@ describe.each(['win32', 'linux'] as const)('DependencyManager.update("adb") Auth
         } else {
             expect(checked).toEqual([]);
         }
+    });
+
+    // The flag does nothing off Windows, so what node is asked for is all there is to check.
+    it('asks for no console window on Windows for the kill-server and the version check', async () => {
+        const { mgr } = setup({ status: 'Valid', subject: GOOGLE });
+        await mgr.update('adb');
+        await mgr.checkAll();
+
+        const adbCalls = execFileCalls.filter((c) => c.file === installedAdb);
+        expect(adbCalls.map((c) => c.args[0])).toEqual(expect.arrayContaining(['kill-server', '--version']));
+        for (const call of adbCalls) expect(call.options, call.args[0]).toMatchObject({ windowsHide: true });
     });
 
     if (platform === 'win32') {

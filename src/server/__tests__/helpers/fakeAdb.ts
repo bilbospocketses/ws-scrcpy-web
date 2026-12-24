@@ -1,4 +1,5 @@
 import type { ChildProcess, SpawnOptions } from 'child_process';
+import { EventEmitter } from 'events';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -72,6 +73,21 @@ export const spawned: ChildProcess[] = [];
 /** The options each of `spawned` was started with. */
 export const spawnOptions: SpawnOptions[] = [];
 
+/**
+ * Error codes for the next spawns to fail with, the way node fails one when no
+ * file descriptor is left: it returns a child with no pid and no streams, and
+ * emits 'error' on it in the next tick.
+ */
+export const failNextSpawns: string[] = [];
+
+function failedSpawn(command: string, code: string): ChildProcess {
+    const child = Object.assign(new EventEmitter(), { kill: () => false });
+    process.nextTick(() => {
+        child.emit('error', Object.assign(new Error(`spawn ${command} ${code}`), { code }));
+    });
+    return child as unknown as ChildProcess;
+}
+
 /** Write the fake adb into `dir` and return the path to use as `adbPath`. */
 export function writeFakeAdb(dir: string): string {
     const file = path.join(dir, 'fake-adb.cjs');
@@ -83,6 +99,8 @@ export function writeFakeAdb(dir: string): string {
 export function withFakeAdb(actual: typeof import('child_process')): typeof import('child_process') {
     const spawn = (command: string, args: readonly string[], options: SpawnOptions) => {
         if (!command.endsWith('.cjs')) return actual.spawn(command, args, options);
+        const failure = args[0] === 'start-server' ? undefined : failNextSpawns.shift();
+        if (failure) return failedSpawn(command, failure);
         const child = actual.spawn(process.execPath, [command, ...args], options);
         if (args[0] !== 'start-server') {
             spawned.push(child);
@@ -91,6 +109,25 @@ export function withFakeAdb(actual: typeof import('child_process')): typeof impo
         return child;
     };
     return { ...actual, spawn: spawn as unknown as typeof actual.spawn };
+}
+
+/**
+ * Run `body`, then let pending ticks pass, and return every exception nothing
+ * caught meanwhile. In production index.ts exits the server on the first one.
+ */
+export async function uncaughtDuring(body: () => Promise<void>): Promise<Error[]> {
+    const uncaught: Error[] = [];
+    const note = (err: Error): void => {
+        uncaught.push(err);
+    };
+    process.on('uncaughtException', note);
+    try {
+        await body();
+        await new Promise((resolve) => setImmediate(resolve));
+    } finally {
+        process.off('uncaughtException', note);
+    }
+    return uncaught;
 }
 
 /** Resolves when the operating system reports that the child has exited. */
@@ -102,6 +139,7 @@ export function exited(child: ChildProcess): Promise<void> {
 /** afterEach: stop whatever a failed test left running, and forget them all. */
 export async function stopFakeAdbs(): Promise<void> {
     spawnOptions.length = 0;
+    failNextSpawns.length = 0;
     for (const child of spawned.splice(0)) {
         const gone = exited(child);
         // A child that never started has no pid and will never report an exit.

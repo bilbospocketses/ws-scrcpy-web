@@ -1303,7 +1303,7 @@ export class DependencyManager {
         // Stop ADB server before replacing files
         if (fs.existsSync(adbExe)) {
             try {
-                await execFileAsync(adbExe, ['kill-server'], { timeout: 5000 });
+                await execFileAsync(adbExe, ['kill-server'], { timeout: 5000, windowsHide: true });
             } catch {
                 // ADB may not be running
             }

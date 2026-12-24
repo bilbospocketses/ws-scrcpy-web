@@ -13,7 +13,15 @@ import { EnvName } from '../EnvName';
 import { getInstanceToken } from '../security/instanceToken';
 import { createHttpRequestHandler } from '../services/HttpServer';
 import { type TempDirHandle, tempDir } from '../util/disposable';
-import { exited, FAKE_PNG, spawned, stopFakeAdbs, writeFakeAdb } from './helpers/fakeAdb';
+import {
+    exited,
+    FAKE_PNG,
+    failNextSpawns,
+    spawned,
+    stopFakeAdbs,
+    uncaughtDuring,
+    writeFakeAdb,
+} from './helpers/fakeAdb';
 
 // The route end to end: a real HTTP client, the production dispatch chain, the
 // real AdbClient, and a real child process standing in for adb (helpers/fakeAdb.ts).
@@ -142,6 +150,18 @@ describe('the screenshot route over HTTP', () => {
 
         expect((await send(open(port, 'hang'))).status).toBe(409);
         expect(spawned).toHaveLength(1);
+    });
+
+    it('answers 502 and frees the device when adb cannot be started at all', async () => {
+        const port = await listen([screenshotApi]);
+        failNextSpawns.push('EMFILE');
+        const uncaught = await uncaughtDuring(async () => {
+            const failed = await send(open(port, 'ok'));
+            expect(failed.status).toBe(502);
+            expect(JSON.parse(failed.body.toString())).toEqual({ error: 'adb could not be started' });
+        });
+        expect(uncaught).toEqual([]);
+        expect((await send(open(port, 'ok'))).status).toBe(200);
     });
 
     it('cannot be triggered by a page on another port', async () => {

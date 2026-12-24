@@ -411,6 +411,26 @@ describe('ScreenshotApi', () => {
         expect(await capture()).toBe(200);
     });
 
+    it('starts nothing for a client that had already gone, and leaves the device free', async () => {
+        const adb = new AdbClient('/fake/screenshot-gone/adb');
+        const ensureReady = vi
+            .spyOn(AdbDaemonManager.getInstance(adb.adbPath), 'ensureReady')
+            .mockRejectedValue(new Error('the daemon was asked for'));
+        const screenshots = new ScreenshotApi(adb);
+
+        const gone = makeRes();
+        // Its 'close' has already fired, so no event is left to tell us.
+        Object.assign(gone.res, { destroyed: true });
+        await expect(screenshots.handle(makeReq('POST', `${SCREENSHOT_PATH}?udid=S1`), gone.res)).resolves.toBe(true);
+        expect(ensureReady).not.toHaveBeenCalled();
+        expect(gone.getStatus()).toBe(0);
+
+        const next = makeRes();
+        await screenshots.handle(makeReq('POST', `${SCREENSHOT_PATH}?udid=S1`), next.res);
+        expect(ensureReady).toHaveBeenCalledTimes(1);
+        expect(next.getStatus()).toBe(502);
+    });
+
     it('frees the device when the client leaves while the adb daemon is still starting', async () => {
         let failStartup: (err: Error) => void = () => undefined;
         const readiness = new Promise<void>((_resolve, reject) => {

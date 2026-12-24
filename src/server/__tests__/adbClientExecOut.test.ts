@@ -6,8 +6,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { waitFor } from '../../testSupport/waitFor';
 import { AdbClient, AdbExecError } from '../AdbClient';
 import { AdbDaemonManager } from '../AdbDaemonManager';
+import { Logger } from '../Logger';
 import { type TempDirHandle, tempDir } from '../util/disposable';
-import { exited, FAKE_PNG, spawned, spawnOptions, stopFakeAdbs, writeFakeAdb } from './helpers/fakeAdb';
+import {
+    exited,
+    FAKE_PNG,
+    failNextSpawns,
+    spawned,
+    spawnOptions,
+    stopFakeAdbs,
+    uncaughtDuring,
+    writeFakeAdb,
+} from './helpers/fakeAdb';
 
 // `execOut` against a real child process: see helpers/fakeAdb.ts.
 vi.mock('child_process', async (importOriginal) => {
@@ -156,6 +166,17 @@ describe('AdbClient.execOut', () => {
         expect(err.kind).toBe('spawn');
     });
 
+    it('reports a spawn that fails with no file descriptor left as `spawn`, and nothing goes uncaught', async () => {
+        failNextSpawns.push('EMFILE');
+        const uncaught = await uncaughtDuring(async () => {
+            const err = await failure(client.execOut('ok', [], NEVER_MS));
+            expect(err.kind).toBe('spawn');
+            expect(err.message).toContain('EMFILE');
+            expect(err.childEnded).toBeUndefined();
+        });
+        expect(uncaught).toEqual([]);
+    });
+
     it('kills adb when the caller aborts', async () => {
         const controller = new AbortController();
         const failed = failure(client.execOut('hang', [], NEVER_MS, controller.signal));
@@ -171,6 +192,25 @@ describe('AdbClient.execOut', () => {
         controller.abort();
         expect((await failed).kind).toBe('aborted');
         expect(spawned).toHaveLength(0);
+    });
+});
+
+describe('AdbClient.shellSpawn', () => {
+    it('throws when adb cannot be started, logs why, and nothing goes uncaught', async () => {
+        const warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+        failNextSpawns.push('EMFILE');
+        const uncaught = await uncaughtDuring(async () => {
+            expect(() => client.shellSpawn('ok', 'true')).toThrow('adb could not be started');
+        });
+        expect(uncaught).toEqual([]);
+        expect(warn.mock.calls.flat().join(' ')).toContain('EMFILE');
+    });
+
+    it("keeps a later 'error' of a running child, such as a refused kill, from going uncaught", async () => {
+        const warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+        const child = client.shellSpawn('hang', 'true');
+        expect(() => child.emit('error', new Error('kill EPERM'))).not.toThrow();
+        expect(warn.mock.calls.flat().join(' ')).toContain('kill EPERM');
     });
 });
 

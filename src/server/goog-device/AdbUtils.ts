@@ -154,6 +154,7 @@ export class AdbUtils {
                 {
                     maxBuffer: 50 * 1024 * 1024,
                     encoding: 'buffer',
+                    windowsHide: true,
                 },
             );
             const data = stdout as unknown as Buffer;

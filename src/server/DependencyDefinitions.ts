@@ -238,7 +238,7 @@ export interface DependencyDefinition {
 
 async function runVersionCommand(exe: string, args: string[], pattern: RegExp): Promise<string | null> {
     try {
-        const { stdout } = await execFileAsync(exe, args, { timeout: 5000 });
+        const { stdout } = await execFileAsync(exe, args, { timeout: 5000, windowsHide: true });
         const match = stdout.match(pattern);
         return match?.[1] ?? null;
     } catch {

@@ -16,6 +16,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
 });
@@ -51,6 +52,25 @@ describe('captureFullResolutionScreenshot', () => {
         expect(clicked?.href).toBe('blob:mock-screenshot');
         expect(clicked?.download).toContain('SM-A515F');
         expect(clicked?.download).toMatch(/\.png$/);
+    });
+
+    it('releases the object URL a second after the download starts, not before', async () => {
+        vi.useFakeTimers();
+        vi.mocked(fetch).mockResolvedValue({
+            ok: true,
+            status: 200,
+            blob: async () => new Blob([new Uint8Array([0x89])]),
+        } as unknown as Response);
+        const { revoke } = stubObjectUrl();
+        const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+
+        await captureFullResolutionScreenshot('S1', 'Phone');
+
+        expect(click).toHaveBeenCalledTimes(1);
+        vi.advanceTimersByTime(999);
+        expect(revoke).not.toHaveBeenCalled();
+        vi.advanceTimersByTime(1);
+        expect(revoke.mock.calls).toEqual([['blob:mock-screenshot']]);
     });
 
     it('refuses any display but the main one before sending a request', async () => {

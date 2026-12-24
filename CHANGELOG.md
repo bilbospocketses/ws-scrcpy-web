@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **CI now fails a pull request whose code names a Docker image `docker-images.json` does not declare.** `build-and-test` runs the shared checker from [bilbospocketses/docker-keeps](https://github.com/bilbospocketses/docker-keeps), pinned to v1.0.0 by commit SHA, right after the spelling gate. It reads the commit under test and fails on an image the code names that the keep file does not list, or a listed one nothing names any more. The new root `docker-images.json` declares the `node` base pin, the three images this repo builds (`ws-scrcpy-web:local`, `:ci` and `:no-node-pty`) and the published `bilbospocketses/ws-scrcpy-web:beta` that smoke row 20.8 pulls, each with its purpose. Two error messages in `tests/e2e/support/dockerStack.ts` that quote `docker pull` take a `docker-keep: ignore` marker, and the checker's checkout is removed before the image build (`.github/workflows/ci.yml`).
 
 ### Changed
-- **Every adb command the server's adb client starts now asks Windows for no console window**, as starting the adb daemon already did.
+- **Every adb command the server runs now asks Windows for no console window**, as starting the adb daemon already did, and so do the version checks of Node.js and mkcert. The device shell's adb is the one exception: it runs in a pseudo-terminal, not as a plain child process.
 - **docs(smoke): the stream-link sign-in row is 18.24, not 18.23.** 0.5.12 numbered it 18.23, an id the register already gives a finding (in open mode a logout closes that browser's sockets), which future rows must skip. Row, register entries and the `auth.spec.ts` title move to 18.24; the finding keeps 18.23.
 - **docs: the technical guide says the device list leaves a service install's stale-token reload to the hand-off.** Its per-instance token paragraph said a stale-token 403 always stops the retry loop and reloads the page; since 0.5.11 (#983) the loop keeps retrying while an install hand-off is in progress (`isInstallHandoffInProgress`), and §19.4's install bullet now says the hand-off owns that reload.
 - **docs: the technical guide's environment-variable table (§9.4) lists `WS_SCRCPY_CA_ROOT_RATE_WINDOW_MS`**, 0.5.12's ca-root rate-window seam, beside the other test seams; its row matches the README's.
@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **docs(smoke): register rows 7.1 and 7.4 say they are quiet-box-only timing rows**, as `device/connect.spec.ts` has marked them since 0.5.12 (#996): their latency bounds are the behavior under test.
 - **docs: the README's glibc requirement says 2.34, not 2.31.** The node-pty prebuilts have had a 2.34 floor since 0.5.12 (#992), so RHEL 9, Ubuntu 22.04 and Debian 12 or newer work, and Ubuntu 20.04 or Debian 11 cannot load the terminal binary.
 - **docs(e2e): the e2e README says how a spec waits.** A new section, "Waits are hang guards, never speed checks", points at `WAIT_MS` and `TEST_MS` in `support/timeouts.ts` and at the no-progress download waits in `support/downloadWait.ts` (#996), so a new spec does not reintroduce a short timeout.
+
+### Fixed
+- **Starting a stream no longer stops the whole server when adb cannot be started**, as when no file descriptor is left. That stream ends with "adb could not be started", and the server log has the reason.
 
 ## [0.5.13] - 2026-11-04
 

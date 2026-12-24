@@ -69,6 +69,18 @@ describe('AdbClient.disconnect', () => {
         expect(vi.mocked(execFile).mock.calls[0]![2]).toMatchObject({ windowsHide: true });
     });
 
+    it('asks for no console window on Windows for the daemon stop either', async () => {
+        vi.mocked(execFile).mockImplementation(((...args: unknown[]) => {
+            (args[args.length - 1] as ExecFileCallback)(null, { stdout: '', stderr: '' });
+        }) as unknown as typeof execFile);
+        const daemon = AdbDaemonManager.getInstance(ADB) as unknown as { executeKillServer(): Promise<void> };
+        await daemon.executeKillServer();
+        expect(vi.mocked(execFile).mock.calls[0]!.slice(1, 3)).toEqual([
+            ['kill-server'],
+            expect.objectContaining({ windowsHide: true }),
+        ]);
+    });
+
     it('rethrows a non-exit failure (timeout) unchanged', async () => {
         execFileFailsWith({ killed: true, signal: 'SIGKILL', code: null, stdout: '', stderr: '' });
 
