@@ -820,7 +820,8 @@ In production (MSI/AppImage), the Rust launcher (`ws-scrcpy-web-launcher.exe`) s
    - `DeviceTracker` -- ADB device list broadcast
    - `RemoteShell` -- terminal access via node-pty (messages: `start`, `resize`, `stop`). Keystrokes share the channel
      with these messages, so after `start` only a text frame with a control message's whole shape (a numeric `id`,
-     `type: "shell"` and a known `data.type`) is acted on; everything else is typed into the terminal as sent. Rows and
+     `type: "shell"` and a known `data.type`) is acted on; everything else is typed into the terminal as sent, a binary
+     frame as a `Buffer` (node-pty on Windows cannot write the `ArrayBuffer` a multiplexed channel delivers). Rows and
      columns must be integers from 1 to 1000: a bad `resize` is ignored, a bad `start` value becomes 80 columns or 24
      rows, and a second `start` is ignored and logged. A `resize` that arrives before the terminal's first output is held
      until then (the latest wins), because node-pty on Windows would run it inside its own data event, where a throw ends
@@ -1588,7 +1589,7 @@ All 12 server-side files use the Logger. No raw `console.log` or `console.error`
 | `ControlCenter.ts` | `ControlCenter` | Device list errors, init failures |
 | `Device.ts` | Per-device tag | Max update attempts reached |
 | `DeviceTracker.ts` | `DeviceTracker` | Command parse errors |
-| `RemoteShell.ts` | `RemoteShell` | Shell message parse errors, an ignored second `start`, a failed resize or kill |
+| `RemoteShell.ts` | `RemoteShell` | Shell message parse errors, an ignored second `start`, a failed write, resize or kill |
 | `FileListing.ts` | `FileListing` | Invalid messages, wrong commands |
 | `FilePushReader.ts` | `FilePushReader` | Push errors |
 

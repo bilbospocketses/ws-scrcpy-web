@@ -26,6 +26,24 @@ function isTerminalSide(value: unknown): value is number {
     return Number.isInteger(value) && (value as number) >= 1 && (value as number) <= MAX_TERMINAL_SIDE;
 }
 
+/**
+ * A frame as node-pty can write it. On Windows it hands the data to
+ * net.Socket.write as it is, which throws for a bare ArrayBuffer, the type every
+ * binary frame of a multiplexed channel has.
+ */
+function toTerminalInput(frame: WS.Data | ArrayBufferView): string | Buffer {
+    if (typeof frame === 'string') {
+        return frame;
+    }
+    if (Array.isArray(frame)) {
+        return Buffer.concat(frame);
+    }
+    if (ArrayBuffer.isView(frame)) {
+        return Buffer.from(frame.buffer, frame.byteOffset, frame.byteLength);
+    }
+    return Buffer.from(frame);
+}
+
 // #29 — allowlist of environment variables the device-shell PTY (the adb client
 // + the terminal) legitimately needs. Everything else in the server's
 // process.env — which may carry app/user secrets — is dropped rather than handed
@@ -179,7 +197,7 @@ export class RemoteShell extends Mw {
             if (control) {
                 this.runControl(control);
             } else {
-                this.term?.write(event.data as string);
+                this.type(event.data);
             }
             return;
         }
@@ -213,6 +231,18 @@ export class RemoteShell extends Mw {
             message.type === EVENT_TYPE_SHELL &&
             CONTROL_TYPES.has(message.data?.type);
         return isControl ? (message as Message) : undefined;
+    }
+
+    /** Give the terminal what the user typed. */
+    private type(frame: WS.Data): void {
+        // Before the first output node-pty on Windows queues the write too, out of
+        // reach of this catch, so the data must already be something it can write.
+        const input = toTerminalInput(frame);
+        try {
+            this.term?.write(input);
+        } catch (error) {
+            RemoteShell.log.error(`write to the terminal failed: ${(error as Error).message}`);
+        }
     }
 
     private runControl(message: Message): void {

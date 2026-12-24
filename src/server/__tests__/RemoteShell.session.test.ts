@@ -1,4 +1,6 @@
+import { Writable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type WS from 'ws';
 import { waitFor } from '../../testSupport/waitFor';
 
 /**
@@ -20,6 +22,7 @@ vi.mock('../Logger', () => {
 vi.mock('../Config', () => ({ Config: { getInstance: () => ({ adbPath: 'adb' }) } }));
 vi.mock('../NodePtyResolver', () => ({ getNodePty: () => ({ available: true, pty }) }));
 
+import { ACTION } from '../../common/Action';
 import { ChannelCode } from '../../common/ChannelCode';
 import { Multiplexer } from '../../packages/multiplexer/Multiplexer';
 import { RemoteShell } from '../goog-device/mw/RemoteShell';
@@ -51,12 +54,24 @@ class SocketEnd extends EventTarget {
 
 /**
  * node-pty's terminal, with its Windows timing: until the first output has been
- * handed to every data listener, a resize is queued, and it then runs inside
- * the socket's own data event, where nothing of ours can catch what it throws.
+ * handed to every data listener, a write or a resize is queued, and it then runs
+ * inside the socket's own data event, where nothing of ours can catch what it
+ * throws. Its input is a real stream, as on Windows, where the data goes to
+ * net.Socket.write as it came: that takes a string or a view, and throws for a
+ * bare ArrayBuffer.
  */
 class FakePty {
     public readonly kill = vi.fn();
-    public readonly write = vi.fn();
+    public readonly write = vi.fn((data: string | Buffer): void => {
+        this.whenReady(() => this.input.write(data));
+    });
+    private readonly inputChunks: Buffer[] = [];
+    private readonly input = new Writable({
+        write: (chunk: Buffer, _encoding, done) => {
+            this.inputChunks.push(chunk);
+            done();
+        },
+    });
     /** Reached only by a resize that node-pty really carries out. */
     public readonly resized = vi.fn();
     private readonly dataListeners: Array<(data: Buffer) => void> = [];
@@ -75,10 +90,19 @@ class FakePty {
     }
 
     resize(cols: number, rows: number): void {
+        this.whenReady(() => this.resized(cols, rows));
+    }
+
+    /** All the bytes the process has been given so far. */
+    typed(): Buffer {
+        return Buffer.concat(this.inputChunks);
+    }
+
+    private whenReady(run: () => void): void {
         if (this.ready) {
-            this.resized(cols, rows);
+            run();
         } else {
-            this.deferred.push(() => this.resized(cols, rows));
+            this.deferred.push(run);
         }
     }
 
@@ -393,9 +417,62 @@ describe('RemoteShell types what the user sent', () => {
         channel.send(bytes);
 
         expect(terminal.write).toHaveBeenCalledTimes(1);
-        const written = terminal.write.mock.calls[0]?.[0] as ArrayBuffer;
-        expect(typeof written).not.toBe('string');
-        expect(new Uint8Array(written)).toEqual(bytes);
+        const written = terminal.write.mock.calls[0]?.[0];
+        expect(Buffer.isBuffer(written), 'node-pty on Windows cannot write an ArrayBuffer').toBe(true);
+        expect(written).toEqual(Buffer.from(bytes));
+        expect(terminal.typed()).toEqual(Buffer.from(bytes));
+        expect(terminal.kill).not.toHaveBeenCalled();
+    });
+
+    it('passes on a binary frame sent before the first output', () => {
+        const terminal = start();
+        const bytes = Uint8Array.of(0x1b, 0x5b, 0x4d, 0x20, 0xff, 0x00);
+
+        channel.send(bytes);
+        expect(terminal.typed()).toHaveLength(0);
+
+        // On Windows a throw here is an uncaught exception, which exits the server.
+        expect(() => terminal.output('$ ')).not.toThrow();
+        expect(terminal.typed()).toEqual(Buffer.from(bytes));
+    });
+
+    // A multiplexed channel delivers ArrayBuffers, a direct socket any of ws's own
+    // types; the views stand for a frame that shares its memory with others.
+    it.each<[string, () => unknown]>([
+        ['an ArrayBuffer', () => Uint8Array.of(1, 2, 3).buffer],
+        ['a Buffer', () => Buffer.from([1, 2, 3])],
+        ['a list of fragments', () => [Buffer.from([1]), Buffer.from([2, 3])]],
+        ['a view into the middle of a larger buffer', () => Uint8Array.of(9, 9, 1, 2, 3, 9).subarray(2, 5)],
+        ['a DataView into a larger buffer', () => new DataView(Uint8Array.of(9, 1, 2, 3, 9).buffer, 1, 3)],
+    ])('writes %s as a Buffer of exactly its own bytes', (_name, frame) => {
+        const socket = new SocketEnd();
+        RemoteShell.processRequest(socket as unknown as WS, { action: ACTION.SHELL } as never);
+        socket.dispatchEvent(new MessageEvent('message', { data: control('start') }));
+        const terminal = terminals[0]!;
+        terminal.output('$ ');
+
+        socket.dispatchEvent(new MessageEvent('message', { data: frame() }));
+
+        expect(terminal.write).toHaveBeenCalledTimes(1);
+        const written = terminal.write.mock.calls[0]?.[0];
+        expect(Buffer.isBuffer(written)).toBe(true);
+        expect(written).toEqual(Buffer.from([1, 2, 3]));
+        expect(terminal.typed()).toEqual(Buffer.from([1, 2, 3]));
+        socket.close();
+    });
+
+    it('logs a write that throws and keeps the session', async () => {
+        const terminal = await startWithPrompt();
+        terminal.write.mockImplementationOnce(() => {
+            throw new Error('write after end');
+        });
+
+        channel.send('lost');
+        expect(logError).toHaveBeenCalledWith(expect.stringContaining('write after end'));
+
+        channel.send('ls\r');
+        expect(terminal.typed().toString()).toBe('ls\r');
+        expect(closed).not.toHaveBeenCalled();
         expect(terminal.kill).not.toHaveBeenCalled();
     });
 });
