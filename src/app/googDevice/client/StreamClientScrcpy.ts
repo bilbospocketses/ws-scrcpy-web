@@ -720,6 +720,8 @@ export class StreamClientScrcpy
             this.demuxer.onMetadata(() => {});
         }
         this.setTakesControl(false);
+        // Held keys come up on the device while this connection still carries it.
+        KeyInputHandler.release(this);
         this.demuxer?.close();
         this.audioPlayer?.stop();
         this.audioPlayer = undefined;

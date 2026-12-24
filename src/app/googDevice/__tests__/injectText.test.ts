@@ -38,6 +38,28 @@ describe('splitForInjection', () => {
     });
 });
 
+describe('letters pasted as a base letter and a combining accent', () => {
+    // How macOS file names and some programs write them; two characters for scrcpy.
+    const DECOMPOSED = 'cafe\u0301';
+
+    it('are sent as the one letter that has keys, and not warned about', () => {
+        expect(splitForInjection(DECOMPOSED)).toEqual(['caf\u00e9']);
+        expect(unsupportedCharacters(DECOMPOSED)).toEqual([]);
+    });
+
+    it('are still warned about, and sent as they are, when there is no such letter', () => {
+        // q with an acute accent exists only as two characters.
+        expect(unsupportedCharacters('q\u0301')).toEqual(['\u0301']);
+        expect(splitForInjection('q\u0301')).toEqual(['q\u0301']);
+    });
+
+    it('count towards the 300 bytes as what is sent', () => {
+        // 3 bytes each as pasted, 2 as sent: 150 of them fill one message.
+        expect(splitForInjection('e\u0301'.repeat(150))).toEqual(['\u00e9'.repeat(150)]);
+        expect(splitForInjection('e\u0301'.repeat(151))).toEqual(['\u00e9'.repeat(150), '\u00e9']);
+    });
+});
+
 describe('unsupportedCharacters', () => {
     it('accepts printable ASCII, tab and newline', () => {
         let ascii = '\t\n';

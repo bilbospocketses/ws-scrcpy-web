@@ -150,7 +150,9 @@ export class SendTextModal extends Modal {
 
     /**
      * Hold back sending while the device takes no text, after a refresh or a
-     * lost connection, and keep what has been typed until it does again.
+     * lost connection, and allow it again if the stream comes back. The user
+     * cannot bring it back from here, since the toolbar's refresh button is out
+     * of reach behind the dialog, so the message promises nothing.
      */
     public setTakesControl(takesControl: boolean): void {
         this.takesControl = takesControl;
@@ -160,9 +162,7 @@ export class SendTextModal extends Modal {
         this.sendButton.disabled = !takesControl;
         this.sendButton.title = takesControl ? '' : 'not connected';
         this.waiting.hidden = takesControl;
-        this.waiting.textContent = takesControl
-            ? ''
-            : 'not connected. your text stays here and can be sent once the stream is back.';
+        this.waiting.textContent = takesControl ? '' : 'not connected. copy your text if you want to keep it.';
     }
 
     private send(): void {

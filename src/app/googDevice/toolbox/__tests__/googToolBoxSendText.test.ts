@@ -537,6 +537,85 @@ describe('a key held down while the dialog opens is released on the phone', () =
             expect(sent).toEqual([]);
         });
     });
+
+    describe('and a captured key when capture ends', () => {
+        const ups = (...codes: string[]) => codes.map((code) => `up ${KeyToCodeMap.get(code) as number}`);
+        const box = (holder: HTMLElement, title: string) => {
+            const label = holder.querySelector<HTMLLabelElement>(`label[title^="${title}"]`)!;
+            return Array.from(holder.querySelectorAll('input')).find((input) => input.id === label.htmlFor)!;
+        };
+        type Built = Awaited<ReturnType<typeof build>>;
+        const endings: Array<[string, (built: Built) => void]> = [
+            ['capture is unticked', ({ holder }) => box(holder, 'Capture keyboard').click()],
+            ['UHID is ticked', ({ holder }) => box(holder, 'UHID').click()],
+            ['the stream is stopped', ({ stop }) => stop()],
+            ['the stream is refreshed', ({ client }) => client.refreshStream()],
+        ];
+
+        it.each(endings)('once, when %s, and nothing more when it really comes up', async (_name, end) => {
+            const built = await build();
+            key('keydown', document.body, 'ShiftLeft');
+            key('keydown', document.body, 'KeyA');
+            built.sent.length = 0;
+
+            end(built);
+
+            const keysSent = (messages: unknown[]) =>
+                events((messages as ControlMessage[]).filter((m) => !(m instanceof UhidCreateMessage)));
+            expect(keysSent(built.sent)).toEqual(ups('ShiftLeft', 'KeyA'));
+            const { sentBeforeClose } = built.socket;
+            expect(sentBeforeClose ?? 2, 'before the socket was closed, if it was').toBe(2);
+
+            h.demuxers[1]?.metadata();
+            key('keydown', document.body, 'KeyA', { repeat: true });
+            key('keyup', document.body, 'KeyA');
+            key('keyup', document.body, 'ShiftLeft');
+            expect(keysSent(built.sent)).toEqual(ups('ShiftLeft', 'KeyA'));
+            expect(keysSent(h.demuxers[1]?.sent ?? [])).toEqual([]);
+        });
+
+        it('and nothing more when capture is back on before the key comes up', async () => {
+            const { holder, sent } = await build();
+            key('keydown', document.body, 'KeyA');
+            sent.length = 0;
+            box(holder, 'Capture keyboard').click();
+            box(holder, 'Capture keyboard').click();
+            key('keyup', document.body, 'KeyA');
+            expect(events(sent)).toEqual(ups('KeyA'));
+
+            // Control: capture is on again.
+            key('keydown', document.body, 'KeyA');
+            key('keyup', document.body, 'KeyA');
+            expect(sent).toHaveLength(3);
+        });
+
+        it('but not on another stream, which still captures', async () => {
+            const first = await build();
+            const second = await build();
+            key('keydown', document.body, 'KeyA');
+            first.sent.length = 0;
+            second.sent.length = 0;
+
+            box(first.holder, 'Capture keyboard').click();
+            expect(events(first.sent)).toEqual(ups('KeyA'));
+            expect(events(second.sent)).toEqual([]);
+
+            key('keyup', document.body, 'KeyA');
+            expect(events(first.sent)).toEqual(ups('KeyA'));
+            expect(events(second.sent)).toEqual(ups('KeyA'));
+        });
+
+        it('without failing when the connection is already gone', async () => {
+            const { client, stop, socket } = await build();
+            key('keydown', document.body, 'KeyA');
+            socket.fireClose(1006);
+            expect(() => client.refreshStream()).not.toThrow();
+            h.demuxers[1]!.metadata();
+            key('keydown', document.body, 'KeyB');
+            h.demuxers[1]!.fireClose(1006);
+            expect(stop).not.toThrow();
+        });
+    });
 });
 
 describe('text is sent only while the device takes it', () => {
@@ -619,7 +698,10 @@ describe('text is sent only while the device takes it', () => {
             expect(findDialog()).toBe(dialog);
             expect(textarea.value).toBe('still here');
             expect(send.disabled).toBe(true);
-            expect(dialog.querySelector<HTMLElement>('.send-text-waiting')!.hidden).toBe(false);
+            const waiting = dialog.querySelector<HTMLElement>('.send-text-waiting')!;
+            expect(waiting.hidden).toBe(false);
+            // No promise that the stream comes back: the refresh button is behind the dialog.
+            expect(waiting.textContent).toBe('not connected. copy your text if you want to keep it.');
             // A disabled button drops the focus, and the page behind would get the next key.
             expect(document.activeElement).toBe(textarea);
 

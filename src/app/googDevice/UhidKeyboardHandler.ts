@@ -61,8 +61,17 @@ export class UhidKeyboardHandler {
         this.sendReport();
     }
 
+    /**
+     * Whether a repeat or a release belongs to a press this device was not told
+     * of, or was told is over. The same rule as `KeyInputHandler`'s.
+     */
+    private isStale(event: KeyboardEvent): boolean {
+        return (event.repeat || event.type === 'keyup') && !this.heldCodes.has(event.code);
+    }
+
     private onKeyDown(event: KeyboardEvent): void {
         event.preventDefault();
+        if (this.isStale(event)) return;
 
         const modBit = MODIFIER_CODES[event.code];
         if (modBit) {
@@ -82,6 +91,7 @@ export class UhidKeyboardHandler {
 
     private onKeyUp(event: KeyboardEvent): void {
         event.preventDefault();
+        if (this.isStale(event)) return;
         this.heldCodes.delete(event.code);
 
         const modBit = MODIFIER_CODES[event.code];

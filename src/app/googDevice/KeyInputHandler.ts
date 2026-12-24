@@ -8,20 +8,33 @@ export interface KeyEventListener {
 
 export class KeyInputHandler {
     private static readonly repeatCounter: Map<number, number> = new Map();
-    /** Keys the listeners were told are down and not yet up: `KeyboardEvent.code` to Android key code. */
-    private static readonly heldKeys: Map<string, number> = new Map();
-    private static readonly listeners: Set<KeyEventListener> = new Set();
+    /**
+     * Each listener with the keys it was told are down and not yet up:
+     * `KeyboardEvent.code` to Android key code. Kept apart, because a stream can
+     * start or stop listening while a key is held for another one.
+     */
+    private static readonly listeners: Map<KeyEventListener, Map<string, number>> = new Map();
     private static handler = (event: Event): void => {
         const keyboardEvent = event as KeyboardEvent;
         const keyCode = KeyToCodeMap.get(keyboardEvent.code);
         if (!keyCode) {
             return;
         }
+        // A new press is for every listener. A repeat or a release is only for
+        // those that have the key down: for the others it belongs to a press
+        // made before they listened, or one they were already told is over.
+        const { code } = keyboardEvent;
+        const isNewPress = keyboardEvent.type === 'keydown' && !keyboardEvent.repeat;
+        const receivers = [...KeyInputHandler.listeners].filter(([, held]) => isNewPress || held.has(code));
+        if (receivers.length === 0) {
+            event.preventDefault();
+            return;
+        }
         let action: typeof KeyEvent.ACTION_DOWN | typeof KeyEvent.ACTION_UP;
         let repeatCount = 0;
         if (keyboardEvent.type === 'keydown') {
             action = KeyEvent.ACTION_DOWN;
-            KeyInputHandler.heldKeys.set(keyboardEvent.code, keyCode);
+            for (const [, held] of receivers) held.set(code, keyCode);
             if (keyboardEvent.repeat) {
                 let count = KeyInputHandler.repeatCounter.get(keyCode);
                 if (typeof count !== 'number') {
@@ -35,7 +48,7 @@ export class KeyInputHandler {
         } else if (keyboardEvent.type === 'keyup') {
             action = KeyEvent.ACTION_UP;
             KeyInputHandler.repeatCounter.delete(keyCode);
-            KeyInputHandler.heldKeys.delete(keyboardEvent.code);
+            for (const [, held] of receivers) held.delete(code);
         } else {
             return;
         }
@@ -54,9 +67,7 @@ export class KeyInputHandler {
             repeatCount,
             metaState,
         );
-        KeyInputHandler.listeners.forEach((listener) => {
-            listener.onKeyEvent(controlMessage);
-        });
+        for (const [listener] of receivers) listener.onKeyEvent(controlMessage);
         event.preventDefault();
     };
     private static attachListeners(): void {
@@ -67,7 +78,6 @@ export class KeyInputHandler {
         document.body.removeEventListener('keydown', this.handler);
         document.body.removeEventListener('keyup', this.handler);
         // Their releases are no longer seen, so what is left here would be stale.
-        this.heldKeys.clear();
         this.repeatCounter.clear();
     }
     /**
@@ -77,24 +87,36 @@ export class KeyInputHandler {
      * be holding them.
      */
     public static releaseAll(): string[] {
-        const held = [...this.heldKeys];
-        this.heldKeys.clear();
+        const codes = new Set<string>();
         this.repeatCounter.clear();
-        for (const [, keyCode] of held) {
-            const message = new KeyCodeControlMessage(KeyEvent.ACTION_UP, keyCode, 0, 0);
-            this.listeners.forEach((listener) => {
-                listener.onKeyEvent(message);
-            });
+        for (const [listener, held] of this.listeners) {
+            for (const code of held.keys()) codes.add(code);
+            this.release(listener);
         }
-        return held.map(([code]) => code);
+        return [...codes];
+    }
+    /**
+     * Send `listener` the release of every key it was told is down, for when its
+     * connection is about to end. Whatever the user still holds is over for it.
+     */
+    public static release(listener: KeyEventListener): void {
+        const held = this.listeners.get(listener);
+        if (!held) return;
+        const keyCodes = [...held.values()];
+        held.clear();
+        for (const keyCode of keyCodes) {
+            listener.onKeyEvent(new KeyCodeControlMessage(KeyEvent.ACTION_UP, keyCode, 0, 0));
+        }
     }
     public static addEventListener(listener: KeyEventListener): void {
         if (!this.listeners.size) {
             this.attachListeners();
         }
-        this.listeners.add(listener);
+        if (!this.listeners.has(listener)) this.listeners.set(listener, new Map());
     }
+    /** Stop forwarding to `listener`, after the release of every key it was told is down. */
     public static removeEventListener(listener: KeyEventListener): void {
+        this.release(listener);
         this.listeners.delete(listener);
         if (!this.listeners.size) {
             this.detachListeners();
