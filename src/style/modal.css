@@ -525,9 +525,8 @@ dialog.connect-modal .modal-frame {
  * title is plain text — a custom name made the frame wider than the
  * video + toolbar and left a black strip on the right of the mirror.
  * Inline-size containment keeps the header out of the frame's inline-size
- * calculation; the title flexes and truncates instead. ConnectModal also
- * pins the frame to the measured stream width after layout, for browsers
- * without inline-size containment. */
+ * calculation; the title flexes and truncates instead, and ConnectModal puts
+ * the full name in its tooltip. */
 dialog.connect-modal .modal-header {
     contain: inline-size;
 }
@@ -560,16 +559,31 @@ dialog.connect-modal .modal-body {
 dialog.connect-modal .video-layer,
 dialog.connect-modal .touch-layer {
     max-width: calc(95vw - 3.715rem);
-    /* 4rem, not 2.5rem: the cap must leave room for the modal header (about
-     * 2.6rem with its padding and one line of title) plus a little slack. At
-     * 2.5rem the canvas was ~8px taller than the body, so the bottom of the
-     * device screen — the Android navigation bar — was clipped. */
+    /* 4rem, not 2.5rem: the cap must leave room for the modal header, about
+     * 3.4rem (3.6 with some fonts). The header keeps that height because the
+     * title no longer wraps (above). At 2.5rem the canvas was taller than the
+     * body, so the bottom of the device screen — the Android navigation bar —
+     * was clipped. */
     max-height: calc(90vh - 4rem);
 }
 
-/* ── Send text as key presses ── */
+/* ── Send text as key presses ──
+ * The stream opens this one, so it also shows on embed.html, which has neither
+ * app.css nor a data-theme attribute for the light-theme overrides above to
+ * match. Every color here is therefore a token that ws-scrcpy.css defines. */
+dialog.send-text-modal {
+    --modal-divider: var(--button-border-color);
+}
+
+/* biome-ignore lint/style/noDescendingSpecificity: the earlier higher-specificity rules are the nested and light-theme frames, which are meant to win where they match */
 dialog.send-text-modal .modal-frame {
     width: min(560px, 92vw);
+    background: var(--main-bg-color);
+    border-color: var(--button-border-color);
+}
+
+dialog.send-text-modal .modal-button:hover {
+    background: var(--stream-bg-color);
 }
 
 dialog.send-text-modal .send-text-hint {
@@ -584,12 +598,19 @@ dialog.send-text-modal textarea.send-text-input {
     min-height: 8rem;
     resize: vertical;
     padding: 0.5rem;
-    border: 1px solid var(--button-border-color, #444);
+    border: 1px solid var(--button-border-color);
     border-radius: 6px;
-    background: var(--stream-bg-color, #1a1a2e);
-    color: var(--text-color, #ddd);
+    background: var(--stream-bg-color);
+    color: var(--text-color);
     font-family: var(--font-mono);
     font-size: var(--font-size);
+}
+
+dialog.send-text-modal .send-text-warning {
+    margin: 0.6rem 0 0;
+    color: var(--warning-color);
+    font-size: 0.9em;
+    overflow-wrap: anywhere;
 }
 
 /* ── List files modal overrides ── */

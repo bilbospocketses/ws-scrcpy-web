@@ -11,6 +11,7 @@ import { settingsService } from '../../client/SettingsService';
 import { CommandControlMessage } from '../../controlMessage/CommandControlMessage';
 import { ControlMessage } from '../../controlMessage/ControlMessage';
 import type { KeyCodeControlMessage } from '../../controlMessage/KeyCodeControlMessage';
+import { TextControlMessage } from '../../controlMessage/TextControlMessage';
 import type { DisplayInfo } from '../../DisplayInfo';
 import {
     FeaturedInteractionHandler,
@@ -25,6 +26,7 @@ import Util from '../../Util';
 import { html } from '../../ui/HtmlTag';
 import VideoSettings from '../../VideoSettings';
 import DeviceMessage from '../DeviceMessage';
+import { splitForInjection } from '../injectText';
 import { type KeyEventListener, KeyInputHandler } from '../KeyInputHandler';
 import { GoogToolBox } from '../toolbox/GoogToolBox';
 import { UhidKeyboardHandler } from '../UhidKeyboardHandler';
@@ -35,6 +37,7 @@ import { ConfigureScrcpy } from './ConfigureScrcpy';
 import { chooseCodec, chooseCodecWithoutProbe } from './codecSelection';
 import { DeviceTracker } from './DeviceTracker';
 import { RollingWindow } from './RollingWindow';
+import { SendTextModal } from './SendTextModal';
 
 type StartParams = {
     udid: string;
@@ -162,6 +165,13 @@ export class StreamClientScrcpy
     /** Each check is an adb round trip, so do not ask more often than this. */
     private static readonly LOCK_CHECK_INTERVAL_MS = 5000;
     private stopFn?: (() => void) | undefined;
+    /** The open "send text" dialog. It belongs to the stream, so it closes with it. */
+    private sendTextModal?: SendTextModal | undefined;
+    /**
+     * Set when the connection ends, cleared by a refresh. A control message sent
+     * in between would wait forever for a socket that never opens.
+     */
+    private isDisconnected = false;
 
     /** Public hook — fires after session metadata is parsed. Used by the public startStream API. */
     public onMetadataReceived?: ((info: { codec: string; encoder: string; resolution: string }) => void) | undefined;
@@ -400,6 +410,8 @@ export class StreamClientScrcpy
         // Don't destroy touch handler during refresh — refreshStream manages it,
         // and a refresh is not the end of the session, so report nothing.
         if (this.isRefreshing) return;
+        this.isDisconnected = true;
+        this.sendTextModal?.close();
         this.touchHandler?.release();
         this.touchHandler = undefined;
         // Exactly one of the two. Without an error hook the end still has to be
@@ -472,6 +484,7 @@ export class StreamClientScrcpy
             this.isStopping = true;
             const parent = deviceView.parentElement;
             if (parent) parent.removeChild(deviceView);
+            this.sendTextModal?.close();
             this.setHandleKeyboardEvents(false);
             document.removeEventListener('click', resumeAudio);
             document.removeEventListener('keydown', resumeAudio);
@@ -582,6 +595,28 @@ export class StreamClientScrcpy
         this.demuxer?.sendControl(message);
     }
 
+    /** Open the "send text" dialog, unless there is no connection to send on. */
+    public openSendText(): void {
+        if (this.sendTextModal) return;
+        if (!this.demuxer || this.isDisconnected) {
+            console.warn(TAG, 'not connected, so there is nowhere to send text');
+            return;
+        }
+        this.sendTextModal = new SendTextModal({
+            onSend: (text) => this.sendText(text),
+            onClose: () => {
+                this.sendTextModal = undefined;
+            },
+        });
+    }
+
+    /** Type `text` on the device, in messages no longer than scrcpy's limit for one. */
+    private sendText(text: string): void {
+        for (const piece of splitForInjection(text)) {
+            this.sendMessage(new TextControlMessage(piece));
+        }
+    }
+
     /**
      * Watch for the frames going very small, and find out why.
      *
@@ -677,6 +712,7 @@ export class StreamClientScrcpy
         // Reconnect
         const streamUrl = this.buildStreamUrl();
         this.demuxer = new ScrcpyDemuxer(streamUrl);
+        this.isDisconnected = false;
         this.demuxer.onVideoFrame(this.onVideoFrame);
         this.demuxer.onAudioFrame(this.onAudioFrame);
         this.demuxer.onDeviceMessage(this.OnDeviceMessage);

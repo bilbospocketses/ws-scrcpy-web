@@ -275,3 +275,72 @@ describe('settings card tokens', () => {
         expect(modal).not.toMatch(/\[data-theme="light"\][^{]*\.(settings-card|section-card|settings-callout)\b/);
     });
 });
+
+// The one dialog the stream itself opens, so the one that also shows on
+// embed.html: no app.css, and no data-theme attribute. In light mode its text
+// was dark on the base dialog's dark glass.
+describe('the send text dialog is readable without app.css or a data-theme attribute', () => {
+    const modal = stripComments(readStyle('modal.css'));
+    /** Selector and body of every flat rule in modal.css. */
+    const rules = [...modal.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => ({
+        selector: (m[1] as string).trim(),
+        body: m[2] as string,
+    }));
+    const own = rules.filter((r) => r.selector.includes('dialog.send-text-modal'));
+    /** What it takes from the shared dialog rules. */
+    const shared = rules.filter((r) =>
+        /^(dialog\.modal \.(modal-frame|modal-header|modal-title|modal-close|modal-body|modal-footer)|\.modal-button)$/.test(
+            r.selector,
+        ),
+    );
+
+    it('finds the rules it checks (control)', () => {
+        expect(own.length).toBeGreaterThanOrEqual(3);
+        expect(shared.length).toBeGreaterThanOrEqual(7);
+    });
+
+    it('paints its frame from a token instead of the base dark glass', () => {
+        const frame = own.filter((r) => r.selector === 'dialog.send-text-modal .modal-frame');
+        expect(frame.map((r) => r.body).join('')).toContain('background: var(--main-bg-color);');
+    });
+
+    it('takes every color token it uses from ws-scrcpy.css, in all three theme blocks', () => {
+        const blocks = themeBlocks('ws-scrcpy.css');
+        const used = new Set(
+            [...own, ...shared].flatMap((r) => [...r.body.matchAll(/var\(\s*(--[\w-]+)/g)].map((m) => m[1] as string)),
+        );
+        expect([...used]).toEqual(expect.arrayContaining(['--main-bg-color', '--text-color', '--modal-divider']));
+        // Tokens the dialog sets on itself, from others that are then in `used` too.
+        const setHere = declarationsAt(modal, modal.search(/(^|\n)dialog\.send-text-modal\s*\{/));
+        for (const token of used) {
+            if (token.startsWith('--font-') || setHere.has(token)) continue;
+            expect(blocks.dark.has(token), `${token} missing from the dark block`).toBe(true);
+            expect(blocks.light.has(token), `${token} missing from [data-theme="light"]`).toBe(true);
+            expect(blocks.autoLight?.has(token), `${token} missing from the prefers-color-scheme block`).toBe(true);
+        }
+    });
+
+    it('gets the same font tokens there as in app.css', () => {
+        const fonts = (name: string) => {
+            const css = stripComments(readStyle(name));
+            return ['--font-size', '--font-mono'].map((t) => css.match(new RegExp(`${t}\\s*:\\s*([^;]+);`))?.[1]);
+        };
+        expect(fonts('app.css')).not.toContain(undefined);
+        expect(fonts('ws-scrcpy.css')).toEqual(fonts('app.css'));
+    });
+});
+
+describe('stream toolbar', () => {
+    it('scrolls when the window is too short for its buttons', () => {
+        const css = stripComments(readStyle('ws-scrcpy.css'));
+        const at = css.search(/(^|\n)\.control-buttons-list\s*\{/);
+        expect(css.slice(at, css.indexOf('}', at))).toMatch(/overflow-y:\s*auto;/);
+    });
+
+    it('fills the send text icon from the toolbar token, like the icons beside it', () => {
+        const icon = (name: string) => fs.readFileSync(path.resolve('src/public/images/buttons', name), 'utf8');
+        expect(icon('refresh.svg'), 'control').toContain('fill="var(--svg-button-fill)"');
+        expect(icon('send_text.svg')).toContain('fill="var(--svg-button-fill)"');
+        expect(icon('send_text.svg')).not.toMatch(/stroke|currentColor/);
+    });
+});

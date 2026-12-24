@@ -81,6 +81,7 @@ src/
 │   │   │   ├── ConnectModal.ts      # Stream experience modal (extends Modal)
 │   │   │   ├── ShellModal.ts         # ADB shell terminal modal (extends Modal)
 │   │   │   ├── ListFilesModal.ts    # File browser modal (extends Modal)
+│   │   │   ├── SendTextModal.ts     # Send text as key presses (extends Modal, section 5.5)
 │   │   │   ├── FileIconUtils.ts     # SVG file type icons + extension mapping
 │   │   │   ├── streamDeepLink.ts     # #!action=stream links open a device's stream (section 14)
 │   │   │   └── DeviceTracker.ts      # Device list UI
@@ -91,6 +92,7 @@ src/
 │   │   ├── UhidKeyboardHandler.ts    # Keyboard events -> USB HID key reports
 │   │   ├── UhidMouseHandler.ts       # Pointer lock mouse -> USB HID mouse reports
 │   │   ├── KeyInputHandler.ts        # Legacy scrcpy keycode input (Android keycodes)
+│   │   ├── injectText.ts             # Splits text for TYPE_TEXT, names characters with no key
 │   │   ├── hid-usage-tables.ts       # Browser code -> USB HID keycode mapping tables
 │   │   └── toolbox/                  # Toolbar UI (GoogToolBox)
 │   ├── controlMessage/
@@ -213,7 +215,7 @@ Each control message type is identified by its first byte:
 | Type | ID | Description |
 |------|----|-------------|
 | `TYPE_KEYCODE` | `0` | Android keycode press/release |
-| `TYPE_TEXT` | `1` | Text injection |
+| `TYPE_TEXT` | `1` | Text injection (payload: length u32 BE, UTF-8 text; scrcpy's limit is 300 bytes, section 5.5) |
 | `TYPE_TOUCH` | `2` | Touch event (32 bytes payload) |
 | `TYPE_SCROLL` | `3` | Scroll event with position |
 | `TYPE_BACK_OR_SCREEN_ON` | `4` | Back button or wake screen |
@@ -485,6 +487,15 @@ UHID (User-space HID) creates virtual USB devices on the Android device via scrc
 **HID Descriptors** (in `UhidCreateMessage.ts`):
 - Keyboard: Standard boot protocol descriptor (Usage Page 0x07, 8-byte reports)
 - Mouse: Standard 3-axis relative device (5 buttons, X/Y movement, scroll wheel)
+
+### 5.5 Sending Text as Key Presses
+
+The toolbar's **send text as key presses** button calls `StreamClientScrcpy.openSendText()`, which opens `SendTextModal` and sends what the user pastes there.
+
+- **On the wire:** `splitForInjection()` (`injectText.ts`) cuts the text into pieces of at most 300 UTF-8 bytes, scrcpy's `INJECT_TEXT_MAX_LENGTH`, between whole characters. Each piece is one `TextControlMessage`, sent in order.
+- **Characters that do not arrive:** the server looks each character up in Android's virtual key map and skips the ones with no key, without telling the client. `unsupportedCharacters()` predicts them: everything except printable ASCII, tab, newline, the accented letters scrcpy decomposes (`KeyComposition.java`) and `ç`, `Ç`, `ß`. The dialog names them and points at the clipboard button; sending is still allowed.
+- **Keys stay in the dialog:** `KeyInputHandler` listens on `document.body` and `UhidKeyboardHandler` on `document`, both in the bubble phase, so the dialog stops `keydown` and `keyup` at its own element. A key that closes the dialog on the way down (Enter, Escape) is released outside it, so its repeats and its release are swallowed until it comes up.
+- **Lifetime:** the stream client closes the dialog in its stop function and in `onDisconnected()`, and does not open one while disconnected: `ScrcpyDemuxer.sendControl()` queues what it is given until the socket opens, which for a closed one is never. A refresh keeps the dialog open and sends on the new connection.
 
 ---
 
@@ -1360,7 +1371,7 @@ Both buttons are built via DOM manipulation (not the `html` template tag) becaus
 - "WebCodecs" link label (renamed to "connect")
 - "opens in new tab" section (all buttons unified into single "opens in overlay" section)
 
-**Modal system:** All modals use native HTML `<dialog>` element with `.showModal()`, inheriting from the abstract `Modal` base class (`src/app/ui/Modal.ts`). This provides: top-layer rendering (no z-index conflicts), automatic focus trapping, built-in `::backdrop` for dimming, pointer event blocking on the underlying page (no manual scroll lock needed), and the `cancel` event for Escape key handling. Styling is in `src/style/modal.css` with glassmorphism effects and `@starting-style` CSS transitions for both open and close animations (pure CSS, no JS timing). Each modal controls its dismiss behavior via overridable hooks (`onEscapeKey`, `onBackdropClick`, `onCloseButtonClick`). Current modals: `ConfigureScrcpy` (settings, all dismiss vectors), `ConnectModal` (stream experience, escape/backdrop blocked), `ShellModal` (terminal, escape/backdrop blocked, close confirmation), `ListFilesModal` (file browser, all dismiss vectors, confirm if transfers active). **Header controls:** all headers expose a `.modal-header-controls` flexbox container (`gap: 40px`) holding a theme toggle button (sun/moon icon) and the close X — the page is inert behind `showModal()` and the main theme toggle is unreachable, so each modal gets its own. Subclasses can inject their own header buttons via `protected addHeaderButton(btn)` on the base class, which inserts at the **far left** of the controls so the theme toggle and X stay adjacent on the right for consistent UX across modals (used by ListFilesModal for its size-picker ⊞ button). The theme button reuses the home-page `.theme-toggle` style, but `modal.css` resets its `position: fixed; top: 12px; right: 12px; width/height/border-radius` so the button actually flows inside the header controls flex container instead of floating at the viewport corner. `StreamClientScrcpy.start()` accepts an optional `container` parameter — when provided, the stream renders into that container instead of `document.body`, and `setBodyClass('stream')` is skipped. ConnectModal passes `this.bodyEl` as the container. The `start()` method returns a `{ instance, stop }` object; ConnectModal stores the `stop` function and calls it in `onBeforeClose()`. Server disconnect triggers an `onDisconnect` callback that auto-closes the modal.
+**Modal system:** All modals use native HTML `<dialog>` element with `.showModal()`, inheriting from the abstract `Modal` base class (`src/app/ui/Modal.ts`). This provides: top-layer rendering (no z-index conflicts), automatic focus trapping, built-in `::backdrop` for dimming, pointer event blocking on the underlying page (no manual scroll lock needed), and the `cancel` event for Escape key handling. Styling is in `src/style/modal.css` with glassmorphism effects and `@starting-style` CSS transitions for both open and close animations (pure CSS, no JS timing). Each modal controls its dismiss behavior via overridable hooks (`onEscapeKey`, `onBackdropClick`, `onCloseButtonClick`). Current modals: `ConfigureScrcpy` (settings, all dismiss vectors), `ConnectModal` (stream experience, escape/backdrop blocked), `ShellModal` (terminal, escape/backdrop blocked, close confirmation), `ListFilesModal` (file browser, all dismiss vectors, confirm if transfers active), `SendTextModal` (text to type on the device, all dismiss vectors; opened and owned by `StreamClientScrcpy`, which closes it when the stream stops or disconnects, section 5.5). **Header controls:** all headers expose a `.modal-header-controls` flexbox container (`gap: 40px`) holding a theme toggle button (sun/moon icon) and the close X — the page is inert behind `showModal()` and the main theme toggle is unreachable, so each modal gets its own (`themeToggle: false` leaves it out: `SendTextModal` does so on `embed.html`, because the button saves the server-wide theme). Subclasses can inject their own header buttons via `protected addHeaderButton(btn)` on the base class, which inserts at the **far left** of the controls so the theme toggle and X stay adjacent on the right for consistent UX across modals (used by ListFilesModal for its size-picker ⊞ button). The theme button reuses the home-page `.theme-toggle` style, but `modal.css` resets its `position: fixed; top: 12px; right: 12px; width/height/border-radius` so the button actually flows inside the header controls flex container instead of floating at the viewport corner. `StreamClientScrcpy.start()` accepts an optional `container` parameter — when provided, the stream renders into that container instead of `document.body`, and `setBodyClass('stream')` is skipped. ConnectModal passes `this.bodyEl` as the container. The `start()` method returns a `{ instance, stop }` object; ConnectModal stores the `stop` function and calls it in `onBeforeClose()`. Server disconnect triggers an `onDisconnect` callback that auto-closes the modal.
 
 ### 14.2 Available Network Devices
 

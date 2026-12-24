@@ -10,6 +10,11 @@ export interface ModalOptions {
      * dismiss it is an explicit in-body action. Defaults to true.
      */
     dismissible?: boolean;
+    /**
+     * When false, the header has no theme button. For a dialog shown where the
+     * theme is not the user's to change. Defaults to true.
+     */
+    themeToggle?: boolean;
 }
 
 export abstract class Modal {
@@ -59,9 +64,11 @@ export abstract class Modal {
         this.headerControls = document.createElement('div');
         this.headerControls.classList.add('modal-header-controls');
 
-        const themeBtn = createThemeToggle();
-        themeBtn.classList.add('modal-close'); // reuse close button sizing
-        this.headerControls.appendChild(themeBtn);
+        if (options.themeToggle !== false) {
+            const themeBtn = createThemeToggle();
+            themeBtn.classList.add('modal-close'); // reuse close button sizing
+            this.headerControls.appendChild(themeBtn);
+        }
 
         // Forced-choice modals (dismissible: false) render no \u00d7 \u2014 the user
         // must pick an in-body action.
