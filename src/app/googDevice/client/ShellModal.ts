@@ -30,6 +30,8 @@ export class ShellModal extends Modal {
     private ws?: Multiplexer | undefined;
     private resizeObserver?: ResizeObserver | undefined;
     private shellStarted = false;
+    /** The size the server was last told, by the start message or a resize. */
+    private sentSize?: { rows: number; cols: number } | undefined;
     private readonly udid: string;
     private readonly params: {
         hostname?: string | undefined;
@@ -56,12 +58,6 @@ export class ShellModal extends Modal {
         // Store instance fields after super()
         this.udid = udid;
         this.params = params;
-
-        // Insert resize warning between header and body
-        const warning = document.createElement('div');
-        warning.className = 'shell-warning';
-        warning.textContent = 'resizing the browser window after starting a session may cause display issues';
-        this.frameEl.insertBefore(warning, this.bodyEl);
 
         // Get the terminal container created by buildBody
         const terminalContainer = this.bodyEl.querySelector('.terminal-container') as HTMLElement;
@@ -260,22 +256,27 @@ export class ShellModal extends Modal {
             },
         };
         this.ws.send(JSON.stringify(message));
+        this.sentSize = { rows, cols };
     }
 
     private sendResize(): void {
         if (!this.ws || this.ws.readyState !== this.ws.OPEN || !this.fitAddon) return;
         const dims = this.fitAddon.proposeDimensions();
         if (!dims) return;
+        const { rows, cols } = dims;
+        // The container can change by a few pixels and still fit the same rows and columns.
+        if (rows === this.sentSize?.rows && cols === this.sentSize?.cols) return;
         const message: MessageXtermClient = {
             id: 1,
             type: 'shell',
             data: {
                 type: 'resize',
-                rows: dims.rows,
-                cols: dims.cols,
+                rows,
+                cols,
                 udid: this.udid,
             },
         };
         this.ws.send(JSON.stringify(message));
+        this.sentSize = { rows, cols };
     }
 }

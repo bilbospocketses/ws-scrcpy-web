@@ -818,7 +818,13 @@ In production (MSI/AppImage), the Rust launcher (`ws-scrcpy-web-launcher.exe`) s
 3. **Multiplexed middleware** (registered on `WebsocketMultiplexer`):
    - `HostTracker` -- announces the local device tracker (this server only; there are no remote hosts)
    - `DeviceTracker` -- ADB device list broadcast
-   - `RemoteShell` -- terminal access via node-pty (messages: `start`, `resize`, `stop`)
+   - `RemoteShell` -- terminal access via node-pty (messages: `start`, `resize`, `stop`). Keystrokes share the channel
+     with these messages, so after `start` only a text frame with a control message's whole shape (a numeric `id`,
+     `type: "shell"` and a known `data.type`) is acted on; everything else is typed into the terminal as sent. Rows and
+     columns must be integers from 1 to 1000: a bad `resize` is ignored, a bad `start` value becomes 80 columns or 24
+     rows, and a second `start` is ignored and logged. A `resize` that arrives before the terminal's first output is held
+     until then (the latest wins), because node-pty on Windows would run it inside its own data event, where a throw ends
+     the server. `release()` kills the terminal at most once, and never after its process has exited
    - `FileListing` -- file manager operations
 
 **Graceful shutdown** (`gracefulShutdown()` in `index.ts`, its steps in `runGracefulShutdown()` in
@@ -1339,7 +1345,7 @@ Rendered by `DeviceTracker` via WebSocket updates from `ControlCenter`. The serv
 
 2. **"opens in overlay" section** -- all action buttons in a single section. All modals use native `<dialog>` with `.showModal()` via the `Modal` base class (`src/app/ui/Modal.ts`):
    - `configure stream` -- codec/encoder selection modal (own line). Escape, backdrop click, and X all dismiss.
-   - `shell` -- ADB shell terminal modal (xterm.js + node-pty). Escape and backdrop click blocked (both are valid terminal actions). X button shows "End the shell session?" confirmation when a session is active. Wider sizing (`clamp(500px, 90vw, 1600px)`) and taller (`min-height: 600px`). Red resize warning between header and terminal. Server supports `resize` message type for PTY dimension updates via `ResizeObserver`.
+   - `shell` -- ADB shell terminal modal (xterm.js + node-pty). Escape and backdrop click blocked (both are valid terminal actions). X button shows "End the shell session?" confirmation when a session is active. Wider sizing (`clamp(500px, 90vw, 1600px)`) and taller (`min-height: 600px`). A `ResizeObserver` on the terminal's container fits xterm to it and sends a `resize` message when the rows or columns changed; the server resizes the PTY to match (`RemoteShell`, §9.1).
    - `list files` -- opens ListFilesModal: modern file browser inside a native `<dialog>`. Breadcrumb path navigation with clickable segments, sortable columns (name/size/date, dirs always first), selection with checkboxes and select-all, bulk operations in footer (upload/delete/download), single-file actions on hover (download/delete), drag-and-drop upload with progress rows, configurable icon sizes (16-32px via localStorage preference with picker on first open), 6 SVG file type icons (folder/file/image/video/audio/text), client-side filename filter, delete via `POST /api/devices/files/delete` REST endpoint with always-confirm. Uses two-level multiplexing: root mux → FSLS channel → command sub-channels (STAT/LIST/RECV). Escape, backdrop, and X all dismiss; confirm if transfers active. Header includes a size-picker button (via `Modal.addHeaderButton()`) alongside the theme toggle. Row layout: `[check][icon][name][actions][size][date]` — the actions column is a reserved-width container (`calc(var(--file-icon-size) * 2 + 20px)`) with `visibility: hidden`/`visible` children so size/date never shift on hover or between file rows (2 buttons) and folder rows (1 button). Action buttons are SVGs sized via `--file-icon-size`, matching the file-type icons. The column header is `position: sticky; top: 0` inside the scrollable `.list-files-body` (with a matching inner `.list-files-rows` container) so the header and rows share the same scroll viewport width — prevents column mis-alignment when a scrollbar appears.
    - `connect` -- opens ConnectModal: full stream experience (video + toolbar + audio + UHID + touch) inside a native `<dialog>`. Auto-detects best codec/encoder. Escape and backdrop blocked (UHID keyboard capture). X button disconnects. Home page stays visible behind dimmed backdrop. `StreamClientScrcpy` renders into the modal body via a `container` parameter instead of `document.body`. Two entry paths: "configure stream" → pick settings → "connect" opens ConnectModal; or "connect" directly with auto-detected settings.
 
@@ -1582,7 +1588,7 @@ All 12 server-side files use the Logger. No raw `console.log` or `console.error`
 | `ControlCenter.ts` | `ControlCenter` | Device list errors, init failures |
 | `Device.ts` | Per-device tag | Max update attempts reached |
 | `DeviceTracker.ts` | `DeviceTracker` | Command parse errors |
-| `RemoteShell.ts` | `RemoteShell` | Shell message parse errors |
+| `RemoteShell.ts` | `RemoteShell` | Shell message parse errors, an ignored second `start`, a failed resize or kill |
 | `FileListing.ts` | `FileListing` | Invalid messages, wrong commands |
 | `FilePushReader.ts` | `FilePushReader` | Push errors |
 

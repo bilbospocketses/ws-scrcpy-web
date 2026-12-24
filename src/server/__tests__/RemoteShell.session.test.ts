@@ -1,0 +1,401 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { waitFor } from '../../testSupport/waitFor';
+
+/**
+ * A whole shell session as the browser drives it: two real multiplexers joined
+ * by a socket pair, with RemoteShell on the server's end of the channel. Only
+ * the pseudo-terminal (it would run adb), the config and the log are stand-ins.
+ */
+
+const { logWarn, logError, pty } = vi.hoisted(() => ({
+    logWarn: vi.fn(),
+    logError: vi.fn(),
+    pty: { spawn: vi.fn() },
+}));
+
+vi.mock('../Logger', () => {
+    const log = { info() {}, warn: logWarn, error: logError, debug() {} };
+    return { Logger: { for: () => log } };
+});
+vi.mock('../Config', () => ({ Config: { getInstance: () => ({ adbPath: 'adb' }) } }));
+vi.mock('../NodePtyResolver', () => ({ getNodePty: () => ({ available: true, pty }) }));
+
+import { ChannelCode } from '../../common/ChannelCode';
+import { Multiplexer } from '../../packages/multiplexer/Multiplexer';
+import { RemoteShell } from '../goog-device/mw/RemoteShell';
+
+/** One end of an in-memory socket; what it sends arrives at its peer at once. */
+class SocketEnd extends EventTarget {
+    public readonly CONNECTING = 0;
+    public readonly OPEN = 1;
+    public readonly CLOSING = 2;
+    public readonly CLOSED = 3;
+    public readyState = 1;
+    public binaryType = 'arraybuffer';
+    public peer?: SocketEnd;
+
+    send(data: Uint8Array): void {
+        this.peer?.dispatchEvent(new MessageEvent('message', { data: data.slice().buffer }));
+    }
+
+    close(): void {
+        this.drop();
+        this.peer?.drop();
+    }
+
+    drop(): void {
+        this.readyState = this.CLOSED;
+        this.dispatchEvent(new CloseEvent('close', { code: 1006 }));
+    }
+}
+
+/**
+ * node-pty's terminal, with its Windows timing: until the first output has been
+ * handed to every data listener, a resize is queued, and it then runs inside
+ * the socket's own data event, where nothing of ours can catch what it throws.
+ */
+class FakePty {
+    public readonly kill = vi.fn();
+    public readonly write = vi.fn();
+    /** Reached only by a resize that node-pty really carries out. */
+    public readonly resized = vi.fn();
+    private readonly dataListeners: Array<(data: Buffer) => void> = [];
+    private readonly exitListeners: Array<(event: { exitCode: number }) => void> = [];
+    private deferred: Array<() => void> = [];
+    private ready = false;
+
+    onData(listener: (data: Buffer) => void): { dispose(): void } {
+        this.dataListeners.push(listener);
+        return { dispose() {} };
+    }
+
+    onExit(listener: (event: { exitCode: number }) => void): { dispose(): void } {
+        this.exitListeners.push(listener);
+        return { dispose() {} };
+    }
+
+    resize(cols: number, rows: number): void {
+        if (this.ready) {
+            this.resized(cols, rows);
+        } else {
+            this.deferred.push(() => this.resized(cols, rows));
+        }
+    }
+
+    output(text: string): void {
+        for (const listener of [...this.dataListeners]) listener(Buffer.from(text));
+        this.ready = true;
+        const deferred = this.deferred;
+        this.deferred = [];
+        for (const run of deferred) run();
+    }
+
+    exit(exitCode: number): void {
+        for (const listener of [...this.exitListeners]) listener({ exitCode });
+    }
+}
+
+const EXITED = 'Cannot resize a pty that has already exited';
+
+let terminals: FakePty[];
+let browserSocket: SocketEnd;
+let channel: Multiplexer;
+/** Called with the code each time the browser's end of the channel closes. */
+const closed = vi.fn<(code: number) => void>();
+
+beforeEach(async () => {
+    terminals = [];
+    pty.spawn.mockReset().mockImplementation(() => {
+        const terminal = new FakePty();
+        terminals.push(terminal);
+        return terminal;
+    });
+    logWarn.mockReset();
+    logError.mockReset();
+
+    browserSocket = new SocketEnd();
+    const serverSocket = new SocketEnd();
+    browserSocket.peer = serverSocket;
+    serverSocket.peer = browserSocket;
+    Multiplexer.wrap(serverSocket as unknown as WebSocket).on('channel', ({ channel: serverChannel }) => {
+        RemoteShell.processChannel(serverChannel, ChannelCode.SHEL);
+    });
+    channel = Multiplexer.wrap(browserSocket as unknown as WebSocket).createChannel(
+        new TextEncoder().encode(ChannelCode.SHEL),
+    );
+    closed.mockReset();
+    channel.addEventListener('close', (event) => closed(event.code));
+    await waitFor(() => expect(channel.readyState).toBe(channel.OPEN));
+});
+
+afterEach(() => {
+    if (browserSocket.readyState !== browserSocket.CLOSED) browserSocket.close();
+});
+
+/** What ShellModal sends for each control message. */
+function control(type: string, fields: Record<string, unknown> = {}): string {
+    return JSON.stringify({ id: 1, type: 'shell', data: { type, udid: 'serial-1', ...fields } });
+}
+
+function start(fields: Record<string, unknown> = { rows: 30, cols: 100 }): FakePty {
+    channel.send(control('start', fields));
+    expect(terminals).toHaveLength(1);
+    return terminals[0]!;
+}
+
+/** A started session whose device has printed its prompt. */
+async function startWithPrompt(): Promise<FakePty> {
+    const terminal = start();
+    terminal.output('$ ');
+    await flushMicrotasks();
+    return terminal;
+}
+
+async function flushMicrotasks(): Promise<void> {
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+}
+
+describe('RemoteShell ends its terminal exactly once', () => {
+    it('on stop, whose release closes the channel and so releases again', async () => {
+        const terminal = await startWithPrompt();
+
+        channel.send(control('stop'));
+
+        expect(terminal.kill).toHaveBeenCalledTimes(1);
+        expect(terminal.write).not.toHaveBeenCalled();
+        expect(closed).toHaveBeenCalledTimes(1);
+    });
+
+    it('on stop, then the channel close the browser sends right after it, then the process exit', async () => {
+        const terminal = await startWithPrompt();
+
+        channel.send(control('stop'));
+        channel.close();
+        terminal.exit(1);
+        browserSocket.close();
+
+        expect(terminal.kill).toHaveBeenCalledTimes(1);
+    });
+
+    it('on a closed channel, then the process exit', async () => {
+        const terminal = await startWithPrompt();
+
+        channel.close();
+        terminal.exit(1);
+
+        expect(terminal.kill).toHaveBeenCalledTimes(1);
+    });
+
+    it('on a lost connection', async () => {
+        const terminal = await startWithPrompt();
+
+        browserSocket.close();
+        terminal.exit(1);
+
+        expect(terminal.kill).toHaveBeenCalledTimes(1);
+    });
+
+    it('and still closes the channel when the kill throws', async () => {
+        const terminal = await startWithPrompt();
+        terminal.kill.mockImplementation(() => {
+            throw new Error('kill failed');
+        });
+
+        channel.send(control('stop'));
+
+        expect(terminal.kill).toHaveBeenCalledTimes(1);
+        expect(closed).toHaveBeenCalledTimes(1);
+        expect(logError).toHaveBeenCalledWith(expect.stringContaining('kill failed'));
+    });
+});
+
+describe('RemoteShell never kills a terminal whose process has exited', () => {
+    it('when the exit closes the channel at once', async () => {
+        const terminal = start();
+
+        terminal.exit(0);
+
+        expect(closed).toHaveBeenCalledWith(1000);
+        expect(terminal.kill).not.toHaveBeenCalled();
+    });
+
+    it('when the exit waits for the last output to be sent', async () => {
+        const terminal = start();
+        terminal.output('bye');
+
+        terminal.exit(3);
+
+        await waitFor(() => expect(closed).toHaveBeenCalledWith(4500));
+        expect(terminal.kill).not.toHaveBeenCalled();
+    });
+
+    it('when a stop arrives between the exit and the close', async () => {
+        const terminal = start();
+        terminal.output('bye');
+
+        terminal.exit(0);
+        channel.send(control('stop'));
+
+        expect(closed).toHaveBeenCalledTimes(1);
+        expect(terminal.kill).not.toHaveBeenCalled();
+    });
+});
+
+describe('RemoteShell resize', () => {
+    it('reaches the terminal with the right numbers and types nothing', async () => {
+        const terminal = await startWithPrompt();
+
+        channel.send(control('resize', { rows: 31, cols: 114 }));
+
+        expect(terminal.resized.mock.calls).toEqual([[114, 31]]);
+        expect(terminal.write).not.toHaveBeenCalled();
+    });
+
+    it('accepts the limits, 1 and 1000', async () => {
+        const terminal = await startWithPrompt();
+
+        channel.send(control('resize', { rows: 1, cols: 1000 }));
+        channel.send(control('resize', { rows: 1000, cols: 1 }));
+
+        expect(terminal.resized.mock.calls).toEqual([
+            [1000, 1],
+            [1, 1000],
+        ]);
+    });
+
+    it.each([
+        ['a string', { rows: '31', cols: 114 }],
+        ['a huge number', { rows: 31, cols: 1e9 }],
+        ['just past the limit', { rows: 1001, cols: 114 }],
+        ['zero', { rows: 0, cols: 114 }],
+        ['a negative number', { rows: 31, cols: -1 }],
+        ['a fraction', { rows: 31.5, cols: 114 }],
+        ['null, which is how NaN travels', { rows: null, cols: 114 }],
+        ['a missing value', { rows: 31 }],
+    ])('ignores %s, without typing the message', async (_name, size) => {
+        const terminal = await startWithPrompt();
+
+        channel.send(control('resize', size));
+
+        expect(terminal.resized).not.toHaveBeenCalled();
+        expect(terminal.write).not.toHaveBeenCalled();
+    });
+
+    it('logs a resize that throws and keeps the session', async () => {
+        const terminal = await startWithPrompt();
+        terminal.resized.mockImplementation(() => {
+            throw new Error(EXITED);
+        });
+
+        channel.send(control('resize', { rows: 31, cols: 114 }));
+        await flushMicrotasks();
+
+        expect(logError).toHaveBeenCalledWith(expect.stringContaining(EXITED));
+        channel.send('ls\r');
+        expect(terminal.write).toHaveBeenCalledWith('ls\r');
+    });
+
+    it('sent before the first output is applied after it, at the latest size', async () => {
+        const terminal = start();
+
+        channel.send(control('resize', { rows: 31, cols: 114 }));
+        channel.send(control('resize', { rows: 40, cols: 120 }));
+        expect(terminal.resized).not.toHaveBeenCalled();
+        terminal.output('$ ');
+        await flushMicrotasks();
+
+        expect(terminal.resized.mock.calls).toEqual([[120, 40]]);
+    });
+
+    it('sent before the first output cannot throw inside the data event of node-pty', async () => {
+        const terminal = start();
+        terminal.resized.mockImplementation(() => {
+            throw new Error(EXITED);
+        });
+        channel.send(control('resize', { rows: 31, cols: 114 }));
+
+        // On Windows a throw here is an uncaught exception, which exits the server.
+        expect(() => terminal.output('error: device offline')).not.toThrow();
+        await flushMicrotasks();
+
+        expect(logError).toHaveBeenCalledWith(expect.stringContaining(EXITED));
+    });
+
+    it('held for the first output is dropped when the session ends first', async () => {
+        const terminal = start();
+        channel.send(control('resize', { rows: 31, cols: 114 }));
+
+        channel.send(control('stop'));
+        terminal.output('$ ');
+        await flushMicrotasks();
+
+        expect(terminal.resized).not.toHaveBeenCalled();
+    });
+});
+
+describe('RemoteShell start', () => {
+    it('opens the terminal at the size the browser asked for', () => {
+        start({ rows: 31, cols: 114 });
+
+        expect(pty.spawn.mock.calls[0]?.[2]).toMatchObject({ cols: 114, rows: 31 });
+    });
+
+    it.each([
+        ['strings', { rows: '31', cols: '114' }, { cols: 80, rows: 24 }],
+        ['out-of-range numbers', { rows: 0, cols: 1e9 }, { cols: 80, rows: 24 }],
+        ['no size at all', {}, { cols: 80, rows: 24 }],
+        ['one bad value', { rows: 31, cols: 1.5 }, { cols: 80, rows: 31 }],
+    ])('falls back to 80x24 for %s', (_name, size, expected) => {
+        start(size);
+
+        expect(pty.spawn.mock.calls[0]?.[2]).toMatchObject(expected);
+    });
+
+    it('is ignored, and logged, once the shell runs', async () => {
+        const terminal = await startWithPrompt();
+
+        channel.send(control('start', { rows: 31, cols: 114 }));
+
+        expect(terminals).toHaveLength(1);
+        expect(terminal.write).not.toHaveBeenCalled();
+        expect(logWarn).toHaveBeenCalledWith(expect.stringContaining('already started'));
+        channel.close();
+        expect(terminal.kill).toHaveBeenCalledTimes(1);
+    });
+});
+
+describe('RemoteShell types what the user sent', () => {
+    it.each([
+        '{"type":"resize"}',
+        '{"type":"resize","rows":31,"cols":114}',
+        '{"type":"shell"}',
+        '{"type":"shell","data":null}',
+        '{"type":"shell","data":{"type":"stop"}}',
+        '{"id":1,"type":"shell","data":{"type":"restart"}}',
+        '{"id":1,"type":"shell","data":{"type":"stop"}}\r',
+        '{"a":1}',
+        '{',
+        '{}',
+    ])('%j goes to the terminal unchanged', async (text) => {
+        const terminal = await startWithPrompt();
+
+        channel.send(text);
+
+        expect(terminal.write.mock.calls).toEqual([[text]]);
+        expect(terminal.resized).not.toHaveBeenCalled();
+        expect(terminal.kill).not.toHaveBeenCalled();
+    });
+
+    it('passes a binary frame through untouched, even one that spells a control message', async () => {
+        const terminal = await startWithPrompt();
+        const bytes = new TextEncoder().encode(control('stop'));
+
+        channel.send(bytes);
+
+        expect(terminal.write).toHaveBeenCalledTimes(1);
+        const written = terminal.write.mock.calls[0]?.[0] as ArrayBuffer;
+        expect(typeof written).not.toBe('string');
+        expect(new Uint8Array(written)).toEqual(bytes);
+        expect(terminal.kill).not.toHaveBeenCalled();
+    });
+});

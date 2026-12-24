@@ -15,6 +15,16 @@ import { closeReason } from '../../util/closeReason';
 const OS_WINDOWS = os.platform() === 'win32';
 const USE_BINARY = !OS_WINDOWS;
 const EVENT_TYPE_SHELL = 'shell';
+const CONTROL_TYPES: ReadonlySet<unknown> = new Set<XtermClientMessage['type']>(['start', 'resize', 'stop']);
+
+const DEFAULT_COLS = 80;
+const DEFAULT_ROWS = 24;
+const MAX_TERMINAL_SIDE = 1000;
+
+/** Whether a value off the wire is a usable number of rows or columns. */
+function isTerminalSide(value: unknown): value is number {
+    return Number.isInteger(value) && (value as number) >= 1 && (value as number) <= MAX_TERMINAL_SIDE;
+}
 
 // #29 — allowlist of environment variables the device-shell PTY (the adb client
 // + the terminal) legitimately needs. Everything else in the server's
@@ -78,8 +88,14 @@ export function buildShellEnv(source: NodeJS.ProcessEnv = process.env): Record<s
 export class RemoteShell extends Mw {
     public static readonly TAG = 'RemoteShell';
     private static readonly log = Logger.for('RemoteShell');
-    private term?: IPty;
+    private term?: IPty | undefined;
     private initialized = false;
+    // node-pty on Windows queues a resize made before the first output and runs
+    // it later, inside its own data event, where a throw (the process has
+    // already exited) is an uncaught exception and ends the server. So the
+    // latest size waits here until that output has been handled.
+    private awaitingFirstOutput = false;
+    private heldSize: { cols: number; rows: number } | undefined;
     private timeoutString: NodeJS.Timeout | null = null;
     private timeoutBuffer: NodeJS.Timeout | null = null;
     private terminated = false;
@@ -110,7 +126,8 @@ export class RemoteShell extends Mw {
             throw new Error(`node-pty not available: ${handle?.reason ?? 'resolver did not run'}`);
         }
         const env = buildShellEnv();
-        const { cols = 80, rows = 24 } = params;
+        const cols = isTerminalSide(params.cols) ? params.cols : DEFAULT_COLS;
+        const rows = isTerminalSide(params.rows) ? params.rows : DEFAULT_ROWS;
         const cwd = process.cwd();
         // v0.1.12: resolve adb via Config.adbPath instead of bare 'adb.exe'.
         // Same family of bug as the v0.1.4 AdbClient bare-'adb' issue and
@@ -130,7 +147,17 @@ export class RemoteShell extends Mw {
         const send = USE_BINARY ? this.bufferUtf8(5) : this.buffer(5);
         // @ts-expect-error node-pty docs are incorrect for `encoding: null` — data is actually a Buffer, not a string
         term.onData(send);
+        this.awaitingFirstOutput = true;
+        term.onData(() => {
+            if (this.awaitingFirstOutput) {
+                this.awaitingFirstOutput = false;
+                // node-pty turns ready in a later listener of this same event.
+                queueMicrotask(() => this.applyHeldSize());
+            }
+        });
         term.onExit(({ exitCode: code }) => {
+            // The process is gone: closing the socket below must not kill it.
+            this.term = undefined;
             if (code === 0) {
                 this.closeCode = 1000;
             } else {
@@ -147,40 +174,49 @@ export class RemoteShell extends Mw {
     }
 
     protected onSocketMessage(event: WS.MessageEvent): void {
-        const text = event.data.toString();
-        // Once the terminal is running, most frames are raw keystrokes, but the
-        // client still sends JSON control messages (`resize`, `stop`) on this
-        // same channel. Recognise those first: typing them into the PTY echoed
-        // `{"type":"resize",...}` into the user's shell every time the window
-        // changed size.
-        if (this.initialized && text.startsWith('{')) {
-            try {
-                const control = JSON.parse(text) as Message;
-                if (control.type === EVENT_TYPE_SHELL) {
-                    this.handleMessage(control).catch((error: Error) => {
-                        RemoteShell.log.error(error.message);
-                    });
-                    return;
-                }
-            } catch {
-                // Not JSON: a `{` the user typed. Fall through and pass it on.
-            }
-        }
         if (this.initialized) {
-            if (!this.term) {
-                return;
+            const control = RemoteShell.parseControl(event.data);
+            if (control) {
+                this.runControl(control);
+            } else {
+                this.term?.write(event.data as string);
             }
-            this.term.write(event.data as string);
             return;
         }
         let data;
         try {
-            data = JSON.parse(text);
+            data = JSON.parse(event.data.toString());
         } catch (error: any) {
             RemoteShell.log.error(error?.message);
             return;
         }
-        this.handleMessage(data as Message).catch((error: Error) => {
+        this.runControl(data as Message);
+    }
+
+    /**
+     * Once the shell runs, the user's keystrokes and pastes share the channel
+     * with the client's control messages. Only a text frame with the whole shape
+     * of a control message is one; any other JSON is something the user typed.
+     */
+    private static parseControl(frame: WS.Data): Message | undefined {
+        if (typeof frame !== 'string' || !frame.startsWith('{') || !frame.endsWith('}')) {
+            return undefined;
+        }
+        let message: Partial<Message>;
+        try {
+            message = JSON.parse(frame);
+        } catch {
+            return undefined;
+        }
+        const isControl =
+            typeof message.id === 'number' &&
+            message.type === EVENT_TYPE_SHELL &&
+            CONTROL_TYPES.has(message.data?.type);
+        return isControl ? (message as Message) : undefined;
+    }
+
+    private runControl(message: Message): void {
+        this.handleMessage(message).catch((error: Error) => {
             RemoteShell.log.error(error.message);
         });
     }
@@ -192,18 +228,46 @@ export class RemoteShell extends Mw {
         const data: XtermClientMessage = message.data as XtermClientMessage;
         const { type } = data;
         if (type === 'start') {
+            if (this.initialized) {
+                RemoteShell.log.warn('ignoring a start message: the shell has already started');
+                return;
+            }
             this.term = this.createTerminal(data);
             this.initialized = true;
         }
         if (type === 'resize') {
-            if (this.term && data.cols && data.rows) {
-                this.term.resize(data.cols, data.rows);
+            const { cols, rows } = data;
+            if (isTerminalSide(cols) && isTerminalSide(rows)) {
+                this.applySize(cols, rows);
             }
         }
         if (type === 'stop') {
             this.release();
         }
     };
+
+    private applySize(cols: number, rows: number): void {
+        if (!this.term) {
+            return;
+        }
+        if (this.awaitingFirstOutput) {
+            this.heldSize = { cols, rows };
+            return;
+        }
+        try {
+            this.term.resize(cols, rows);
+        } catch (error) {
+            RemoteShell.log.error(`resize to ${cols}x${rows} failed: ${(error as Error).message}`);
+        }
+    }
+
+    private applyHeldSize(): void {
+        const held = this.heldSize;
+        this.heldSize = undefined;
+        if (held) {
+            this.applySize(held.cols, held.rows);
+        }
+    }
 
     // string message buffering
     private buffer(timeout: number): (data: string) => void {
@@ -247,16 +311,28 @@ export class RemoteShell extends Mw {
         };
     }
 
+    /**
+     * Runs more than once per session: closing a multiplexed channel emits its
+     * close event at once, which releases again, and a socket's own close can
+     * follow a `stop`. A second kill can close the same Windows console handle
+     * twice, so the terminal is taken before it is killed.
+     */
     public override release(): void {
+        const term = this.term;
+        this.term = undefined;
+        if (term) {
+            try {
+                term.kill();
+            } catch (error) {
+                RemoteShell.log.error(`failed to end the terminal: ${(error as Error).message}`);
+            }
+        }
         super.release();
         if (this.timeoutBuffer) {
             clearTimeout(this.timeoutBuffer);
         }
         if (this.timeoutString) {
             clearTimeout(this.timeoutString);
-        }
-        if (this.term) {
-            this.term.kill();
         }
     }
 }

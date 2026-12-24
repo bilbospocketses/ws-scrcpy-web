@@ -200,9 +200,7 @@ test.describe('device modals (smoke §9.1, §9.2, §9.3)', () => {
 
             const modal = page.locator('dialog.shell-modal[open]');
             await expect(modal).toBeVisible();
-            await expect(modal.locator('.shell-warning')).toHaveText(
-                'resizing the browser window after starting a session may cause display issues',
-            );
+            await expect(modal.locator('.terminal-container')).toBeVisible();
             await expect(modal.locator('.terminal-container .xterm')).toBeVisible();
 
             // An open dialog is not a running session: ShellModal starts the shell
