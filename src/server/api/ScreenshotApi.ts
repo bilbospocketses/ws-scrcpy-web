@@ -12,9 +12,15 @@ export const SCREENSHOT_NO_PROGRESS_MS = 20_000;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 /** How every PNG starts: the signature, then an IHDR chunk with 13 bytes of data. */
 const PNG_START = Buffer.concat([PNG_SIGNATURE, Buffer.from([0, 0, 0, 13]), Buffer.from('IHDR')]);
-const IEND = Buffer.from('IEND');
+/** 'IEND', read as one integer. */
+const IEND_TYPE = 0x49454e44;
 /** The PNG's signature must lie within this much of the output. */
 const PNG_SEARCH_BYTES = 8 * 1024;
+/**
+ * Each PNG header tried can cost a walk over all 32 MiB on the server's only
+ * thread, and those 8 KB have room for hundreds. Real output has one.
+ */
+const MAX_PNG_CANDIDATES = 8;
 const LOGGED_OUTPUT_CHARS = 300;
 
 /**
@@ -33,19 +39,30 @@ export function buildScreencapArgs(): string[] {
     return ['screencap', '-p'];
 }
 
+/** Whether a chunk type, read as one integer, is four ASCII letters. */
+function isChunkType(type: number): boolean {
+    for (let shift = 0; shift < 32; shift += 8) {
+        const upperCase = (type >>> shift) & 0xdf;
+        if (upperCase < 0x41 || upperCase > 0x5a) return false;
+    }
+    return true;
+}
+
 /**
- * The offset just past the PNG that starts at `start`, or undefined when the
- * output stops before its IEND chunk does. Walks the chunks by their length and
- * type; their data and CRCs are not checked.
+ * The offset just past the PNG that starts at `start`, or undefined when its
+ * chunks do not lead to an empty IEND within the output. Walks the chunks by
+ * their length and type; their data and CRCs are not checked.
  */
 function pngEnd(output: Buffer, start: number): number | undefined {
     let chunk = start + PNG_SIGNATURE.length;
     // A chunk is a 4-byte length, a 4-byte type, the data, and a 4-byte CRC.
+    // One that claims more than there is puts the next past the end.
     while (chunk + 12 <= output.length) {
-        const next = chunk + 12 + output.readUInt32BE(chunk);
-        if (next > output.length) return undefined;
-        if (output.subarray(chunk + 4, chunk + 8).equals(IEND)) return next;
-        chunk = next;
+        const length = output.readUInt32BE(chunk);
+        const type = output.readUInt32BE(chunk + 4);
+        if (!isChunkType(type)) return undefined;
+        chunk += 12 + length;
+        if (type === IEND_TYPE) return length === 0 ? chunk : undefined;
     }
     return undefined;
 }
@@ -56,13 +73,14 @@ function pngEnd(output: Buffer, start: number): number | undefined {
  * On Android 14+ with several physical displays, screencap warns on stderr that
  * it was given no display id, and adbd's exec service merges stderr into
  * stdout, so the PNG is not always the whole output. Returns undefined when no
- * complete PNG starts within the first 8 KB.
+ * complete PNG starts within the first 8 KB, at one of the first
+ * MAX_PNG_CANDIDATES headers there.
  */
 export function extractPng(output: Buffer): { png: Buffer; prefix: Buffer; suffix: Buffer } | undefined {
     const headerBytes = PNG_START.length - PNG_SIGNATURE.length;
     const searched = output.subarray(0, PNG_SEARCH_BYTES + headerBytes);
     let start = searched.indexOf(PNG_START);
-    while (start !== -1) {
+    for (let tried = 0; start !== -1 && tried < MAX_PNG_CANDIDATES; tried++) {
         const end = pngEnd(output, start);
         if (end !== undefined) {
             return {

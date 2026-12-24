@@ -18,6 +18,13 @@ const PNG_SIGNATURE = PNG.subarray(0, 8);
 const IDAT_AT = 33;
 const NOTHING = Buffer.alloc(0);
 
+/** A PNG chunk: length, type, data, and a CRC nobody checks. */
+function chunk(type: string, data = ''): Buffer {
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(data.length);
+    return Buffer.concat([length, Buffer.from(type, 'latin1'), Buffer.from(data, 'latin1'), Buffer.alloc(4)]);
+}
+
 // What Android 14+ screencap prints to stderr on a device with several
 // physical displays; adbd merges it into stdout ahead of the PNG.
 const MULTI_DISPLAY_WARNING =
@@ -142,6 +149,33 @@ describe('extractPng', () => {
     it('skips a false signature and finds the PNG behind it', () => {
         const prefix = Buffer.concat([Buffer.from('noise '), PNG_SIGNATURE, Buffer.from(' more '), PNG_SIGNATURE]);
         expect(extractPng(Buffer.concat([prefix, PNG]))).toEqual({ png: PNG, prefix, suffix: NOTHING });
+    });
+
+    it('rejects an IEND chunk that carries data, and still finds a PNG behind it', () => {
+        const withData = Buffer.concat([PNG.subarray(0, -12), chunk('IEND', 'extra')]);
+        expect(extractPng(withData)).toBeUndefined();
+        expect(extractPng(Buffer.concat([withData, PNG]))).toEqual({ png: PNG, prefix: withData, suffix: NOTHING });
+    });
+
+    it.each(['\0\0\0\0', 'ID@T', 'IDA[', 'ID`T', 'IDA{', '\u00c9DAT'])(
+        'rejects a chunk whose type is not four ASCII letters (%j), and still finds a PNG behind it',
+        (type) => {
+            const badType = Buffer.concat([PNG.subarray(0, -12), chunk(type), PNG.subarray(-12)]);
+            expect(extractPng(badType)).toBeUndefined();
+            expect(extractPng(Buffer.concat([badType, PNG]))?.png).toEqual(PNG);
+        },
+    );
+
+    it('accepts chunk types of any letter case, first and last letters included', () => {
+        const known = Buffer.concat([PNG.subarray(0, -12), chunk('AZaz'), chunk('tEXt', 'text'), PNG.subarray(-12)]);
+        expect(extractPng(known)?.png).toEqual(known);
+    });
+
+    it('tries 8 PNG headers and no more', () => {
+        const falseHeader = PNG.subarray(0, IDAT_AT + 12);
+        const behind = (count: number) => extractPng(Buffer.concat([...Array(count).fill(falseHeader), PNG]));
+        expect(behind(7)?.png).toEqual(PNG);
+        expect(behind(8)).toBeUndefined();
     });
 });
 

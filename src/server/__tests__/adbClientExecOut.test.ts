@@ -7,7 +7,7 @@ import { waitFor } from '../../testSupport/waitFor';
 import { AdbClient, AdbExecError } from '../AdbClient';
 import { AdbDaemonManager } from '../AdbDaemonManager';
 import { type TempDirHandle, tempDir } from '../util/disposable';
-import { exited, FAKE_PNG, spawned, stopFakeAdbs, writeFakeAdb } from './helpers/fakeAdb';
+import { exited, FAKE_PNG, spawned, spawnOptions, stopFakeAdbs, writeFakeAdb } from './helpers/fakeAdb';
 
 // `execOut` against a real child process: see helpers/fakeAdb.ts.
 vi.mock('child_process', async (importOriginal) => {
@@ -73,6 +73,14 @@ describe('AdbClient.execOut', () => {
 
         const argv = await client.execOut('args', ['screencap', '-p'], NEVER_MS);
         expect(JSON.parse(argv.toString())).toEqual(['-s', 'args', 'exec-out', 'screencap', '-p']);
+    });
+
+    // The flag does nothing off Windows, so what node is asked for is all there is to check.
+    it('asks for no console window on Windows, for a capture and for a long-running shell', async () => {
+        await client.execOut('ok', [], NEVER_MS);
+        client.shellSpawn('ok', 'true');
+        expect(spawnOptions).toHaveLength(2);
+        expect(spawnOptions.map((options) => options.windowsHide)).toEqual([true, true]);
     });
 
     it('refuses an invalid serial without starting adb', async () => {
@@ -272,7 +280,21 @@ describe('AdbClient.execOut: the end of a killed adb', () => {
         expect(ended).toHaveBeenCalledWith(false);
     });
 
-    it.each<[string, () => boolean]>([
+    it('waits for the exit when kill returns false, as it does for an adb that has just ended', async () => {
+        const { controller, failed, child, kill } = await hanging(() => false);
+        controller.abort();
+        const err = await failed;
+        const ended = vi.fn();
+        void err.childEnded?.then(ended);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(ended).not.toHaveBeenCalled();
+
+        kill.mockRestore();
+        child.kill('SIGKILL');
+        await expect(err.childEnded).resolves.toBe(true);
+    });
+
+    it.each<[string, (child: ChildProcess) => boolean]>([
         ['returns false', () => false],
         [
             'throws',
@@ -280,12 +302,41 @@ describe('AdbClient.execOut: the end of a killed adb', () => {
                 throw new Error('kill EINVAL');
             },
         ],
-    ])('does not claim the end when kill %s', async (_name, kill) => {
-        const { controller, failed } = await hanging(kill);
+        [
+            // What node does for a kill the system refuses.
+            "emits 'error' and returns false",
+            (child) => {
+                child.emit('error', Object.assign(new Error('kill EPERM'), { code: 'EPERM' }));
+                return false;
+            },
+        ],
+    ])('gives up only after the no-progress window when kill %s and no exit shows', async (_name, kill) => {
+        const { controller, failed, kill: killed } = await hanging(() => kill(spawned[0]!), 1_000);
         controller.abort();
         const err = await failed;
         expect(err.kind).toBe('aborted');
-        await expect(err.childEnded).resolves.toBe(false);
+        const ended = vi.fn();
+        void err.childEnded?.then(ended);
+
+        await vi.advanceTimersByTimeAsync(999);
+        expect(ended).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(ended).toHaveBeenCalledWith(false);
+        expect(killed).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+        ['exitCode', 0],
+        ['signalCode', 'SIGTERM'],
+    ])('does not kill an adb whose %s is already set, before its exit event', async (field, value) => {
+        const { controller, failed, child, kill } = await hanging(() => true);
+        Object.assign(child, { [field]: value });
+        controller.abort();
+        const err = await failed;
+        await expect(err.childEnded).resolves.toBe(true);
+        expect(kill).not.toHaveBeenCalled();
+        // It is in fact still running: let stopFakeAdbs wait for its real exit.
+        Object.assign(child, { [field]: null });
     });
 
     it('kills once and settles once, whatever comes after', async () => {

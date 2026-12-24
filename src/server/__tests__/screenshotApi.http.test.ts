@@ -130,6 +130,20 @@ describe('the screenshot route over HTTP', () => {
         await waitFor(() => expect(spawned).toHaveLength(2));
     });
 
+    it('keeps the device while waiting for the end of an adb that kill could not stop', async () => {
+        const port = await listen([screenshotApi]);
+        const leaving = open(port, 'hang');
+        leaving.on('error', () => undefined);
+        leaving.end();
+        await waitFor(() => expect(spawned).toHaveLength(1));
+        const kill = vi.spyOn(spawned[0]!, 'kill').mockReturnValue(false);
+        leaving.destroy();
+        await waitFor(() => expect(kill).toHaveBeenCalledTimes(1));
+
+        expect((await send(open(port, 'hang'))).status).toBe(409);
+        expect(spawned).toHaveLength(1);
+    });
+
     it('cannot be triggered by a page on another port', async () => {
         const port = await listen([screenshotApi]);
         // An image tag: a GET that carries the cookie and no Origin.

@@ -202,9 +202,16 @@ export class AdbClient {
         // block, the catch's err-classifier would unhelpfully rewrap an
         // already-classified error as ('unknown', args=<this method's args>).
         await this.daemon.ensureReady();
-        const execOpts: { maxBuffer: number; timeout?: number; killSignal?: NodeJS.Signals; cwd?: string } = {
+        const execOpts: {
+            maxBuffer: number;
+            timeout?: number;
+            killSignal?: NodeJS.Signals;
+            cwd?: string;
+            windowsHide: boolean;
+        } = {
             maxBuffer: 10 * 1024 * 1024,
             cwd: this.cwd,
+            windowsHide: true,
         };
         if (opts.timeoutMs && opts.timeoutMs > 0) {
             execOpts.timeout = opts.timeoutMs;
@@ -303,6 +310,7 @@ export class AdbClient {
             const child = spawn(this.adbPath, args, {
                 cwd: this.cwd,
                 stdio: ['ignore', 'pipe', 'pipe'],
+                windowsHide: true,
             });
             const chunks: Buffer[] = [];
             let size = 0;
@@ -326,11 +334,14 @@ export class AdbClient {
             });
             // Called at most once, by the one `fail` that settles.
             const stop = (): Promise<boolean> => {
-                if (exited) return exit;
+                // The exit event can come a little after the exit itself.
+                if (exited || child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
                 try {
-                    if (!child.kill('SIGKILL')) return Promise.resolve(false);
+                    child.kill('SIGKILL');
                 } catch {
-                    return Promise.resolve(false);
+                    // Neither this nor a false result says whether adb is still
+                    // running: on Windows, kill fails for a process that has
+                    // just ended. Only its exit does, so wait for that.
                 }
                 return new Promise((resolveStop) => {
                     const unproven = setTimeout(() => resolveStop(false), noProgressMs);
@@ -456,6 +467,7 @@ export class AdbClient {
         return spawn(this.adbPath, ['-s', serial, 'shell', command], {
             stdio: ['ignore', 'pipe', 'pipe'],
             cwd: this.cwd,
+            windowsHide: true,
         });
     }
 

@@ -62,6 +62,13 @@ describe('AdbClient.disconnect', () => {
         await expect(new AdbClient(ADB).disconnect(ADDR)).resolves.toBe(`disconnected ${ADDR}\n`);
     });
 
+    // The flag does nothing off Windows, so what node is asked for is all there is to check.
+    it('asks for no console window on Windows', async () => {
+        execFileFailsWith({ code: 1, killed: false, signal: null, stdout: '', stderr: NO_SUCH_DEVICE });
+        await new AdbClient(ADB).disconnect(ADDR);
+        expect(vi.mocked(execFile).mock.calls[0]![2]).toMatchObject({ windowsHide: true });
+    });
+
     it('rethrows a non-exit failure (timeout) unchanged', async () => {
         execFileFailsWith({ killed: true, signal: 'SIGKILL', code: null, stdout: '', stderr: '' });
 

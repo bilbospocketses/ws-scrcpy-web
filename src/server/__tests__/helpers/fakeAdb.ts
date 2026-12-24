@@ -1,4 +1,4 @@
-import type { ChildProcess } from 'child_process';
+import type { ChildProcess, SpawnOptions } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -69,6 +69,9 @@ if (mode === 'ok') {
 /** Every fake adb started, oldest first, `start-server` runs excluded. */
 export const spawned: ChildProcess[] = [];
 
+/** The options each of `spawned` was started with. */
+export const spawnOptions: SpawnOptions[] = [];
+
 /** Write the fake adb into `dir` and return the path to use as `adbPath`. */
 export function writeFakeAdb(dir: string): string {
     const file = path.join(dir, 'fake-adb.cjs');
@@ -78,10 +81,13 @@ export function writeFakeAdb(dir: string): string {
 
 /** `child_process` with a `spawn` that can run the fake adb. */
 export function withFakeAdb(actual: typeof import('child_process')): typeof import('child_process') {
-    const spawn = (command: string, args: readonly string[], options: import('child_process').SpawnOptions) => {
+    const spawn = (command: string, args: readonly string[], options: SpawnOptions) => {
         if (!command.endsWith('.cjs')) return actual.spawn(command, args, options);
         const child = actual.spawn(process.execPath, [command, ...args], options);
-        if (args[0] !== 'start-server') spawned.push(child);
+        if (args[0] !== 'start-server') {
+            spawned.push(child);
+            spawnOptions.push(options);
+        }
         return child;
     };
     return { ...actual, spawn: spawn as unknown as typeof actual.spawn };
@@ -95,6 +101,7 @@ export function exited(child: ChildProcess): Promise<void> {
 
 /** afterEach: stop whatever a failed test left running, and forget them all. */
 export async function stopFakeAdbs(): Promise<void> {
+    spawnOptions.length = 0;
     for (const child of spawned.splice(0)) {
         const gone = exited(child);
         // A child that never started has no pid and will never report an exit.
