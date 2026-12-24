@@ -140,6 +140,7 @@ export class StreamClientScrcpy
     private static players: Map<string, PlayerClass> = new Map<string, PlayerClass>();
 
     private controlButtons?: HTMLElement | undefined;
+    private toolBox?: GoogToolBox | undefined;
     private deviceName = '';
     private touchHandler?: FeaturedInteractionHandler | undefined;
     private uhidManager?: UhidManager | undefined;
@@ -168,10 +169,11 @@ export class StreamClientScrcpy
     /** The open "send text" dialog. It belongs to the stream, so it closes with it. */
     private sendTextModal?: SendTextModal | undefined;
     /**
-     * Set when the connection ends, cleared by a refresh. A control message sent
-     * in between would wait forever for a socket that never opens.
+     * Whether the server passes control messages on. It drops them until its
+     * control socket to the device is up, and the metadata is the first thing it
+     * sends after that, seconds after the WebSocket opened.
      */
-    private isDisconnected = false;
+    private takesControl = false;
 
     /** Public hook — fires after session metadata is parsed. Used by the public startStream API. */
     public onMetadataReceived?: ((info: { codec: string; encoder: string; resolution: string }) => void) | undefined;
@@ -337,6 +339,7 @@ export class StreamClientScrcpy
     };
 
     public onMetadata = (meta: SessionMetadata): void => {
+        if (!this.isStopping) this.setTakesControl(true);
         this.deviceName = meta.deviceName;
         console.log(
             TAG,
@@ -408,8 +411,7 @@ export class StreamClientScrcpy
         // Don't destroy touch handler during refresh — refreshStream manages it,
         // and a refresh is not the end of the session, so report nothing.
         if (this.isRefreshing) return;
-        this.isDisconnected = true;
-        this.sendTextModal?.close();
+        this.setTakesControl(false);
         this.touchHandler?.release();
         this.touchHandler = undefined;
         // Exactly one of the two. Without an error hook the end still has to be
@@ -482,6 +484,7 @@ export class StreamClientScrcpy
             this.isStopping = true;
             const parent = deviceView.parentElement;
             if (parent) parent.removeChild(deviceView);
+            this.setTakesControl(false);
             this.sendTextModal?.close();
             this.setHandleKeyboardEvents(false);
             document.removeEventListener('click', resumeAudio);
@@ -501,6 +504,7 @@ export class StreamClientScrcpy
         this.stopFn = () => stop();
 
         const googToolBox = GoogToolBox.createToolBox(udid, player, this, deviceKind);
+        this.toolBox = googToolBox;
         this.controlButtons = googToolBox.getHolderElement();
         deviceView.appendChild(this.controlButtons);
         const video = document.createElement('div');
@@ -598,10 +602,16 @@ export class StreamClientScrcpy
         this.demuxer?.sendControl(message);
     }
 
+    private setTakesControl(takesControl: boolean): void {
+        this.takesControl = takesControl;
+        this.toolBox?.setTakesControl(takesControl);
+        this.sendTextModal?.setTakesControl(takesControl);
+    }
+
     /** Open the "send text" dialog, unless there is no connection to send on. */
     public openSendText(): void {
         if (this.sendTextModal) return;
-        if (!this.demuxer || this.isDisconnected || this.isStopping) {
+        if (!this.takesControl) {
             console.warn(TAG, 'not connected, so there is nowhere to send text');
             return;
         }
@@ -707,7 +717,9 @@ export class StreamClientScrcpy
         // isRefreshing=false and destroys the touch handler.
         if (this.demuxer) {
             this.demuxer.onDisconnect(() => {});
+            this.demuxer.onMetadata(() => {});
         }
+        this.setTakesControl(false);
         this.demuxer?.close();
         this.audioPlayer?.stop();
         this.audioPlayer = undefined;
@@ -721,7 +733,6 @@ export class StreamClientScrcpy
         // Reconnect
         const streamUrl = this.buildStreamUrl();
         this.demuxer = new ScrcpyDemuxer(streamUrl);
-        this.isDisconnected = false;
         this.demuxer.onVideoFrame(this.onVideoFrame);
         this.demuxer.onAudioFrame(this.onAudioFrame);
         this.demuxer.onDeviceMessage(this.OnDeviceMessage);

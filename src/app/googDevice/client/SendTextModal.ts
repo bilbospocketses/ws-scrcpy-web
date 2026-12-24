@@ -27,10 +27,14 @@ const MAX_NAMED_CHARACTERS = 20;
 export class SendTextModal extends Modal {
     private readonly textarea: HTMLTextAreaElement;
     private readonly warning: HTMLElement;
+    private readonly waiting: HTMLElement;
+    private readonly sendButton: HTMLButtonElement;
     private readonly onSend: (text: string) => void;
     /** Keys that are down and whose release is not the device's, by `KeyboardEvent.code`. */
     private readonly heldKeys = new Set<string>();
     private sent = false;
+    /** Whether the device takes text now. It does when the dialog opens. */
+    private takesControl = true;
 
     constructor({ onSend, onClose, heldKeys = [] }: SendTextModalOptions) {
         super({
@@ -39,12 +43,15 @@ export class SendTextModal extends Modal {
             // The theme button saves the server-wide theme, which is not the
             // embedding page's to change.
             themeToggle: !document.body.hasAttribute('data-embed-entry'),
+            dialogClass: 'stream-dialog',
         });
         this.onSend = onSend;
         for (const code of heldKeys) this.heldKeys.add(code);
         this.dialog.classList.add('send-text-modal');
         this.textarea = this.bodyEl.querySelector('textarea') as HTMLTextAreaElement;
         this.warning = this.bodyEl.querySelector('.send-text-warning') as HTMLElement;
+        this.waiting = this.bodyEl.querySelector('.send-text-waiting') as HTMLElement;
+        this.sendButton = this.frameEl.querySelector('.modal-button-primary') as HTMLButtonElement;
         this.textarea.addEventListener('input', () => this.updateWarning());
 
         // The stream's keyboard capture and UHID handlers listen on body and
@@ -75,6 +82,12 @@ export class SendTextModal extends Modal {
         warning.setAttribute('role', 'status');
         warning.hidden = true;
         container.appendChild(warning);
+
+        const waiting = document.createElement('p');
+        waiting.className = 'send-text-waiting';
+        waiting.setAttribute('role', 'status');
+        waiting.hidden = true;
+        container.appendChild(waiting);
     }
 
     protected override buildFooter(): HTMLElement | null {
@@ -135,8 +148,25 @@ export class SendTextModal extends Modal {
             '"push host clipboard to device" button and paste on the device.';
     }
 
+    /**
+     * Hold back sending while the device takes no text, after a refresh or a
+     * lost connection, and keep what has been typed until it does again.
+     */
+    public setTakesControl(takesControl: boolean): void {
+        this.takesControl = takesControl;
+        // A disabled button drops the focus, and the next keys would go to the
+        // page behind the dialog, which forwards them to the device.
+        if (!takesControl && document.activeElement === this.sendButton) this.textarea.focus();
+        this.sendButton.disabled = !takesControl;
+        this.sendButton.title = takesControl ? '' : 'not connected';
+        this.waiting.hidden = takesControl;
+        this.waiting.textContent = takesControl
+            ? ''
+            : 'not connected. your text stays here and can be sent once the stream is back.';
+    }
+
     private send(): void {
-        if (this.sent) return;
+        if (this.sent || !this.takesControl) return;
         const text = this.textarea.value;
         if (!text) {
             this.textarea.focus();

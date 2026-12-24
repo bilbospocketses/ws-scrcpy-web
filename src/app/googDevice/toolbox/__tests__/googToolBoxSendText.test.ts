@@ -14,6 +14,7 @@ const h = vi.hoisted(() => ({
         sent: unknown[];
         sentBeforeClose?: number;
         fireClose(code: number, reason?: string): void;
+        metadata(): void;
     }>,
     /** Answers whether the browser can decode a codec; startStream waits for it before it connects. */
     probe: async (): Promise<boolean> => true,
@@ -30,6 +31,8 @@ vi.mock('../../../ui/SvgImage', () => ({
 vi.mock('../../../ScrcpyDemuxer', () => {
     class ScrcpyDemuxer {
         public readonly sent: unknown[] = [];
+        private isReady = false;
+        private metadataCb?: (meta: unknown) => void;
         private disconnectCb?: (ev: CloseEvent) => void;
         constructor() {
             h.demuxers.push(this);
@@ -37,18 +40,26 @@ vi.mock('../../../ScrcpyDemuxer', () => {
         onVideoFrame(): void {}
         onAudioFrame(): void {}
         onDeviceMessage(): void {}
-        onMetadata(): void {}
+        onMetadata(cb: (meta: unknown) => void): void {
+            this.metadataCb = cb;
+        }
         onSessionChange(): void {}
         onDisconnect(cb: (ev: CloseEvent) => void): void {
             this.disconnectCb = cb;
         }
         sendControl(message: unknown): void {
-            this.sent.push(message);
+            // As the server does until its control socket to the device is up.
+            if (this.isReady) this.sent.push(message);
         }
         /** How much had been sent when the socket was closed; nothing later would arrive. */
         public sentBeforeClose?: number;
         close(): void {
             this.sentBeforeClose ??= this.sent.length;
+        }
+        /** What the server sends once the device takes control messages. */
+        metadata(): void {
+            this.isReady = true;
+            this.metadataCb?.({ deviceName: 'phone', videoCodec: 'h264', audioCodec: 'disabled' });
         }
         /** What the browser's `ws.onclose` would deliver. */
         fireClose(code: number, reason = ''): void {
@@ -127,6 +138,7 @@ async function begin() {
         setParent: () => undefined,
         pause: () => undefined,
         stop: () => undefined,
+        setSessionInfo: () => undefined,
         getTouchableElement: () => touchable,
     } as unknown as BasePlayer;
     const container = document.createElement('div');
@@ -147,17 +159,20 @@ async function begin() {
     return { client: instance, holder, stop };
 }
 
-async function build() {
+/** A running stream, or with `isReady: false` one whose device has not answered yet. */
+async function build({ isReady = true } = {}) {
     const index = h.demuxers.length;
     const stream = await begin();
     // startStream is async; the socket exists, and the keyboard is captured, once it settles.
     await waitFor(() => expect(h.demuxers.length).toBe(index + 1));
     const socket = h.demuxers[index]!;
+    if (isReady) socket.metadata();
     return { ...stream, socket, sent: socket.sent as ControlMessage[] };
 }
 
 function sendTextButton(holder: HTMLElement): HTMLButtonElement {
-    const button = Array.from(holder.querySelectorAll('button')).find((b) => b.title.toLowerCase() === TITLE);
+    // Its title also says why it is disabled.
+    const button = Array.from(holder.querySelectorAll('button')).find((b) => b.title.startsWith(TITLE));
     expect(button, 'the send-text button should be in the toolbar').toBeTruthy();
     return button!;
 }
@@ -524,59 +539,144 @@ describe('a key held down while the dialog opens is released on the phone', () =
     });
 });
 
-describe('the dialog lives no longer than its stream', () => {
-    it('closes when the stream is stopped', async () => {
-        const { holder, stop } = await build();
-        openDialog(holder);
-        stop();
-        expect(findDialog()).toBeNull();
-    });
+describe('text is sent only while the device takes it', () => {
+    /** Focuses the button, tells whether a click opens the dialog, and why not. */
+    function button(holder: HTMLElement) {
+        const { disabled, title } = sendTextButton(holder);
+        return { disabled, title };
+    }
+    const READY = { disabled: false, title: TITLE };
+    const NOT_READY = { disabled: true, title: `${TITLE} (not connected)` };
 
-    it('does not open once the stream is stopping, before the socket reports its close', async () => {
-        const { client, stop } = await build();
+    it('the button waits for the device, and says why', async () => {
+        const { client, holder, socket } = await build({ isReady: false });
         vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-        stop();
+        expect(button(holder)).toEqual(NOT_READY);
+        sendTextButton(holder).click();
         client.openSendText();
         expect(findDialog()).toBeNull();
-    });
 
-    it.each([1000, 1006, 4005])('closes when the stream disconnects (code %i), and sends nothing', async (code) => {
-        const { holder, socket, sent } = await build();
+        socket.metadata();
+        expect(button(holder)).toEqual(READY);
         const { textarea, send } = openDialog(holder);
-        type(textarea, 'lost');
-
-        socket.fireClose(code, 'gone');
-
-        expect(findDialog()).toBeNull();
+        type(textarea, 'now');
         send.click();
-        expect(texts(sent)).toEqual([]);
+        expect(texts(socket.sent as ControlMessage[])).toEqual(['now']);
     });
 
-    it('does not open on a stream that has ended, and opens again after a refresh', async () => {
+    it('the button waits again after a refresh, and is not fooled by the old connection', async () => {
+        const { client, holder, socket } = await build();
+        client.refreshStream();
+        expect(button(holder)).toEqual(NOT_READY);
+        socket.metadata();
+        expect(button(holder)).toEqual(NOT_READY);
+        h.demuxers[1]!.metadata();
+        expect(button(holder)).toEqual(READY);
+    });
+
+    it('the button waits after a lost connection, until a refresh brings the device back', async () => {
         const { client, holder, socket } = await build();
         vi.spyOn(console, 'warn').mockImplementation(() => undefined);
         socket.fireClose(1006);
-        sendTextButton(holder).click();
+        expect(button(holder)).toEqual(NOT_READY);
+        client.openSendText();
         expect(findDialog()).toBeNull();
 
         client.refreshStream();
+        expect(button(holder)).toEqual(NOT_READY);
+        h.demuxers[1]!.metadata();
         const { textarea, send } = openDialog(holder);
         type(textarea, 'back');
         send.click();
         expect(texts(h.demuxers[1]!.sent as ControlMessage[])).toEqual(['back']);
     });
 
-    it('stays open through a refresh, and sends to the new connection', async () => {
-        const { client, holder, socket } = await build();
-        const { textarea, send } = openDialog(holder);
-        type(textarea, 'still here');
+    it('does not open once the stream is stopping, whatever the socket still says', async () => {
+        const { client, stop, socket } = await build();
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        stop();
+        client.openSendText();
+        expect(findDialog()).toBeNull();
+        socket.metadata();
+        client.openSendText();
+        expect(findDialog()).toBeNull();
+    });
 
-        client.refreshStream();
-        socket.fireClose(1000);
+    describe.each(['refresh', 'lost connection'])('with the dialog open, a %s', (how) => {
+        async function interrupted() {
+            const built = await build();
+            const dialog = openDialog(built.holder);
+            type(dialog.textarea, 'still here');
+            dialog.send.focus();
+            if (how === 'refresh') built.client.refreshStream();
+            else built.socket.fireClose(1006);
+            return { ...built, ...dialog };
+        }
 
-        expect(findDialog()).toBeTruthy();
-        send.click();
-        expect(texts(h.demuxers[1]!.sent as ControlMessage[])).toEqual(['still here']);
+        it('keeps the text and holds back send, by button and by ctrl+enter', async () => {
+            const { dialog, textarea, send, sent } = await interrupted();
+
+            expect(findDialog()).toBe(dialog);
+            expect(textarea.value).toBe('still here');
+            expect(send.disabled).toBe(true);
+            expect(dialog.querySelector<HTMLElement>('.send-text-waiting')!.hidden).toBe(false);
+            // A disabled button drops the focus, and the page behind would get the next key.
+            expect(document.activeElement).toBe(textarea);
+
+            key('keydown', textarea, 'Enter', { ctrlKey: true });
+            key('keyup', textarea, 'Enter', { ctrlKey: true });
+            expect(findDialog()).toBe(dialog);
+            expect(h.demuxers.flatMap((demuxer) => texts(demuxer.sent as ControlMessage[]))).toEqual([]);
+            expect(texts(sent)).toEqual([]);
+        });
+
+        it('sends it, once, when the device is back', async () => {
+            const { client, dialog, send } = await interrupted();
+            if (how === 'lost connection') client.refreshStream();
+            expect(send.disabled).toBe(true);
+
+            h.demuxers[1]!.metadata();
+            expect(send.disabled).toBe(false);
+            expect(dialog.querySelector<HTMLElement>('.send-text-waiting')!.hidden).toBe(true);
+            send.click();
+
+            expect(texts(h.demuxers[1]!.sent as ControlMessage[])).toEqual(['still here']);
+            expect(findDialog()).toBeNull();
+        });
+    });
+
+    it('closes when the stream is stopped, a disconnected one too', async () => {
+        const first = await build();
+        openDialog(first.holder);
+        first.stop();
+        expect(findDialog()).toBeNull();
+
+        const second = await build();
+        openDialog(second.holder);
+        second.socket.fireClose(4005, 'gone');
+        second.stop();
+        expect(findDialog()).toBeNull();
+    });
+});
+
+describe('the dialog on a host page with a stylesheet of its own', () => {
+    it('shows although the page hides `.modal`, as Bootstrap and Bulma do', async () => {
+        const css = document.createElement('style');
+        css.textContent = '.modal { display: none; position: fixed; width: 100%; height: 100%; }';
+        document.head.appendChild(css);
+        try {
+            const control = document.createElement('div');
+            control.className = 'modal';
+            document.body.appendChild(control);
+            expect(getComputedStyle(control).display, 'control: the rule applies').toBe('none');
+
+            const { holder } = await build();
+            const { dialog } = openDialog(holder);
+            expect(getComputedStyle(dialog).display).not.toBe('none');
+            expect(getComputedStyle(dialog).width).not.toBe('100%');
+        } finally {
+            css.remove();
+        }
     });
 });
 
@@ -644,6 +744,7 @@ describe('UHID input ends with its stream', () => {
 
         client.refreshStream();
         socket.fireClose(1000);
+        h.demuxers[1]!.metadata();
 
         expect(uhidBox(holder).checked).toBe(true);
         expect(isKeyTaken()).toBe(true);
@@ -655,6 +756,7 @@ describe('UHID input ends with its stream', () => {
         uhidBox(holder).click();
         socket.fireClose(1006);
         client.refreshStream();
+        h.demuxers[1]!.metadata();
         expect(uhidBox(holder).checked).toBe(true);
         expect(isKeyTaken()).toBe(false);
 

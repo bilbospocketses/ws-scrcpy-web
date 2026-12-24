@@ -10,20 +10,13 @@
  *   --svg-checkbox-bg-color) are defined ONLY here; app.css imports this file
  *   and does not repeat them.
  * - The overlay tokens (--controls-bg-color, --text-color, --warning-color,
- *   --info-color, --button-text-color, --button-border-color, --main-bg-color,
- *   --stream-bg-color, --text-color-light, --font-size, --font-mono) are
- *   app-wide and canonically live in app.css. They are copied here, with
- *   app.css's values, because the locked notice and the clipboard prompt over
- *   the video and the "send text" dialog use them and embed.html has no app.css
- *   to supply them. On app.css pages its own definitions come later with the
- *   same values, so nothing changes there. design-tokens.test.ts holds the two
- *   copies equal in both themes.
+ *   --info-color, --button-text-color, --button-border-color) are app-wide and
+ *   canonically live in app.css. They are copied here, with app.css's values,
+ *   because the locked notice and the clipboard prompt over the video use them
+ *   and embed.html has no app.css to supply them. On app.css pages its own
+ *   definitions come later with the same values, so nothing changes there.
+ *   design-tokens.test.ts holds the two copies equal in both themes.
  */
-
-:root {
-    --font-size: 14px;
-    --font-mono: Consolas, "Segoe UI Mono", "SF Mono", Menlo, "Liberation Mono", "DejaVu Sans Mono", monospace;
-}
 
 :root,
 [data-theme="dark"] {
@@ -37,9 +30,6 @@
     --info-color: #60a5fa;
     --button-text-color: hsl(214, 82%, 76%);
     --button-border-color: #444444;
-    --main-bg-color: #2a2a2a;
-    --stream-bg-color: #333333;
-    --text-color-light: #a8a8a8;
 }
 
 @media (prefers-color-scheme: light) {
@@ -54,9 +44,6 @@
         --info-color: #0969da;
         --button-text-color: #0d6efd;
         --button-border-color: #c0c6cc;
-        --main-bg-color: #ffffff;
-        --stream-bg-color: #f0f2f5;
-        --text-color-light: #495057;
     }
 }
 
@@ -71,9 +58,6 @@
     --info-color: #0969da;
     --button-text-color: #0d6efd;
     --button-border-color: #c0c6cc;
-    --main-bg-color: #ffffff;
-    --stream-bg-color: #f0f2f5;
-    --text-color-light: #495057;
 }
 
 /* Stream layout: device-view is a flex row (video | toolbar). Video cell uses
@@ -264,6 +248,11 @@ body[data-embed-entry] .device-view {
 
 .control-button:hover {
     opacity: 1;
+}
+
+.control-button:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
 }
 
 /* biome-ignore lint/style/noDescendingSpecificity: intentional source order; reordering would change the cascade */

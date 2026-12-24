@@ -192,9 +192,37 @@ describe('Modal dismiss behavior — defaults', () => {
         expect(onClose).not.toHaveBeenCalled();
         modal.close();
     });
+
+    it('a press that begins inside and is let go on the backdrop does not close, and the next backdrop click does', () => {
+        const onClose = vi.fn();
+        const modal = new TestModal({ title: 'test', onClose });
+        const dialog = modal['dialog'];
+        const press = (target: Element) => target.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+        // The browser sends that click to what both places have in common: the dialog.
+        const click = () => dialog.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+
+        press(modal['bodyEl'].querySelector('p')!);
+        click();
+        expect(onClose).not.toHaveBeenCalled();
+
+        press(dialog);
+        click();
+        expect(onClose).toHaveBeenCalledTimes(1);
+    });
 });
 
 describe('Modal dismiss behavior — overrides', () => {
+    it('does not call a subclass for a click whose press began inside', () => {
+        const modal = new StickyModal({ title: 'test' });
+        modal['bodyEl'].dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+        modal['dialog'].dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        expect(modal.backdropCalled).toBe(false);
+        modal['dialog'].dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+        modal['dialog'].dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        expect(modal.backdropCalled).toBe(true);
+        modal.close();
+    });
+
     it('subclass can block Escape key', () => {
         const onClose = vi.fn();
         const modal = new StickyModal({ title: 'test', onClose });

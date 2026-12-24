@@ -15,6 +15,11 @@ export interface ModalOptions {
      * theme is not the user's to change. Defaults to true.
      */
     themeToggle?: boolean;
+    /**
+     * The dialog's class, in place of `modal`. For a dialog that shows on other
+     * people's pages, where `.modal` may be hidden. Defaults to `modal`.
+     */
+    dialogClass?: string;
 }
 
 export abstract class Modal {
@@ -45,7 +50,7 @@ export abstract class Modal {
 
         // Create <dialog>
         this.dialog = document.createElement('dialog');
-        this.dialog.classList.add('modal');
+        this.dialog.classList.add(options.dialogClass ?? 'modal');
 
         // Create .modal-frame (the visible glassmorphism box)
         this.frameEl = document.createElement('div');
@@ -108,8 +113,14 @@ export abstract class Modal {
             }
         });
 
+        // Text selected with the mouse and let go outside the frame ends in a
+        // click on the backdrop too. Only one that began there is meant for it.
+        let pressedInside = false;
+        this.dialog.addEventListener('pointerdown', (e) => {
+            pressedInside = e.target !== this.dialog;
+        });
         this.dialog.addEventListener('click', (e) => {
-            if (this.dismissible && e.target === this.dialog) {
+            if (this.dismissible && e.target === this.dialog && !pressedInside) {
                 this.onBackdropClick(e as MouseEvent);
             }
         });
