@@ -14,6 +14,9 @@ import { Logger } from '../Logger';
 import { FAKE_PNG as PNG } from './helpers/fakeAdb';
 
 const PNG_SIGNATURE = PNG.subarray(0, 8);
+/** Where the fixture's IDAT chunk starts: after the signature and the 25-byte IHDR chunk. */
+const IDAT_AT = 33;
+const NOTHING = Buffer.alloc(0);
 
 // What Android 14+ screencap prints to stderr on a device with several
 // physical displays; adbd merges it into stdout ahead of the PNG.
@@ -79,7 +82,7 @@ describe('buildScreencapArgs', () => {
 
 describe('extractPng', () => {
     it('accepts a complete PNG', () => {
-        expect(extractPng(PNG)).toEqual({ png: PNG, prefix: Buffer.alloc(0) });
+        expect(extractPng(PNG)).toEqual({ png: PNG, prefix: NOTHING, suffix: NOTHING });
     });
 
     it('rejects short or non-PNG data', () => {
@@ -89,7 +92,7 @@ describe('extractPng', () => {
 
     it('separates text printed ahead of the PNG', () => {
         const prefix = Buffer.from(MULTI_DISPLAY_WARNING);
-        expect(extractPng(Buffer.concat([prefix, PNG]))).toEqual({ png: PNG, prefix });
+        expect(extractPng(Buffer.concat([prefix, PNG]))).toEqual({ png: PNG, prefix, suffix: NOTHING });
     });
 
     it('looks for the signature in the first 8 KB only', () => {
@@ -118,13 +121,27 @@ describe('extractPng', () => {
         expect(extractPng(hollow)).toBeUndefined();
     });
 
-    it('rejects bytes after the end of the PNG', () => {
-        expect(extractPng(Buffer.concat([PNG, Buffer.from('\n')]))).toBeUndefined();
+    it('separates text printed after the PNG, and returns exactly the PNG', () => {
+        const prefix = Buffer.from(MULTI_DISPLAY_WARNING);
+        const suffix = Buffer.from('warning: IEND is only a word here\n');
+        expect(extractPng(Buffer.concat([prefix, PNG, suffix]))).toEqual({ png: PNG, prefix, suffix });
     });
+
+    it.each([0xffffffff, 0x80000000, 0x7fffffff, PNG.length])(
+        'rejects a chunk that claims %i bytes, and still finds a PNG behind it',
+        (length) => {
+            const absurd = Buffer.from(PNG);
+            absurd.writeUInt32BE(length, IDAT_AT);
+            expect(extractPng(absurd)).toBeUndefined();
+            // Behind it by enough for the smallest length to miss the real one too.
+            const prefix = Buffer.concat([absurd, Buffer.alloc(100)]);
+            expect(extractPng(Buffer.concat([prefix, PNG]))?.png).toEqual(PNG);
+        },
+    );
 
     it('skips a false signature and finds the PNG behind it', () => {
         const prefix = Buffer.concat([Buffer.from('noise '), PNG_SIGNATURE, Buffer.from(' more '), PNG_SIGNATURE]);
-        expect(extractPng(Buffer.concat([prefix, PNG]))).toEqual({ png: PNG, prefix });
+        expect(extractPng(Buffer.concat([prefix, PNG]))).toEqual({ png: PNG, prefix, suffix: NOTHING });
     });
 });
 
@@ -159,6 +176,18 @@ describe('ScreenshotApi', () => {
         expect(r.getHeader('content-length')).toBe(String(PNG.length));
         expect(r.getBody()).toEqual(PNG);
         expect(loggedText()).toContain(MULTI_DISPLAY_WARNING.trim());
+    });
+
+    it('returns only the PNG when screencap prints a warning after it, and logs the warning', async () => {
+        const execOut = vi.fn().mockResolvedValue(Buffer.concat([PNG, Buffer.from('late\r\nwarning\n')]));
+        const r = makeRes();
+
+        await api(execOut).handle(makeReq('POST', `${SCREENSHOT_PATH}?udid=S1`), r.res);
+
+        expect(r.getStatus()).toBe(200);
+        expect(r.getHeader('content-length')).toBe(String(PNG.length));
+        expect(r.getBody()).toEqual(PNG);
+        expect(loggedText()).toContain('printed 14 bytes after the PNG: late warning');
     });
 
     it('accepts the main display named explicitly', async () => {
@@ -214,7 +243,8 @@ describe('ScreenshotApi', () => {
 
     it.each([
         ['a bare signature', PNG_SIGNATURE],
-        ['a truncated PNG', PNG.subarray(0, -1)],
+        ['a PNG cut short inside IDAT', PNG.subarray(0, IDAT_AT + 12)],
+        ['a PNG cut short inside IEND', PNG.subarray(0, -1)],
     ])('answers 502 for %s', async (_name, output) => {
         const r = makeRes();
         await api(vi.fn().mockResolvedValue(output)).handle(makeReq('POST', `${SCREENSHOT_PATH}?udid=S1`), r.res);

@@ -12,10 +12,7 @@ export const SCREENSHOT_NO_PROGRESS_MS = 20_000;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 /** How every PNG starts: the signature, then an IHDR chunk with 13 bytes of data. */
 const PNG_START = Buffer.concat([PNG_SIGNATURE, Buffer.from([0, 0, 0, 13]), Buffer.from('IHDR')]);
-/** How every PNG ends: the empty IEND chunk with its CRC. */
-const PNG_END = Buffer.from([0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
-/** The start, IHDR's data and CRC, and the end. */
-const PNG_MIN_BYTES = PNG_START.length + 13 + 4 + PNG_END.length;
+const IEND = Buffer.from('IEND');
 /** The PNG's signature must lie within this much of the output. */
 const PNG_SEARCH_BYTES = 8 * 1024;
 const LOGGED_OUTPUT_CHARS = 300;
@@ -37,22 +34,46 @@ export function buildScreencapArgs(): string[] {
 }
 
 /**
- * Split `screencap -p` output into the PNG and whatever was printed ahead of it.
+ * The offset just past the PNG that starts at `start`, or undefined when the
+ * output stops before its IEND chunk does. Walks the chunks by their length and
+ * type; their data and CRCs are not checked.
+ */
+function pngEnd(output: Buffer, start: number): number | undefined {
+    let chunk = start + PNG_SIGNATURE.length;
+    // A chunk is a 4-byte length, a 4-byte type, the data, and a 4-byte CRC.
+    while (chunk + 12 <= output.length) {
+        const next = chunk + 12 + output.readUInt32BE(chunk);
+        if (next > output.length) return undefined;
+        if (output.subarray(chunk + 4, chunk + 8).equals(IEND)) return next;
+        chunk = next;
+    }
+    return undefined;
+}
+
+/**
+ * Split `screencap -p` output into the PNG and whatever was printed around it.
  *
  * On Android 14+ with several physical displays, screencap warns on stderr that
  * it was given no display id, and adbd's exec service merges stderr into
- * stdout, so the PNG does not always start at byte 0. Returns undefined when no
- * PNG starts within the first 8 KB, or when the output does not stop where a
- * PNG ends: cut short, or followed by something else. The image data between
- * the two is not checked.
+ * stdout, so the PNG is not always the whole output. Returns undefined when no
+ * complete PNG starts within the first 8 KB.
  */
-export function extractPng(output: Buffer): { png: Buffer; prefix: Buffer } | undefined {
+export function extractPng(output: Buffer): { png: Buffer; prefix: Buffer; suffix: Buffer } | undefined {
     const headerBytes = PNG_START.length - PNG_SIGNATURE.length;
-    const start = output.subarray(0, PNG_SEARCH_BYTES + headerBytes).indexOf(PNG_START);
-    if (start === -1) return undefined;
-    const png = output.subarray(start);
-    if (png.length < PNG_MIN_BYTES || !png.subarray(-PNG_END.length).equals(PNG_END)) return undefined;
-    return { png, prefix: output.subarray(0, start) };
+    const searched = output.subarray(0, PNG_SEARCH_BYTES + headerBytes);
+    let start = searched.indexOf(PNG_START);
+    while (start !== -1) {
+        const end = pngEnd(output, start);
+        if (end !== undefined) {
+            return {
+                png: output.subarray(start, end),
+                prefix: output.subarray(0, start),
+                suffix: output.subarray(end),
+            };
+        }
+        start = searched.indexOf(PNG_START, start + 1);
+    }
+    return undefined;
 }
 
 /** Device output as one log line: no control characters, so it cannot forge a line of its own. */
@@ -148,6 +169,11 @@ export class ScreenshotApi {
             }
             if (found.prefix.length > 0) {
                 log.info(`${udid}: screencap printed ahead of the PNG: ${printable(found.prefix.toString())}`);
+            }
+            if (found.suffix.length > 0) {
+                // Unlike the prefix, this has no bound of its own.
+                const text = printable(found.suffix.subarray(0, PNG_SEARCH_BYTES).toString());
+                log.info(`${udid}: screencap printed ${found.suffix.length} bytes after the PNG: ${text}`);
             }
             res.writeHead(200, {
                 'Content-Type': 'image/png',
