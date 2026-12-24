@@ -72,6 +72,14 @@ describe('chooseAudioCodec', () => {
         expect(d.codec).toBe('aac');
     });
 
+    it('sees a codec that ends the encoder name', () => {
+        const names = ['OMX.vendor.audio.encoder.aac'];
+        expect(chooseAudioCodec('aac', names)).toMatchObject({ disable: false, reason: "device can encode 'aac'" });
+        expect(chooseAudioCodec('opus', names)).toMatchObject({ codec: 'aac', disable: false });
+        // Part of a longer word is still not the codec.
+        expect(chooseAudioCodec('aac', ['OMX.SEC.naac.enc']).disable).toBe(true);
+    });
+
     it('is case-insensitive about encoder names', () => {
         expect(chooseAudioCodec('opus', ['OMX.Google.AAC.Encoder']).codec).toBe('aac');
     });
@@ -86,6 +94,18 @@ describe('parseAudioEncodersFromDumpsys', () => {
             'noise that mentions aac but is not an encoder line',
         ].join('\n');
         expect(parseAudioEncodersFromDumpsys(out)).toEqual(['OMX.google.aac.encoder', 'c2.android.opus.encoder']);
+    });
+
+    it('keeps names that end with the codec, and not a longer word that contains it', () => {
+        const out = [
+            'Encoder "OMX.vendor.audio.encoder.aac" supports ',
+            'Encoder "OMX.VENDOR.AUDIO.ENCODER.OPUS" supports ',
+            'Encoder "OMX.SEC.naac.enc" supports ',
+        ].join('\n');
+        expect(parseAudioEncodersFromDumpsys(out)).toEqual([
+            'OMX.vendor.audio.encoder.aac',
+            'OMX.VENDOR.AUDIO.ENCODER.OPUS',
+        ]);
     });
 
     it('returns an empty list for output with no encoder lines', () => {

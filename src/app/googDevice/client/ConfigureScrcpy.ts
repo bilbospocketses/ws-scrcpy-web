@@ -5,6 +5,7 @@ import {
     audioEnabledDefault,
     defaultAudioSourceForSdk,
 } from '../../../common/AudioDefaults';
+import { encoderNameHasPart } from '../../../common/encoderName';
 import type { ProbeResult } from '../../../common/ProbeResult';
 import type GoogDeviceDescriptor from '../../../types/GoogDeviceDescriptor';
 import type { ParamsStreamScrcpy } from '../../../types/ParamsStreamScrcpy';
@@ -328,13 +329,8 @@ export class ConfigureScrcpy extends Modal {
     }
 
     private detectAudioCodecs(encoders: string[]): string[] {
-        const codecs: string[] = [];
-        const joined = encoders.join(' ').toLowerCase();
-        if (joined.includes('.opus.')) codecs.push('opus');
-        if (joined.includes('.aac.')) codecs.push('aac');
-        if (joined.includes('.flac.')) codecs.push('flac');
-        codecs.push('raw');
-        return codecs;
+        const codecs = ['opus', 'aac', 'flac'].filter((codec) => encoders.some((e) => encoderNameHasPart(e, [codec])));
+        return [...codecs, 'raw'];
     }
 
     private setStatus(text: string, kind?: 'error'): void {

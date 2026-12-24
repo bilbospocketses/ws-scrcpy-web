@@ -1,3 +1,4 @@
+import { encoderNameHasPart } from '../common/encoderName';
 import type { ScrcpyEncoders } from './scrcpyEncoderList';
 
 /**
@@ -15,9 +16,8 @@ import type { ScrcpyEncoders } from './scrcpyEncoderList';
  * config-stream encoder dropdown ended up offering `c2.android.avc.encoder`
  * and nothing else.
  *
- * A marker matches one whole dot-separated part of the name, wherever it sits:
- * Qualcomm puts the codec last (`OMX.qcom.video.encoder.avc`). The browser side
- * matches the same way (`encoderMatchesCodec` in `codecSelection.ts`).
+ * A marker matches one whole dot-separated part of the name, wherever it sits
+ * (`encoderNameHasPart`, which the browser side uses too).
  *
  * dumpsys prints an encoder once per media type it supports, so a name can come
  * up more than once; it is listed once, where it first appears.
@@ -33,15 +33,14 @@ export function parseDumpsysEncoders(output: string): ScrcpyEncoders {
     while ((match = regex.exec(output)) !== null) {
         const name = match[1];
         if (name === undefined) continue;
-        const parts = name.toLowerCase().split('.');
-        if (VIDEO_CODEC_MARKERS.some((c) => parts.includes(c))) {
+        if (encoderNameHasPart(name, VIDEO_CODEC_MARKERS)) {
             // Some devices expose a widevine/WFD `.secure` variant beside the
             // normal encoder (e.g. OMX.Exynos.AVC.Encoder.secure). scrcpy
             // cannot open it — it reports `Video encoder type ... does not
             // match codec type` — so never offer it in the dropdown.
-            if (parts.at(-1) === 'secure') continue;
+            if (name.toLowerCase().endsWith('.secure')) continue;
             if (!videoEncoders.includes(name)) videoEncoders.push(name);
-        } else if (AUDIO_CODEC_MARKERS.some((c) => parts.includes(c))) {
+        } else if (encoderNameHasPart(name, AUDIO_CODEC_MARKERS)) {
             if (!audioEncoders.includes(name)) audioEncoders.push(name);
         }
     }

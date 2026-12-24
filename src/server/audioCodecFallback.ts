@@ -28,6 +28,8 @@
 //
 // DELIBERATELY PURE, so the decision can be tested without a device.
 
+import { encoderNameHasPart } from '../common/encoderName';
+
 export type AudioCodec = 'opus' | 'aac' | 'flac' | 'raw';
 
 /** Preference when the configured codec is unavailable. */
@@ -50,10 +52,10 @@ export interface AudioCodecDecision {
 
 function encoderSupports(encoderNames: readonly string[], codec: AudioCodec): boolean {
     // Encoder names look like `OMX.google.aac.encoder` or
-    // `c2.android.opus.encoder`. Match the dotted segment rather than a bare
-    // substring: `.aac.` cannot collide the way `aac` could inside a vendor
-    // name, and this is the same shape DeviceProbe already parses with.
-    return encoderNames.some((name) => name.toLowerCase().includes(`.${codec}.`));
+    // `c2.android.opus.encoder`, and some end with the codec. Match the whole
+    // dotted part rather than a bare substring, which could collide inside a
+    // vendor name; DeviceProbe's parser matches the same way.
+    return encoderNames.some((name) => encoderNameHasPart(name, [codec]));
 }
 
 /**
@@ -119,7 +121,7 @@ export function parseAudioEncodersFromDumpsys(output: string): string[] {
     while ((match = regex.exec(output)) !== null) {
         const name = match[1];
         if (name === undefined) continue;
-        if (['opus', 'aac', 'flac'].some((c) => name.toLowerCase().includes(`.${c}.`))) {
+        if (encoderNameHasPart(name, ['opus', 'aac', 'flac'])) {
             found.push(name);
         }
     }

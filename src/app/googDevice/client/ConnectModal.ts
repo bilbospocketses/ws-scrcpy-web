@@ -1,6 +1,6 @@
 import type { ParamsStreamScrcpy } from '../../../types/ParamsStreamScrcpy';
 import type { BasePlayer } from '../../player/BasePlayer';
-import { startStream } from '../../public/startStream';
+import { type DeviceStreamOptions, startStream } from '../../public/startStream';
 import type { StartStreamOptions, StreamHandle } from '../../public/types';
 import { Modal } from '../../ui/Modal';
 import type VideoSettings from '../../VideoSettings';
@@ -27,13 +27,14 @@ export class ConnectModal extends Modal {
 
         const codec = normalizeCodec(params.videoCodec);
 
-        this.handle = startStream(this.bodyEl, params.udid, {
+        const options: DeviceStreamOptions = {
             host: params.hostname || undefined,
             port: params.port || undefined,
             secure: params.secure || undefined,
             pathname: params.pathname || undefined,
             codec,
             encoder: params.encoderName,
+            savedVideo: params.savedVideo,
             bitrate: videoSettings.bitrate || undefined,
             maxFps: videoSettings.maxFps || undefined,
             maxSize,
@@ -62,7 +63,8 @@ export class ConnectModal extends Modal {
                 // Close after 4s (long enough to read, short enough not to feel stuck)
                 this.closeAfter(4000);
             },
-        });
+        };
+        this.handle = startStream(this.bodyEl, params.udid, options);
     }
 
     protected buildBody(_container: HTMLElement): void {

@@ -1,5 +1,6 @@
 import { ACTION } from '../../common/Action';
 import type { ParamsStreamScrcpy } from '../../types/ParamsStreamScrcpy';
+import type { SavedVideo } from '../googDevice/client/codecSelection';
 import { StreamClientScrcpy } from '../googDevice/client/StreamClientScrcpy';
 import Size from '../Size';
 import VideoSettings from '../VideoSettings';
@@ -23,6 +24,15 @@ interface StreamClientInstanceHooks {
     onErrorReceived?: (err: Error) => void;
 }
 
+/**
+ * What the app's own stream window passes on top of the public options. Kept
+ * out of `StartStreamOptions`, which ships to library users: what is saved for
+ * a device is this app's concern, and their streams never look at it.
+ */
+export interface DeviceStreamOptions extends StartStreamOptions {
+    savedVideo?: SavedVideo | undefined;
+}
+
 export function startStream(container: HTMLElement, deviceId: string, options: StartStreamOptions = {}): StreamHandle {
     if (!deviceId || typeof deviceId !== 'string') {
         throw new Error('startStream: deviceId is required');
@@ -43,6 +53,7 @@ export function startStream(container: HTMLElement, deviceId: string, options: S
         vp9: 'vp9',
     };
     const videoCodec = options.codec ? codecMap[options.codec] : undefined;
+    const { savedVideo } = options as DeviceStreamOptions;
 
     // Fit to screen off needs a max size to mean anything. Without one, scrcpy
     // would stream at native size (3840x2160 on a 4K TV), which no caller asks
@@ -68,6 +79,7 @@ export function startStream(container: HTMLElement, deviceId: string, options: S
         fitToScreen,
         ...(videoCodec !== undefined ? { videoCodec } : {}),
         ...(options.encoder !== undefined ? { encoderName: options.encoder } : {}),
+        ...(savedVideo !== undefined ? { savedVideo } : {}),
         ...(typeof options.audio === 'boolean' ? { audioEnabled: options.audio } : {}),
         ...(options.audioSource !== undefined ? { audioSource: options.audioSource } : {}),
         ...(options.audioCodec !== undefined ? { audioCodec: options.audioCodec } : {}),

@@ -7,12 +7,11 @@
  * `scrcpyOptionsFromQuery` on the server side.
  */
 
+import { encoderNameHasPart } from '../../../common/encoderName';
+
 /**
  * What identifies a codec inside an Android encoder name: one whole
- * dot-separated part of it, in any case. The part can sit anywhere, the end
- * included: `c2.mtk.hevc.encoder`, `OMX.Exynos.AVC.Encoder`, but also
- * `OMX.qcom.video.encoder.avc`, which a match on `.avc.` never saw.
- * `src/server/dumpsysEncoderList.ts` matches the same way.
+ * dot-separated part of it (`encoderNameHasPart`).
  *
  * H.264 and H.265 each have two spellings in the wild, and the difference is
  * not cosmetic: this Pixel 10a reports **both** `c2.android.avc.encoder` (the
@@ -31,9 +30,7 @@ export const CODEC_ENCODER_PATTERNS: Record<string, readonly string[]> = {
 /** Does this encoder name belong to `codec`, under any of its spellings? */
 export function encoderMatchesCodec(encoderName: string, codec: string): boolean {
     const patterns = CODEC_ENCODER_PATTERNS[codec];
-    if (!patterns) return false;
-    const parts = encoderName.toLowerCase().split('.');
-    return patterns.some((p) => parts.includes(p));
+    return patterns ? encoderNameHasPart(encoderName, patterns) : false;
 }
 
 /**

@@ -14,27 +14,60 @@ import { WebCodecsPlayer } from '../../../player/WebCodecsPlayer';
  * Issue 1028: what the config-stream dialog saves must come back when the
  * dialog opens again, and must be what the card's connect button streams with.
  *
- * The settings service, the audio store, the dialog and
- * `DeviceTracker.openConnectModal` are all real here. Only the edges are
- * replaced: the settings API (an in-memory row per serial, merged per scope as
- * the server does), the device probe, and the modal that would start a stream.
+ * The settings service, the audio store, the dialog,
+ * `DeviceTracker.openConnectModal`, the stream window and the stream client are
+ * all real here. Only the edges are replaced: the settings API (an in-memory
+ * row per serial, merged per scope as the server does), the device probe, what
+ * the browser can decode, the player, the toolbox, and the stream socket, whose
+ * URL is what the server would be asked for.
  */
 
-const { probeMock, connectModals } = vi.hoisted(() => ({
+const { probeMock, sockets, undecodable } = vi.hoisted(() => ({
     probeMock: vi.fn(),
-    connectModals: [] as Array<Record<string, unknown>>,
+    sockets: [] as string[],
+    undecodable: new Set<string>(),
 }));
 
 vi.mock('../../../client/DeviceProbeClient', () => ({ DeviceProbeClient: { probe: probeMock } }));
 
-vi.mock('../ConnectModal', () => ({
-    ConnectModal: class {
-        constructor(params: Record<string, unknown>) {
-            connectModals.push(params);
+vi.mock('../../../ScrcpyDemuxer', () => ({
+    ScrcpyDemuxer: class {
+        constructor(url: string) {
+            sockets.push(url);
         }
+        onVideoFrame(): void {}
+        onAudioFrame(): void {}
+        onDeviceMessage(): void {}
+        onMetadata(): void {}
+        onSessionChange(): void {}
+        onDisconnect(): void {}
+        sendControl(): void {}
+        close(): void {}
     },
 }));
 
+vi.mock('../../toolbox/GoogToolBox', () => ({
+    GoogToolBox: {
+        createToolBox: () => {
+            const holder = document.createElement('div');
+            return { getHolderElement: () => holder };
+        },
+    },
+}));
+
+vi.mock('../../../interactionHandler/FeaturedInteractionHandler', () => ({
+    FeaturedInteractionHandler: class {
+        release(): void {}
+        setDpadMode(): void {}
+    },
+}));
+
+vi.mock('../../../player/webCodecsConfig', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('../../../player/webCodecsConfig')>()),
+    probeDecodeSupport: async (codec: string) => !undecodable.has(codec),
+}));
+
+import { startStream } from '../../../public/startStream';
 import { ConfigureScrcpy } from '../ConfigureScrcpy';
 import { DeviceTracker } from '../DeviceTracker';
 import { StreamClientScrcpy } from '../StreamClientScrcpy';
@@ -82,7 +115,7 @@ function reloadPage(): void {
 }
 
 function newDialog(): ConfigureScrcpy {
-    return new ConfigureScrcpy({} as never, descriptor, 'AFTKM', {
+    return new ConfigureScrcpy({ getDescriptorByUdid: () => descriptor } as never, descriptor, 'AFTKM', {
         action: ACTION.STREAM_SCRCPY,
     } as ParamsStreamScrcpy);
 }
@@ -139,10 +172,34 @@ function pressConnect(): Promise<void> {
     return tracker.openConnectModal.call({ params: {} }, descriptor, link);
 }
 
-async function connectParams(): Promise<Record<string, unknown>> {
+/** What a stream socket's URL asks the server for; h264 and opus go unsaid (applyStreamParams). */
+function asked(socketUrl: string): Record<string, unknown> {
+    const query = new URL(socketUrl).searchParams;
+    return {
+        videoCodec: query.get('videoCodec') ?? 'h264',
+        encoderName: query.get('videoEncoder'),
+        audioEnabled: query.get('audio') === 'true',
+        audioSource: query.get('audioSource'),
+        audioCodec: query.get('audioCodec') ?? 'opus',
+    };
+}
+
+/** Press the card's connect button and wait for the stream it opens. */
+async function connectFromCard(): Promise<Record<string, unknown>> {
     await pressConnect();
-    expect(connectModals).toHaveLength(1);
-    return connectModals[0]!;
+    await waitFor(() => expect(sockets).toHaveLength(1));
+    return asked(sockets[0]!);
+}
+
+/** Keep the next probe unanswered until the returned function is called. */
+function holdProbe(): (result: ProbeResult) => void {
+    let answer: (result: ProbeResult) => void = () => {};
+    probeMock.mockReturnValue(
+        new Promise<ProbeResult>((resolve) => {
+            answer = resolve;
+        }),
+    );
+    return (result) => answer(result);
 }
 
 const videoRow = (codec: string | undefined, encoderName: string | undefined): Record<string, unknown> => ({
@@ -161,10 +218,16 @@ beforeEach(() => {
             ({
                 getVideoSettings: () => WebCodecsPlayer.loadVideoSettings(udid),
                 setVideoSettings: () => {},
+                on: () => {},
+                setParent: () => {},
+                pause: () => {},
+                stop: () => {},
+                getName: () => 'fake',
             }) as unknown as BasePlayer,
     );
     rows = {};
-    connectModals.length = 0;
+    sockets.length = 0;
+    undecodable.clear();
     probeMock.mockReset();
     probeMock.mockResolvedValue(PROBE);
     reloadPage();
@@ -265,12 +328,7 @@ describe('the load button', () => {
 
 describe('the save button waits for the probe', () => {
     it('is disabled and stores nothing until the probe answers, then saves whole rows', async () => {
-        let answer: (result: ProbeResult) => void = () => {};
-        probeMock.mockReturnValue(
-            new Promise<ProbeResult>((resolve) => {
-                answer = resolve;
-            }),
-        );
+        const answer = holdProbe();
         newDialog();
         await waitFor(() => expect(status()).toBe('probing...'));
         expect(settingsButton('save').disabled).toBe(true);
@@ -328,85 +386,143 @@ describe('saved audio settings', () => {
         expect(field<HTMLSelectElement>('audioSource').value).toBe('mic');
         await closeDialog(dialog);
 
-        expect(await connectParams()).toMatchObject({ audioEnabled: false, audioSource: 'mic', audioCodec: 'opus' });
+        expect(await connectFromCard()).toMatchObject({ audioEnabled: false, audioSource: 'mic', audioCodec: 'opus' });
+    });
+
+    it('offer and restore a codec whose encoder name ends with it', async () => {
+        probeMock.mockResolvedValue({
+            ...PROBE,
+            audioEncoders: ['OMX.vendor.audio.encoder.aac', 'OMX.vendor.audio.encoder.FLAC', 'OMX.SEC.nopus.enc'],
+        });
+        rows[SERIAL] = { audio: { enabled: true, source: 'output', codec: 'flac' } };
+        await openDialog();
+        const select = field<HTMLSelectElement>('audioCodec');
+        expect(Array.from(select.options, (o) => o.value)).toEqual(['aac', 'flac', 'raw']);
+        expect(select.value).toBe('flac');
     });
 });
 
 describe('the card connect button (DeviceTracker.openConnectModal)', () => {
-    it('streams with the codec, encoder and audio the dialog saved', async () => {
+    it('streams with the codec, encoder and audio the dialog saved, after one probe', async () => {
         const dialog = await openDialog();
         choose('videoCodec', 'h264');
         choose('audioCodec', 'aac');
         settingsButton('save').click();
         await closeDialog(dialog);
+        probeMock.mockClear();
 
-        expect(await connectParams()).toMatchObject({
+        expect(await connectFromCard()).toEqual({
             videoCodec: 'h264',
             encoderName: AVC,
             audioEnabled: true,
+            audioSource: 'output',
             audioCodec: 'aac',
         });
+        expect(probeMock).toHaveBeenCalledOnce();
     });
 
     it('takes the codec of a row 0.5.13 wrote from its encoder', async () => {
-        rows[SERIAL] = { video: videoRow(undefined, AVC) };
-        expect(await connectParams()).toMatchObject({ videoCodec: 'h264', encoderName: AVC });
+        rows[SERIAL] = { video: videoRow(undefined, VP8) };
+        expect(await connectFromCard()).toMatchObject({ videoCodec: 'vp8', encoderName: VP8 });
     });
 
     it('replaces a saved encoder the device no longer has with the best one for that codec', async () => {
         probeMock.mockResolvedValue({ ...PROBE, videoEncoders: [AVC, HEVC, HW_HEVC] });
         rows[SERIAL] = { video: videoRow('h265', 'OMX.Gone.HEVC.Encoder') };
-        expect(await connectParams()).toMatchObject({ videoCodec: 'h265', encoderName: HW_HEVC });
+        expect(await connectFromCard()).toMatchObject({ videoCodec: 'h265', encoderName: HW_HEVC });
     });
 
-    it('drops a saved codec the device has no encoder for, so the stream picks one', async () => {
+    it('drops a saved codec the device has no encoder for, and picks one from the same probe', async () => {
         rows[SERIAL] = { video: videoRow('av1', 'c2.gone.av1.encoder') };
-        const params = await connectParams();
-        expect(params['videoCodec']).toBeUndefined();
-        expect(params['encoderName']).toBeUndefined();
+        expect(await connectFromCard()).toMatchObject({ videoCodec: 'h265', encoderName: HEVC });
+        expect(probeMock).toHaveBeenCalledOnce();
     });
 
     it('keeps a saved blank encoder blank', async () => {
-        rows[SERIAL] = { video: videoRow('h264', undefined) };
-        const params = await connectParams();
-        expect(params['videoCodec']).toBe('h264');
-        expect(params['encoderName']).toBeUndefined();
+        rows[SERIAL] = { video: videoRow('vp8', undefined) };
+        expect(await connectFromCard()).toMatchObject({ videoCodec: 'vp8', encoderName: null });
     });
 
     it('sends the saved codec with no encoder name when the probe fails', async () => {
         probeMock.mockRejectedValue(new Error('down'));
-        rows[SERIAL] = { video: videoRow('h264', AVC) };
-        const params = await connectParams();
-        expect(params['videoCodec']).toBe('h264');
-        expect(params['encoderName']).toBeUndefined();
+        rows[SERIAL] = { video: videoRow('vp8', VP8) };
+        expect(await connectFromCard()).toMatchObject({ videoCodec: 'vp8', encoderName: null });
+        expect(probeMock).toHaveBeenCalledOnce();
     });
 
-    it('leaves the choice, and the one probe it needs, to the stream when nothing is saved', async () => {
-        const params = await connectParams();
-        expect(params['videoCodec']).toBeUndefined();
-        expect(params['encoderName']).toBeUndefined();
+    it('falls back to h264 with no encoder name for a saved codec this browser cannot decode', async () => {
+        undecodable.add('vp8');
+        rows[SERIAL] = { video: videoRow('vp8', VP8) };
+        expect(await connectFromCard()).toMatchObject({ videoCodec: 'h264', encoderName: null });
+    });
+
+    it('picks by itself, after one probe, when nothing is saved', async () => {
+        expect(await connectFromCard()).toMatchObject({ videoCodec: 'h265', encoderName: HEVC });
+        expect(probeMock).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+        ['a saved codec', { video: videoRow('vp8', VP8) }],
+        ['nothing saved', {}],
+    ])('opens the stream window before the probe answers, with %s', async (_what, row) => {
+        rows[SERIAL] = row;
+        const answer = holdProbe();
+        await pressConnect();
+        expect(document.querySelector('dialog.connect-modal')).not.toBeNull();
+        await waitFor(() => expect(probeMock).toHaveBeenCalledOnce());
+        expect(sockets).toHaveLength(0);
+
+        answer(PROBE);
+        await waitFor(() => expect(sockets).toHaveLength(1));
+    });
+
+    it.each([
+        ['a saved codec', { video: videoRow('vp8', VP8) }],
+        ['nothing saved', {}],
+    ])('starts no stream when the window is closed while the probe is out, with %s', async (_what, row) => {
+        rows[SERIAL] = row;
+        const started = vi.spyOn(StreamClientScrcpy.prototype, 'startStream');
+        const answer = holdProbe();
+        await pressConnect();
+        await waitFor(() => expect(probeMock).toHaveBeenCalledOnce());
+
+        Array.from(document.querySelectorAll<HTMLElement>('dialog.connect-modal .modal-close')).at(-1)!.click();
+        answer(PROBE);
+        // Everything startStream was going to do after the probe has now run.
+        await started.mock.results[0]!.value;
+        expect(sockets).toHaveLength(0);
+    });
+});
+
+describe('a caller that names the codec', () => {
+    it('config stream connect sends the dialog choice and does not probe again', async () => {
+        rows[SERIAL] = { video: videoRow('h264', AVC) };
+        await openDialog();
+        choose('videoCodec', 'vp8');
+        document.querySelector<HTMLButtonElement>('.modal-footer .connect-btn')!.click();
+        await waitFor(() => expect(sockets).toHaveLength(1));
+        expect(asked(sockets[0]!)).toMatchObject({ videoCodec: 'vp8', encoderName: VP8 });
+        // The dialog's own probe is the only one.
+        expect(probeMock).toHaveBeenCalledOnce();
+    });
+
+    it('startStream never probes, and does not look at what was saved', async () => {
+        rows[SERIAL] = { video: videoRow('h264', AVC) };
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        startStream(container, UDID, { codec: 'vp8', encoder: 'OMX.my.vp8.encoder' });
+        await waitFor(() => expect(sockets).toHaveLength(1));
+        expect(asked(sockets[0]!)).toMatchObject({ videoCodec: 'vp8', encoderName: 'OMX.my.vp8.encoder' });
         expect(probeMock).not.toHaveBeenCalled();
     });
 
-    it('opens one stream for a second click while the probe is still out', async () => {
-        let answer: (result: ProbeResult) => void = () => {};
-        probeMock.mockReturnValue(
-            new Promise<ProbeResult>((resolve) => {
-                answer = resolve;
-            }),
-        );
-        rows[SERIAL] = { video: videoRow('h264', AVC) };
-        const first = pressConnect();
-        await waitFor(() => expect(probeMock).toHaveBeenCalledOnce());
-        const second = pressConnect();
-        await second;
-        answer(PROBE);
-        await first;
-        expect(connectModals).toHaveLength(1);
-
-        // The button works again once that stream has opened.
-        probeMock.mockResolvedValue(PROBE);
-        await pressConnect();
-        expect(connectModals).toHaveLength(2);
+    it('startStream without a codec still picks by itself, whatever was saved', async () => {
+        rows[SERIAL] = { video: videoRow('vp8', VP8) };
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        startStream(container, UDID);
+        await waitFor(() => expect(sockets).toHaveLength(1));
+        expect(asked(sockets[0]!)).toMatchObject({ videoCodec: 'h265', encoderName: HEVC });
+        expect(probeMock).toHaveBeenCalledOnce();
     });
 });

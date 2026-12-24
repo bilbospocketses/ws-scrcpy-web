@@ -32,7 +32,13 @@ import { UhidManager } from '../UhidManager';
 import { UhidMouseHandler } from '../UhidMouseHandler';
 import { ClipboardCopyPrompt } from './ClipboardCopyPrompt';
 import { ConfigureScrcpy } from './ConfigureScrcpy';
-import { chooseCodec, chooseCodecWithoutProbe } from './codecSelection';
+import {
+    type CodecChoice,
+    chooseCodec,
+    chooseCodecWithoutProbe,
+    resolveSavedChoice,
+    type SavedVideo,
+} from './codecSelection';
 import { DeviceTracker } from './DeviceTracker';
 import { RollingWindow } from './RollingWindow';
 
@@ -104,10 +110,18 @@ async function browserSupportsCodec(codec: string): Promise<boolean> {
     return (await probeDecodeSupport(codec)) ?? false;
 }
 
+/** A choice made for the user, by a caller or a saved setting, or h264 when this browser cannot decode it. */
+async function decodableOrH264(choice: CodecChoice): Promise<CodecChoice> {
+    if (await browserSupportsCodec(choice.videoCodec)) return choice;
+    console.warn(TAG, `Requested codec "${choice.videoCodec}" is not supported by this browser, falling back to h264`);
+    return { videoCodec: 'h264' };
+}
+
 async function detectBestCodecAndEncoder(
     udid: string,
     params: { hostname?: string | undefined; port?: number | undefined; secure?: boolean | undefined },
-): Promise<{ videoCodec: string; encoderName?: string | undefined }> {
+    savedVideo: SavedVideo | undefined,
+): Promise<CodecChoice> {
     // 1. Probe the device for available encoders
     let videoEncoders: string[] = [];
     try {
@@ -120,11 +134,21 @@ async function detectBestCodecAndEncoder(
         videoEncoders = probe.videoEncoders;
         console.log(TAG, `Probe returned encoders: ${videoEncoders.join(', ')}`);
     } catch (err) {
-        console.warn(TAG, 'Device probe failed, falling back to browser-only detection:', (err as Error).message);
+        const message = (err as Error).message;
+        const saved = resolveSavedChoice(savedVideo, undefined);
+        if (saved) {
+            console.warn(TAG, 'Device probe failed, using the saved codec without an encoder name:', message);
+            return decodableOrH264(saved);
+        }
+        console.warn(TAG, 'Device probe failed, falling back to browser-only detection:', message);
         return chooseCodecWithoutProbe(browserSupportsCodec, (message) => console.log(TAG, message));
     }
 
-    // 2. Walk the preference order for a codec the device can encode and the
+    // 2. What is saved for the device comes first, as far as the device still has it.
+    const saved = resolveSavedChoice(savedVideo, videoEncoders);
+    if (saved) return decodableOrH264(saved);
+
+    // 3. Walk the preference order for a codec the device can encode and the
     //    browser can decode, and pick the best encoder for it.
     return chooseCodec(videoEncoders, browserSupportsCodec, (message) => console.log(TAG, message));
 }
@@ -528,22 +552,23 @@ export class StreamClientScrcpy
 
         if (this.params.videoCodec) {
             // Caller supplied a codec — verify the browser can actually decode it
-            if (!(await browserSupportsCodec(this.params.videoCodec))) {
-                console.warn(
-                    TAG,
-                    `Requested codec "${this.params.videoCodec}" is not supported by this browser, falling back to h264`,
-                );
-                this.params.videoCodec = 'h264';
-                this.params.encoderName = undefined;
-            }
+            const { videoCodec, encoderName } = this.params;
+            const choice = await decodableOrH264({ videoCodec, encoderName });
+            this.params.videoCodec = choice.videoCodec;
+            this.params.encoderName = choice.encoderName;
         } else {
-            // Auto-detect best codec + encoder (direct link without ConfigureScrcpy)
+            // The saved codec + encoder (the card's connect button), or the
+            // best ones for this device and browser
             try {
-                const detected = await detectBestCodecAndEncoder(udid, {
-                    hostname: this.params.hostname,
-                    port: this.params.port,
-                    secure: this.params.secure,
-                });
+                const detected = await detectBestCodecAndEncoder(
+                    udid,
+                    {
+                        hostname: this.params.hostname,
+                        port: this.params.port,
+                        secure: this.params.secure,
+                    },
+                    this.params.savedVideo,
+                );
                 this.params.videoCodec = detected.videoCodec;
                 if (detected.encoderName) {
                     this.params.encoderName = detected.encoderName;
@@ -554,6 +579,10 @@ export class StreamClientScrcpy
                 throw e;
             }
         }
+
+        // The window can be closed while the probe is out. There was no socket
+        // to close then, so opening one now would leave a stream nobody sees.
+        if (this.isStopping) return;
 
         // Connect via ScrcpyDemuxer
         const streamUrl = this.buildStreamUrl();
