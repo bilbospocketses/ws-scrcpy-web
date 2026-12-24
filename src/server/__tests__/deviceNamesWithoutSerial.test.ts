@@ -14,6 +14,12 @@ const { resolveMac, dnsLookup } = vi.hoisted(() => ({
 }));
 vi.mock('../network/MacResolver', () => ({ resolveMac }));
 vi.mock('dns/promises', () => ({ lookup: dnsLookup }));
+/** Who the requests come from; unset, the real resolver answers (the implicit admin). */
+const currentUser = vi.hoisted(() => ({ id: undefined as number | undefined }));
+vi.mock('../auth/currentUser', async (original) => {
+    const real = await original<typeof import('../auth/currentUser')>();
+    return { ...real, resolveUserId: (req: never) => currentUser.id ?? real.resolveUserId(req) };
+});
 
 import { waitFor } from '../../testSupport/waitFor';
 import { AdbClient } from '../AdbClient';
@@ -87,6 +93,7 @@ afterEach(() => {
     dnsLookup.mockReset();
     live.clear();
     serials.clear();
+    currentUser.id = undefined;
     _resetPendingLabelsForTest();
     Config._resetForTest();
     for (const [k, v] of [
@@ -349,6 +356,222 @@ describe('an mDNS-advertised serial is only a hint; what the device reports wins
 
         expect(await labels()).toEqual({ [SERIAL]: 'typed' });
         expect(rescan(A)).toBe('typed');
+    });
+});
+
+describe('a name under an advertised serial is taken back unless the device confirms it', () => {
+    // OTHER is another device, with a name of its own, that a hit at A wrongly
+    // advertises. Each way the wait can end must leave it that name.
+    const OTHER = 'OTHER0SERIAL';
+    const nameOf = (serial: string, user = IMPLICIT_ADMIN_ID) => Config.getInstance().db.devices.getLabel(user, serial);
+
+    function setupOther(where: 'host' | 'container' = 'container'): void {
+        setup(where);
+        Config.getInstance().db.devices.setLabel(IMPLICIT_ADMIN_ID, OTHER, 'other');
+    }
+
+    async function connectFails(body: { address: string; serial?: string; label?: string }): Promise<void> {
+        const spy = vi.spyOn(AdbClient.prototype, 'connect').mockResolvedValueOnce('failed to connect');
+        expect(await connect(body)).toBe(500);
+        expect(spy).toHaveBeenCalled();
+    }
+
+    /** Connect from the wrong hit; the device at A has not answered. */
+    async function waiting(label = 'one'): Promise<void> {
+        await connect({ address: A, serial: OTHER, label });
+        expect(nameOf(OTHER)).toBe(label);
+    }
+
+    const endings: Record<string, () => Promise<unknown>> = {
+        'the device answers with another serial': () => sight(A, SERIAL),
+        'the device answers without one': () => sight(A, ''),
+        'a second connect, added by hand': () => connect({ address: A, label: 'two' }),
+        'a second connect, from another hit': () => connect({ address: A, serial: 'THIRD0SERIAL', label: 'two' }),
+        'the user disconnects it': async () => {
+            vi.spyOn(AdbClient.prototype, 'disconnect').mockResolvedValue(`disconnected ${A}`);
+            const r = makeReqRes('POST', '/api/devices/disconnect', { address: A });
+            await new DeviceDiscoveryApi().handle(r.req, r.res);
+            expect(r.getStatus()).toBe(200);
+        },
+        'adb loses it': async () => {
+            live.set(A, new Device(A, 'unauthorized'));
+            lose(A);
+        },
+        'ten minutes pass': async () => {
+            vi.useFakeTimers({ toFake: ['Date'] });
+            vi.setSystemTime(Date.now() + 11 * 60 * 1000);
+            await connect({ address: B, label: 'unrelated' });
+        },
+    };
+    afterEach(() => {
+        vi.useRealTimers();
+    });
+
+    for (const [how, end] of Object.entries(endings)) {
+        it(`${how}`, async () => {
+            setupOther();
+            await waiting();
+            await end();
+            expect(nameOf(OTHER)).toBe('other');
+        });
+
+        it(`${how}, after two connects from the same hit`, async () => {
+            setupOther();
+            await waiting('one');
+            await waiting('two');
+            await end();
+            expect(nameOf(OTHER)).toBe('other');
+        });
+
+        it(`${how}, after a connect that failed`, async () => {
+            setupOther();
+            await connectFails({ address: A, serial: OTHER, label: 'one' });
+            expect(nameOf(OTHER)).toBe('one');
+            await end();
+            expect(nameOf(OTHER)).toBe('other');
+        });
+
+        for (const renamed of ['renamed', 'one']) {
+            it(`${how}: a rename in the meantime stays (${renamed})`, async () => {
+                setupOther();
+                await waiting('one');
+                expect((await put(OTHER, renamed)).getStatus()).toBe(200);
+                await end();
+                expect(nameOf(OTHER)).toBe(renamed);
+            });
+        }
+
+        it(`${how}: a name cleared in the meantime stays cleared`, async () => {
+            setupOther();
+            await waiting();
+            await put(OTHER, '');
+            await end();
+            expect(nameOf(OTHER)).toBeUndefined();
+        });
+    }
+
+    it('the tracker reads the device while a second connect from the same hit is still looking up its MAC', async () => {
+        setupOther('host');
+        await waiting('one');
+        let release: () => void = () => undefined;
+        const gate = new Promise<void>((r) => (release = r));
+        resolveMac.mockImplementation(async () => {
+            await gate;
+            return MAC;
+        });
+
+        const second = connect({ address: A, serial: OTHER, label: 'two' });
+        await waitFor(() => expect(nameOf(OTHER)).toBe('two'));
+        await sight(A, SERIAL);
+        release();
+        await second;
+
+        expect(await labels()).toEqual({ [OTHER]: 'other', [SERIAL]: 'two', [MAC]: 'two' });
+    });
+
+    it('a rename made while the connect is still looking up the MAC stays', async () => {
+        setup('host');
+        await sight(SERIAL, SERIAL);
+        let release: () => void = () => undefined;
+        const gate = new Promise<void>((r) => (release = r));
+        resolveMac.mockImplementation(async () => {
+            await gate;
+            return MAC;
+        });
+
+        const connecting = connect({ address: A, serial: SERIAL, label: 'typed' });
+        await waitFor(() => expect(nameOf(SERIAL)).toBe('typed'));
+        await sight(A, SERIAL);
+        await put(SERIAL, 'renamed');
+        release();
+        await connecting;
+
+        expect(nameOf(SERIAL)).toBe('renamed');
+        expect(nameOf(MAC)).toBe('renamed');
+    });
+
+    it('adb losing the old connection while the new one is made does not lose the name', async () => {
+        setup();
+        serials.set(A, SERIAL);
+        live.set(A, new Device(A, 'offline'));
+        vi.spyOn(AdbClient.prototype, 'connect').mockImplementationOnce(async () => {
+            lose(A);
+            return `connected to ${A}`;
+        });
+
+        await connect({ address: A, serial: SERIAL, label: 'typed' });
+        await sight(A, SERIAL);
+
+        expect(nameOf(SERIAL)).toBe('typed');
+    });
+
+    for (const [first, last] of [
+        [A, B],
+        [B, A],
+    ] as const) {
+        it(`one hit's serial advertised at two addresses, ${first} answering first`, async () => {
+            setupOther();
+            await connect({ address: A, serial: OTHER, label: 'one' });
+            await connect({ address: B, serial: OTHER, label: 'two' });
+
+            await sight(first, first === A ? SERIAL : 'THIRD0SERIAL');
+            expect(nameOf(OTHER)).toBe(last === B ? 'two' : 'one');
+            await sight(last, last === A ? SERIAL : 'THIRD0SERIAL');
+
+            expect(await labels()).toEqual({ [OTHER]: 'other', [SERIAL]: 'one', THIRD0SERIAL: 'two' });
+        });
+    }
+
+    it('each user gets their own name back', async () => {
+        setupOther();
+        const db = Config.getInstance().db;
+        const second = db.users.create({ username: 'second', role: 'user', passwordHash: null }).id;
+        db.devices.setLabel(second, OTHER, 'theirs');
+        await waiting('one');
+        currentUser.id = second;
+        await connect({ address: A, serial: OTHER, label: 'first try' });
+        await connect({ address: A, serial: 'THIRD0SERIAL', label: 'two' });
+        expect(nameOf('THIRD0SERIAL', second)).toBe('two');
+
+        await sight(A, SERIAL);
+
+        expect(nameOf(OTHER)).toBe('other');
+        expect(nameOf(OTHER, second)).toBe('theirs');
+        expect(nameOf(SERIAL)).toBe('one');
+        expect(nameOf(SERIAL, second)).toBe('two');
+    });
+
+    it('a name from a connect that failed is not given to another device that answers there', async () => {
+        setupOther();
+        Config.getInstance().db.devices.setLabel(IMPLICIT_ADMIN_ID, SERIAL, 'phone');
+        await connectFails({ address: A, serial: OTHER, label: 'one' });
+
+        await sight(A, SERIAL);
+
+        expect(await labels()).toEqual({ [OTHER]: 'other', [SERIAL]: 'phone' });
+    });
+
+    it('a device that confirms its serial keeps the name, also after more than ten minutes', async () => {
+        setup();
+        await connect({ address: A, serial: SERIAL, label: 'typed' });
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(Date.now() + 11 * 60 * 1000);
+
+        await sight(A, SERIAL);
+
+        expect(await labels()).toEqual({ [SERIAL]: 'typed' });
+    });
+
+    it('a name cleared before the first read is not left under the MAC (host)', async () => {
+        setup('host');
+        await sight(SERIAL, SERIAL);
+        await connect({ address: A, serial: SERIAL, label: 'typed' });
+        await put(SERIAL, '');
+
+        await sight(A, SERIAL);
+
+        expect(await labels()).toEqual({});
+        expect(rescan(B, MAC)).toBe('');
     });
 });
 
@@ -615,5 +838,70 @@ describe('a rescan offers the name the card has', () => {
         await new DeviceDiscoveryApi().handle(r.req, r.res);
 
         expect((r.getJson() as { label: string }[]).map((h) => h.label)).toEqual(['', 'two']);
+    });
+
+    describe('POST /api/devices/scan', () => {
+        async function scan(serial: string): Promise<Record<string, unknown>[]> {
+            vi.spyOn(AdbClient.prototype, 'devices').mockResolvedValue([]);
+            vi.spyOn(AdbClient.prototype, 'mdnsServices').mockResolvedValue([
+                { name: `adb-${serial}`, service: '_adb._tcp', address: '10.0.0.5', port: 5555 },
+            ] as Awaited<ReturnType<AdbClient['mdnsServices']>>);
+            const r = makeReqRes('POST', '/api/devices/scan');
+            await new DeviceDiscoveryApi().handle(r.req, r.res);
+            expect(r.getStatus()).toBe(200);
+            return r.getJson() as Record<string, unknown>[];
+        }
+        const rows = () =>
+            Config.getInstance()
+                .db.devices.listDevices()
+                .map((d) => d.serial);
+
+        for (const hint of [...ADVERTISED, PLACEHOLDER, 'EMULATOR37X1X11X0']) {
+            it(`names a serial-less device, records no made-up serial and leaves its address alone (${hint})`, async () => {
+                setup();
+                await sight(A, '');
+                await put(A, 'container');
+                lose(A);
+
+                for (let i = 0; i < 2; i++) {
+                    expect(await scan(hint)).toEqual([
+                        {
+                            name: `adb-${hint}`,
+                            service: '_adb._tcp',
+                            address: '10.0.0.5',
+                            port: 5555,
+                            serial: hint,
+                            label: 'container',
+                            model: 'redroid12',
+                        },
+                    ]);
+                }
+
+                expect(rows()).toEqual([`transport:${A}`]);
+                expect(rescan(A, null, hint)).toBe('container');
+            });
+        }
+
+        it('a serial on record that is advertised there does not hide the serial-less device', async () => {
+            setup();
+            await sight(SERIAL, SERIAL);
+            await sight(A, '');
+            await put(A, 'container');
+            lose(A);
+
+            await scan(SERIAL);
+
+            expect(rescan(A)).toBe('container');
+        });
+
+        it('still records where a known device is, with its name and model', async () => {
+            setup();
+            await sight(SERIAL, SERIAL);
+            await put(SERIAL, 'phone');
+
+            expect(await scan(SERIAL)).toMatchObject([{ serial: SERIAL, label: 'phone', model: 'redroid12' }]);
+
+            expect(Config.getInstance().db.devices.getDevice(SERIAL)?.address).toBe(A);
+        });
     });
 });

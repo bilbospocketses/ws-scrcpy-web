@@ -34,6 +34,11 @@ export function transportRowKey(udid: string): string {
     return `${TRANSPORT_ROW}${udid}`;
 }
 
+/** Whether a `devices` key is one of those. */
+export function isTransportRow(key: string | undefined): boolean {
+    return key?.startsWith(TRANSPORT_ROW) ?? false;
+}
+
 /**
  * The set of addresses a scan should treat as already connected.
  *
@@ -98,7 +103,7 @@ export function resolveHitIdentity(input: HitIdentityInput): { label: string; mo
     const hitIsAddress = isProbeAddressSerial(input.hitSerial, input.address);
 
     const hitSerial = !hitIsAddress && isUniqueSerial(input.hitSerial) ? input.hitSerial : undefined;
-    const byTransport = observed?.serial.startsWith(TRANSPORT_ROW) ?? false;
+    const byTransport = isTransportRow(observed?.serial);
     const observedSerial = byTransport ? observed?.serial.slice(TRANSPORT_ROW.length) : observed?.serial;
     const observedKey = byTransport || isUniqueSerial(observedSerial) ? observedSerial : undefined;
 

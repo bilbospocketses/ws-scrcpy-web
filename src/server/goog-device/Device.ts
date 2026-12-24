@@ -109,7 +109,13 @@ export class Device extends TypedEmitter<DeviceEvents> {
             this.settleSightingWaiters(false);
             // The transport is gone: a name still waiting on it must not land
             // on whatever device answers at this address next.
-            if (state === DeviceState.DISCONNECTED) forgetPendingLabels(this.udid);
+            if (state === DeviceState.DISCONNECTED) {
+                try {
+                    forgetPendingLabels(Config.getInstance().db, this.udid);
+                } catch {
+                    /* best-effort: it may write names; never break device tracking */
+                }
+            }
         }
         this.descriptor.state = state;
         this.emitUpdate();

@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'http';
-import { deviceKey, isUniqueSerial } from '../../common/deviceSerial';
+import { isUniqueSerial } from '../../common/deviceSerial';
 import { AdbClient, parseSerialFromMdnsName } from '../AdbClient';
 import { resolveUserId } from '../auth/currentUser';
 import { Config } from '../Config';
@@ -10,18 +10,24 @@ import { Logger } from '../Logger';
 import { lookupIpv4 } from '../network/lookupIpv4';
 import { resolveMac } from '../network/MacResolver';
 import { detectSubnet } from '../network/SubnetDetector';
-import { hostOf, isProbeAddressSerial, scanAddressFor } from '../network/scanIdentity';
+import {
+    hostOf,
+    isProbeAddressSerial,
+    isTransportRow,
+    resolveHitIdentity,
+    scanAddressFor,
+} from '../network/scanIdentity';
 import { assertDeletablePaths, isConnectAddress, shArg } from '../security/deviceInput';
 import { inContainer } from './containerGuard';
 import { deviceKeyFor, SERIAL_RETRY_AFTER_S, SERIAL_WAIT_MS } from './deviceKeyFor';
 import { upsertObservedDevices } from './deviceObserved';
 import {
     applyPendingLabels,
+    fileName,
     forgetPendingLabels,
-    rememberPendingLabel,
+    holdName,
     serialReadOn,
     transportKey,
-    withdrawAdvertisedName,
 } from './pendingLabels';
 import { BodyTooLargeError, InvalidJsonError, readJsonBodyStrict, sendInternalError } from './utils';
 
@@ -80,24 +86,37 @@ export class DeviceDiscoveryApi {
                     })
                     .map((d) => {
                         const serial = parseSerialFromMdnsName(d.name, d.service);
-                        // Enrich with the remembered model from a prior observation
-                        // (read before the sighting upsert below).
-                        const observed = db.devices.getDevice(serial);
-                        return {
-                            ...d,
-                            serial,
-                            label: db.devices.getLabel(userId, deviceKey(serial, `${d.address}:${d.port}`)) || '',
-                            model: observed?.model ?? null,
-                        };
+                        // The name and remembered model, resolved as `/ws-scan`
+                        // does for an mDNS hit (read before the sighting upsert
+                        // below). A model on record for the serial comes first.
+                        const { label, model } = resolveHitIdentity({
+                            address: `${d.address}:${d.port}`,
+                            hitSerial: serial,
+                            mac: null,
+                            labelFor: (key) => db.devices.getLabel(userId, key),
+                            deviceByAddress: (address) => db.devices.findByAddress(address),
+                        });
+                        const onRecord = isUniqueSerial(serial) ? db.devices.getDevice(serial) : undefined;
+                        return { ...d, serial, label, model: onRecord?.model ?? model };
                     });
-                // Record this sighting in the shared observed table.
+                // Record where a device on record answers. Any other serial is
+                // only advertised: a device with none makes one up, and only a
+                // connect tells the two apart (issue 1003). Nor does an
+                // advertisement take the address from a device named by it.
                 upsertObservedDevices(
                     db,
-                    available.map((d) => ({
-                        serial: d.serial,
-                        address: `${d.address}:${d.port}`,
-                        lastSeenAt: Date.now(),
-                    })),
+                    available
+                        .map((d) => ({
+                            serial: d.serial,
+                            address: `${d.address}:${d.port}`,
+                            lastSeenAt: Date.now(),
+                        }))
+                        .filter(
+                            (d) =>
+                                isUniqueSerial(d.serial) &&
+                                db.devices.getDevice(d.serial) !== undefined &&
+                                !isTransportRow(db.devices.findByAddress(d.address)?.serial),
+                        ),
                 );
                 res.writeHead(200);
                 res.end(JSON.stringify(available));
@@ -161,16 +180,26 @@ export class DeviceDiscoveryApi {
                 // (row 19.5). An mDNS hit's is what the device advertised, and
                 // one many devices share is no serial here (issue 1003).
                 const advertised =
-                    serial && isUniqueSerial(serial) && !isProbeAddressSerial(serial, address)
-                        ? { serial, before: db.devices.getLabel(userId, serial) }
-                        : undefined;
-                // mDNS path: save the label under the advertised serial before
-                // connecting. It stays there if the device confirms the serial.
-                if (advertised && label) {
-                    db.devices.setLabel(userId, advertised.serial, label);
+                    serial && isUniqueSerial(serial) && !isProbeAddressSerial(serial, address) ? serial : undefined;
+                // mDNS path: the label shows under the advertised serial from
+                // before the connect, also if that fails, and is held until the
+                // device confirms the serial. `pendingLabels` takes it back if
+                // it does not.
+                const hold = (mac: string | null, scanAddress: string) =>
+                    holdName(db, address, userId, { label: label ?? '', mac, scanAddress, advertised });
+                let held = advertised && label ? hold(null, transportKey(address)) : undefined;
+                let result: string;
+                try {
+                    result = await this.adbClient.connect(address);
+                } catch (err) {
+                    if (held) held.failed = true;
+                    throw err;
                 }
-                const result = await this.adbClient.connect(address);
                 const success = result.includes('connected');
+                // The tracker may only now have noticed that an earlier
+                // connection here was gone, which is not this one.
+                if (held?.left === 'dropped') held = hold(null, transportKey(address));
+                if (held && !success) held.failed = true;
                 log.info(`connect ${address} → ${success ? 'OK' : 'FAIL'}: ${result.trim().replace(/\s+/g, ' ')}`);
                 if (success) {
                     // Persist the label under the device's real serial AND its MAC.
@@ -216,20 +245,26 @@ export class DeviceDiscoveryApi {
                         // lookups above were awaited. Asked after the last await,
                         // so its read cannot land between this check and the hold.
                         realSerial ??= serialReadOn(address);
+                        // The name was filed meanwhile, or a newer connect has its own.
+                        const settled = held?.left === 'answered' || held?.left === 'replaced';
+                        if (held && !held.left) Object.assign(held, { mac, scanAddress });
+                        else if (!settled && (advertised || (label && !realSerial))) hold(mac, scanAddress);
                         if (realSerial) {
                             // A name held from an earlier connect first, so one typed now wins.
                             applyPendingLabels(db, address, realSerial);
-                            if (label && advertised && advertised.serial !== realSerial) {
-                                withdrawAdvertisedName(db, userId, label, advertised);
-                            }
-                            if (label) db.devices.setLabel(userId, realSerial, label);
+                            if (label && !advertised) fileName(db, userId, realSerial, label);
                             db.devices.claimAddress(realSerial, scanAddress, Date.now());
                             if (mac) db.devices.recordMac(realSerial, mac);
-                        } else if (label || advertised) {
-                            rememberPendingLabel(address, userId, { label: label ?? '', mac, scanAddress, advertised });
                         }
                         if (label && mac) {
-                            db.devices.setLabel(userId, mac, label);
+                            // The copy follows the serial's name, which may have
+                            // been changed on the card during the lookups.
+                            const name = realSerial
+                                ? db.devices.getLabel(userId, realSerial)
+                                : settled
+                                  ? undefined
+                                  : label;
+                            if (name) db.devices.setLabel(userId, mac, name);
                         }
                         // The tracker may have read it before the name was held.
                         const tracked = realSerial ? undefined : trackedDevice(transportKey(address));
@@ -262,7 +297,7 @@ export class DeviceDiscoveryApi {
                 }
                 const result = await this.adbClient.disconnect(address);
                 const outcome = classifyDisconnectResult(result);
-                if (outcome.success) forgetPendingLabels(address);
+                if (outcome.success) forgetPendingLabels(Config.getInstance().db, address);
                 res.writeHead(outcome.status);
                 res.end(JSON.stringify({ success: outcome.success, message: outcome.message }));
                 return true;
@@ -348,13 +383,7 @@ export class DeviceDiscoveryApi {
                 // serial: left alone, a rescan that reaches the device by MAC
                 // would bring a cleared or old name back (row 19.5 follow-up).
                 const mac = db.devices.getMac(deviceId);
-                for (const key of mac ? [deviceId, mac] : [deviceId]) {
-                    if (label) {
-                        db.devices.setLabel(userId, key, label);
-                    } else {
-                        db.devices.deleteLabel(userId, key);
-                    }
-                }
+                for (const key of mac ? [deviceId, mac] : [deviceId]) fileName(db, userId, key, label ?? '');
                 if (tracked?.isKeyedByTransport()) tracked.claimOwnTransport();
                 res.writeHead(200);
                 res.end(JSON.stringify({ success: true }));

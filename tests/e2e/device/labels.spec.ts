@@ -30,6 +30,7 @@ import {
     deviceNameKey,
     deviceRow,
     disconnectIfConnected,
+    isUniqueSerial,
     waitForDeviceRow,
 } from '../support/device';
 import { WAIT_MS } from '../support/timeouts';
@@ -58,7 +59,10 @@ import { WAIT_MS } from '../support/timeouts';
  * The server joins the two through the address it recorded for the device, so
  * 19.3 clears the names 19.2 left, then stores each user's label under both
  * keys — through the product's own per-user route — so the row's subject
- * (per-spectator resolution) is what is under test rather than the join.
+ * (per-spectator resolution) is what is under test rather than the join. A hit
+ * of the mDNS track carries the serial the device advertises instead; one that
+ * names no single device takes no label (the route answers 400), and the hit
+ * then resolves through the recorded address alone.
  */
 
 const OPEN_MODE_LABEL = 'e2e 19.1 open mode';
@@ -385,7 +389,7 @@ test.describe('per-user device labels with login enabled (smoke §19.2, §19.3)'
             await setLabel(userB.context.request, serial, '');
             // A probe scan first, for the hit's own identity. Which track claims
             // the emulator (mDNS or the TCP probe) decides what `serial` the hit
-            // carries, and the label lookup keys on exactly that — so it is read
+            // carries, and the label lookup starts from that — so it is read
             // from the wire rather than assumed.
             const probe = await runScan(userA.page, [scanSubnet]);
             const probeHit = hitFor(probe, scanAddress);
@@ -397,7 +401,7 @@ test.describe('per-user device labels with login enabled (smoke §19.2, §19.3)'
             expect(probeHit.label, 'nothing is stored under the hit key yet').toBe('');
             expect(probe.some((m) => m.type === 'scan.complete')).toBe(true);
 
-            for (const key of new Set([hitSerial, serial])) {
+            for (const key of new Set(isUniqueSerial(hitSerial) ? [hitSerial, serial] : [serial])) {
                 await setLabel(userA.context.request, key, A_LABEL);
                 await setLabel(userB.context.request, key, B_LABEL);
                 writtenKeys.add(key);
