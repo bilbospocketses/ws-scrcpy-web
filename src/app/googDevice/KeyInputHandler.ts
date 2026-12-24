@@ -8,6 +8,8 @@ export interface KeyEventListener {
 
 export class KeyInputHandler {
     private static readonly repeatCounter: Map<number, number> = new Map();
+    /** Keys the listeners were told are down and not yet up: `KeyboardEvent.code` to Android key code. */
+    private static readonly heldKeys: Map<string, number> = new Map();
     private static readonly listeners: Set<KeyEventListener> = new Set();
     private static handler = (event: Event): void => {
         const keyboardEvent = event as KeyboardEvent;
@@ -19,6 +21,7 @@ export class KeyInputHandler {
         let repeatCount = 0;
         if (keyboardEvent.type === 'keydown') {
             action = KeyEvent.ACTION_DOWN;
+            KeyInputHandler.heldKeys.set(keyboardEvent.code, keyCode);
             if (keyboardEvent.repeat) {
                 let count = KeyInputHandler.repeatCounter.get(keyCode);
                 if (typeof count !== 'number') {
@@ -32,6 +35,7 @@ export class KeyInputHandler {
         } else if (keyboardEvent.type === 'keyup') {
             action = KeyEvent.ACTION_UP;
             KeyInputHandler.repeatCounter.delete(keyCode);
+            KeyInputHandler.heldKeys.delete(keyboardEvent.code);
         } else {
             return;
         }
@@ -62,6 +66,27 @@ export class KeyInputHandler {
     private static detachListeners(): void {
         document.body.removeEventListener('keydown', this.handler);
         document.body.removeEventListener('keyup', this.handler);
+        // Their releases are no longer seen, so what is left here would be stale.
+        this.heldKeys.clear();
+        this.repeatCounter.clear();
+    }
+    /**
+     * Send the listeners the release of every key they were told is down, for
+     * when the page is about to take the keyboard and the real releases will not
+     * get here. Returns those keys by `KeyboardEvent.code`: the user may still
+     * be holding them.
+     */
+    public static releaseAll(): string[] {
+        const held = [...this.heldKeys];
+        this.heldKeys.clear();
+        this.repeatCounter.clear();
+        for (const [, keyCode] of held) {
+            const message = new KeyCodeControlMessage(KeyEvent.ACTION_UP, keyCode, 0, 0);
+            this.listeners.forEach((listener) => {
+                listener.onKeyEvent(message);
+            });
+        }
+        return held.map(([code]) => code);
     }
     public static addEventListener(listener: KeyEventListener): void {
         if (!this.listeners.size) {

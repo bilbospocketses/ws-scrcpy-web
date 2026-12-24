@@ -2,11 +2,11 @@
  * The most a frame's coded size may exceed its display size, in either
  * dimension, and still count as alignment padding (1080 becomes 1088).
  *
- * VP9 can go past this: decoded in software by Edge and Chrome 159 it came with
- * 64 to 88 extra pixels of width (1080 became 1152), and those above 64 are
- * drawn as a larger mismatch below.
+ * 128 comes from VP9, the widest padding measured: decoded by Edge and Chrome
+ * 159 on Linux, its frames carried 64 to 94 extra pixels of width (1080 became
+ * 1152). The H.265 mismatch seen in Edge, below, is far larger: 640 by 368.
  */
-export const MAX_ALIGNMENT_PADDING = 64;
+export const MAX_ALIGNMENT_PADDING = 128;
 
 function isAlignmentPadding(coded: number, display: number): boolean {
     const extra = coded - display;

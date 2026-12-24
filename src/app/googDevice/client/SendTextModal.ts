@@ -5,6 +5,11 @@ export interface SendTextModalOptions {
     /** Called at most once, with non-empty text. */
     onSend: (text: string) => void;
     onClose?: (() => void) | undefined;
+    /**
+     * Keys already down when the dialog opens, by `KeyboardEvent.code`. The
+     * device has been told they are up, so their real release must not reach it.
+     */
+    heldKeys?: readonly string[];
 }
 
 /** How many characters the warning names before it only counts the rest. */
@@ -23,11 +28,11 @@ export class SendTextModal extends Modal {
     private readonly textarea: HTMLTextAreaElement;
     private readonly warning: HTMLElement;
     private readonly onSend: (text: string) => void;
-    /** Keys pressed in this dialog and not yet released, by `KeyboardEvent.code`. */
+    /** Keys that are down and whose release is not the device's, by `KeyboardEvent.code`. */
     private readonly heldKeys = new Set<string>();
     private sent = false;
 
-    constructor({ onSend, onClose }: SendTextModalOptions) {
+    constructor({ onSend, onClose, heldKeys = [] }: SendTextModalOptions) {
         super({
             title: 'send text as key presses',
             onClose: () => onClose?.(),
@@ -36,6 +41,7 @@ export class SendTextModal extends Modal {
             themeToggle: !document.body.hasAttribute('data-embed-entry'),
         });
         this.onSend = onSend;
+        for (const code of heldKeys) this.heldKeys.add(code);
         this.dialog.classList.add('send-text-modal');
         this.textarea = this.bodyEl.querySelector('textarea') as HTMLTextAreaElement;
         this.warning = this.bodyEl.querySelector('.send-text-warning') as HTMLElement;

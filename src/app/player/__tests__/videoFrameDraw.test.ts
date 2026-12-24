@@ -52,14 +52,23 @@ describe('drawVideoFrame', () => {
         expect(ctx.drawImage.mock.calls).toEqual([[f, 0, 0, 1920, 1080]]);
     });
 
+    it('fills the canvas from a VP9 frame of a 1080x2400 phone, which decodes 1152 wide', () => {
+        const ctx = fakeContext();
+        const f = frame({ displayWidth: 1080, displayHeight: 2400, codedWidth: 1152, codedHeight: 2400 });
+
+        drawVideoFrame(ctx, f, 1080, 2400);
+
+        expect(ctx.drawImage.mock.calls).toEqual([[f, 0, 0, 1080, 2400]]);
+    });
+
     it.each([
-        ['the most padding there can be, in both', 64, 64, true],
-        ['one pixel more in width', 65, 0, false],
-        ['one pixel more in height', 0, 65, false],
+        ['the most padding there can be, in both', 128, 128, true],
+        ['one pixel more in width', 129, 0, false],
+        ['one pixel more in height', 0, 129, false],
         ['coded narrower than display', -1, 0, false],
         ['coded shorter than display', 0, -1, false],
     ])('draws the line at alignment padding: %s', (_name, extraWidth, extraHeight, isPadding) => {
-        expect(MAX_ALIGNMENT_PADDING).toBe(64);
+        expect(MAX_ALIGNMENT_PADDING).toBe(128);
         const ctx = fakeContext();
         const [codedWidth, codedHeight] = [1000 + extraWidth, 2000 + extraHeight];
         const f = frame({ displayWidth: 1000, displayHeight: 2000, codedWidth, codedHeight });

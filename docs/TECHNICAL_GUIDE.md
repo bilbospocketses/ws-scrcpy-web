@@ -340,7 +340,7 @@ protected drawDecoded = (): void => {
 };
 ```
 
-`drawVideoFrame()` (`videoFrameDraw.ts`) scales the frame to the canvas when its coded size equals its display size or exceeds it by at most 64 pixels in each dimension (`MAX_ALIGNMENT_PADDING`). A larger difference uses the coded rect as the source; see [Known Issues](#112-edge-h265-canvas-rendering).
+`drawVideoFrame()` (`videoFrameDraw.ts`) scales the frame to the canvas when its coded size equals its display size or exceeds it by at most 128 pixels in each dimension (`MAX_ALIGNMENT_PADDING`). A larger difference uses the coded rect as the source; see [Known Issues](#112-edge-h265-canvas-rendering).
 
 The frame queue is drained via `requestAnimationFrame`. When the queue is empty, the rAF loop stops and restarts when new frames arrive.
 
@@ -489,9 +489,9 @@ UHID (User-space HID) creates virtual USB devices on the Android device via scrc
 
 The toolbar's **send text as key presses** button calls `StreamClientScrcpy.openSendText()`, which opens `SendTextModal` and sends what the user pastes there.
 
-- **On the wire:** `splitForInjection()` (`injectText.ts`) cuts the text into pieces of at most 300 UTF-8 bytes, scrcpy's `INJECT_TEXT_MAX_LENGTH`, between whole characters. Each piece is one `TextControlMessage`, sent in order.
+- **On the wire:** `splitForInjection()` (`injectText.ts`) cuts the text into pieces of at most 300 UTF-8 bytes, scrcpy's `INJECT_TEXT_MAX_LENGTH`, between whole characters. Each piece is one `TextControlMessage`, sent in order, back to back. The server handles control messages one at a time, so a touch made after **send** waits behind all of the text.
 - **Characters that do not arrive:** the server looks each character up in Android's virtual key map and skips the ones with no key, without telling the client. `unsupportedCharacters()` predicts them: everything except printable ASCII, tab, newline, the accented letters scrcpy decomposes (`KeyComposition.java`) and `ç`, `Ç`, `ß`. The dialog names them and points at the clipboard button; sending is still allowed.
-- **Keys stay in the dialog:** `KeyInputHandler` listens on `document.body` and `UhidKeyboardHandler` on `document`, both in the bubble phase, so the dialog stops `keydown` and `keyup` at its own element. A key that closes the dialog on the way down (Enter, Escape) is released outside it, so its repeats and its release are swallowed until it comes up.
+- **Keys stay in the dialog:** `KeyInputHandler` listens on `document.body` and `UhidKeyboardHandler` on `document`, both in the bubble phase, so the dialog stops `keydown` and `keyup` at its own element. A key that closes the dialog on the way down (Enter, Escape) is released outside it, so its repeats and its release are swallowed until it comes up. A key already down when the dialog opens is the reverse case: `openSendText()` calls `releaseAll()` on both keyboard handlers, which sends the device its release at once, and hands the key to the dialog so that the real release is swallowed too.
 - **Lifetime:** the stream client closes the dialog in its stop function and in `onDisconnected()`, and does not open one while disconnected: `ScrcpyDemuxer.sendControl()` queues what it is given until the socket opens, which for a closed one is never. A refresh keeps the dialog open and sends on the new connection.
 
 ---
@@ -985,13 +985,13 @@ this.decoder.configure({ codec, codedWidth: codedW, codedHeight: codedH, ... });
 
 ```typescript
 if (isAlignmentPadding(codedWidth, displayWidth) && isAlignmentPadding(codedHeight, displayHeight)) {
-    ctx.drawImage(frame, 0, 0, canvasWidth, canvasHeight); // 0 to 64 extra pixels
+    ctx.drawImage(frame, 0, 0, canvasWidth, canvasHeight); // 0 to 128 extra pixels
 } else {
     ctx.drawImage(frame, 0, 0, codedWidth, codedHeight, 0, 0, canvasWidth, canvasHeight);
 }
 ```
 
-The large-difference branch is kept for lack of a check with a real H.265 stream in Edge, not because it is proven right. Scaling the frame to the canvas was once reverted as making Edge worse (cbab0381, 880f05cb), yet a constructed 1280x720 / 1920x1080 frame in Edge and Chrome 159 on Linux paints only part of the canvas with the coded rect. VP9 decoded in software by those two came with 64 to 88 extra pixels of width (1080 coded as 1152), so some VP9 sizes still take this branch and show a bare strip.
+The large-difference branch is kept for lack of a check with a real H.265 stream in Edge, not because it is proven right. Scaling the frame to the canvas was once reverted as making Edge worse (cbab0381, 880f05cb), yet a constructed 1280x720 / 1920x1080 frame in Edge and Chrome 159 on Linux paints only part of the canvas with the coded rect.
 
 ### 11.3 Touch Handler Destroyed During Stream Refresh (Race Condition)
 

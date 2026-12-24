@@ -68,7 +68,9 @@ import { KeyCodeControlMessage } from '../../../controlMessage/KeyCodeControlMes
 import { TextControlMessage } from '../../../controlMessage/TextControlMessage';
 import type { BasePlayer } from '../../../player/BasePlayer';
 import VideoSettings from '../../../VideoSettings';
+import KeyEvent from '../../android/KeyEvent';
 import { StreamClientScrcpy } from '../../client/StreamClientScrcpy';
+import { KeyToCodeMap } from '../../KeyToCodeMap';
 
 const TITLE = 'send text as key presses';
 
@@ -338,6 +340,89 @@ describe('keys pressed in the dialog never reach the phone', () => {
             key('keydown', focused(), 'Enter');
             key('keyup', focused(), 'Enter');
             expect(sent).toHaveLength(2);
+        });
+    });
+});
+
+describe('a key held down while the dialog opens is released on the phone', () => {
+    describe.each(['captured keyboard', 'UHID keyboard'])('%s', (mode) => {
+        async function start() {
+            const built = await build();
+            if (mode === 'UHID keyboard') built.client.toggleUhid(true);
+            built.sent.length = 0;
+            return built;
+        }
+
+        /** What the phone was sent, one entry per key event or keyboard report. */
+        function events(sent: ControlMessage[]): string[] {
+            return sent.map((message) => {
+                if (message instanceof KeyCodeControlMessage) {
+                    return `${message.action === KeyEvent.ACTION_UP ? 'up' : 'down'} ${message.keycode}`;
+                }
+                // type(1) + id(2) + size(2) + the 8-byte report: modifiers, reserved, up to six keys
+                return `report ${Array.from(message.toUint8Array().slice(5)).join(',')}`;
+            });
+        }
+
+        const released =
+            mode === 'UHID keyboard' ? ['report 0,0,0,0,0,0,0,0'] : [`up ${KeyToCodeMap.get('KeyA') as number}`];
+
+        it('once, when the key comes up in the dialog', async () => {
+            const { holder, sent } = await start();
+            key('keydown', document.body, 'KeyA');
+            expect(sent, 'control: the phone has the key down').toHaveLength(1);
+            sent.length = 0;
+
+            const { textarea } = openDialog(holder);
+            expect(events(sent)).toEqual(released);
+
+            key('keydown', textarea, 'KeyA', { repeat: true });
+            key('keyup', textarea, 'KeyA');
+            expect(events(sent)).toEqual(released);
+        });
+
+        it('once, when the key comes up after the dialog closed', async () => {
+            const { holder, sent } = await start();
+            key('keydown', document.body, 'KeyA');
+            sent.length = 0;
+
+            const { dialog } = openDialog(holder);
+            dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
+            expect(findDialog()).toBeNull();
+            key('keydown', focused(), 'KeyA', { repeat: true });
+            key('keyup', focused(), 'KeyA');
+            expect(events(sent)).toEqual(released);
+
+            // Control: the next press is the phone's again.
+            key('keydown', focused(), 'KeyA');
+            key('keyup', focused(), 'KeyA');
+            expect(sent).toHaveLength(3);
+        });
+
+        it('every one of them, modifiers too', async () => {
+            const { holder, sent } = await start();
+            for (const code of ['ShiftLeft', 'KeyA', 'KeyB']) key('keydown', document.body, code);
+            key('keyup', document.body, 'KeyB');
+            sent.length = 0;
+
+            openDialog(holder);
+
+            if (mode === 'UHID keyboard') {
+                expect(events(sent), 'one empty report releases them all').toEqual(released);
+            } else {
+                expect(events(sent).sort()).toEqual(
+                    ['ShiftLeft', 'KeyA'].map((code) => `up ${KeyToCodeMap.get(code) as number}`).sort(),
+                );
+            }
+        });
+
+        it('and nothing is sent when none is held', async () => {
+            const { holder, sent } = await start();
+            key('keydown', document.body, 'KeyA');
+            key('keyup', document.body, 'KeyA');
+            sent.length = 0;
+            openDialog(holder);
+            expect(sent).toEqual([]);
         });
     });
 });
