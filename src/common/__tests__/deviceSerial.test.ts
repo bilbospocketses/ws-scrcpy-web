@@ -9,6 +9,7 @@ describe('isUniqueSerial', () => {
         '   ',
         'unknown',
         'UNKNOWN',
+        'unidentified',
         '0123456789ABCDEF',
         '0123456789abcdef',
         'EMULATOR37X1X11X0',

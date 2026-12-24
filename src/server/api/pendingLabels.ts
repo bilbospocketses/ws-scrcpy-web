@@ -14,7 +14,13 @@ import type { Db } from '../db/Db';
  *
  * A device that turns out to have no serial that names it (`isUniqueSerial`) is
  * named under its transport instead (`filePendingUnderTransport`, issue 1003).
- * The entry stays, so that a serial which was only late still takes the name.
+ * If its properties came back empty, its serial may only be late: the entry then
+ * stays, and a serial read later takes the name.
+ *
+ * A serial from an mDNS scan hit is only what the device advertised: adbd
+ * advertises `unidentified` or a random id for a device with none. The name is
+ * shown under it at once, and held until the device itself has answered; if it
+ * reports anything else, the advertised serial gets its previous name back.
  *
  * Held in memory, never on disk. An entry lives until it is applied, the
  * transport disconnects, or `PENDING_LABEL_TTL_MS` passes, so it cannot later
@@ -23,8 +29,17 @@ import type { Db } from '../db/Db';
  */
 export const PENDING_LABEL_TTL_MS = 10 * 60 * 1000;
 
+/** A name already filed under an advertised serial the device has not confirmed. */
+export interface AdvertisedName {
+    serial: string;
+    /** The name it replaced there. */
+    before: string | undefined;
+}
+
 interface PendingLabel {
+    /** Empty for a connect with no name, which still has an address and MAC to record. */
     label: string;
+    advertised?: AdvertisedName | undefined;
     /** The MAC resolved at connect time, off a container. */
     mac: string | null;
     /** The address a scan hit carries for this device (`scanAddressFor`). */
@@ -57,7 +72,7 @@ export function transportKey(address: string): string {
 export function rememberPendingLabel(
     address: string,
     userId: number,
-    entry: { label: string; mac: string | null; scanAddress: string },
+    entry: { label: string; mac: string | null; scanAddress: string; advertised?: AdvertisedName | undefined },
     now: number = Date.now(),
 ): void {
     for (const [key, byUser] of pending) {
@@ -66,15 +81,32 @@ export function rememberPendingLabel(
     }
     const key = transportKey(address);
     const byUser = pending.get(key) ?? new Map<number, PendingLabel>();
-    byUser.set(userId, { ...entry, expiresAt: now + PENDING_LABEL_TTL_MS });
+    const held = byUser.get(userId);
+    // A connect with no name does not drop one still waiting.
+    if (held && !entry.label) return;
+    // A second name for the same advertised serial: what it had before is what
+    // it had before the first.
+    const advertised =
+        held?.advertised && held.advertised.serial === entry.advertised?.serial ? held.advertised : entry.advertised;
+    byUser.set(userId, { ...entry, advertised, expiresAt: now + PENDING_LABEL_TTL_MS });
     pending.set(key, byUser);
 }
 
+/** The device did not confirm the serial it advertised: give that one its previous name back. */
+export function withdrawAdvertisedName(db: Db, userId: number, label: string, advertised: AdvertisedName): void {
+    const { serial, before } = advertised;
+    if (!label || db.devices.getLabel(userId, serial) !== label) return;
+    if (before === undefined) db.devices.deleteLabel(userId, serial);
+    else db.devices.setLabel(userId, serial, before);
+}
+
 /**
- * File any name waiting on `address` under `serial`, now that it is known, and
- * record the address (and MAC) a rescan will reach the device by. An expired
- * entry is dropped without touching the store. A name already filed under the
- * transport moves to the serial as it is now, a rename or clear included.
+ * File any name waiting on `address` under `serial`, which the device itself
+ * reported, and record the address (and MAC) a rescan will reach the device by.
+ * A name the device already has stays: the one that waited was typed before
+ * anyone knew which device answers there. An expired entry is dropped without
+ * touching the store. A name already filed under the transport moves to the
+ * serial as it is now, a rename or clear included.
  */
 export function applyPendingLabels(db: Db, address: string, serial: string, now: number = Date.now()): void {
     const key = transportKey(address);
@@ -83,29 +115,49 @@ export function applyPendingLabels(db: Db, address: string, serial: string, now:
     if (!byUser) return;
     pending.delete(key);
     for (const [userId, e] of byUser) {
+        if (e.advertised && e.advertised.serial !== serial) withdrawAdvertisedName(db, userId, e.label, e.advertised);
         if (e.expiresAt <= now) continue;
-        const label = e.underTransport ? db.devices.getLabel(userId, key) : e.label;
-        if (e.underTransport) db.devices.deleteLabel(userId, key);
-        if (label) db.devices.setLabel(userId, serial, label);
+        if (db.devices.getLabel(userId, serial) === undefined) {
+            const label = e.underTransport ? db.devices.getLabel(userId, key) : e.label;
+            if (e.underTransport) db.devices.deleteLabel(userId, key);
+            if (label) db.devices.setLabel(userId, serial, label);
+        }
         db.devices.claimAddress(serial, e.scanAddress, now);
-        if (e.mac) db.devices.recordMac(serial, e.mac);
+        if (e.mac) {
+            db.devices.recordMac(serial, e.mac);
+            // Connect copied the typed name there; the copy follows the serial's.
+            const name = db.devices.getLabel(userId, serial);
+            if (name) db.devices.setLabel(userId, e.mac, name);
+        }
     }
 }
 
 /**
  * File any name waiting on `address` under the transport itself: the tracker
- * read the device there and it has no serial that names it (issue 1003). The
- * copy connect put under the MAC goes, since containers behind one host share
- * that MAC and a rename made by transport would not reach it.
+ * read the device there and it has no serial that names it (issue 1003), so a
+ * serial noted for the address no longer holds. The copy connect put under the
+ * MAC goes, since containers behind one host share that MAC and a rename made by
+ * transport would not reach it.
+ *
+ * `settled` says the device really answered. `ro.serialno` is set before adbd
+ * starts, so a device that answers without one never reports one later: the entry
+ * is done with, and another device that takes the address over does not get the
+ * name. After an empty answer the entry stays, in case the serial is only late.
  */
-export function filePendingUnderTransport(db: Db, address: string, now: number = Date.now()): void {
+export function filePendingUnderTransport(db: Db, address: string, settled: boolean, now: number = Date.now()): void {
     const key = transportKey(address);
+    serials.delete(key);
     for (const [userId, e] of pending.get(key) ?? []) {
+        if (e.advertised) withdrawAdvertisedName(db, userId, e.label, e.advertised);
+        e.advertised = undefined;
         if (e.underTransport || e.expiresAt <= now) continue;
-        db.devices.setLabel(userId, key, e.label);
-        if (e.mac && db.devices.getLabel(userId, e.mac) === e.label) db.devices.deleteLabel(userId, e.mac);
+        if (e.label) {
+            db.devices.setLabel(userId, key, e.label);
+            if (e.mac && db.devices.getLabel(userId, e.mac) === e.label) db.devices.deleteLabel(userId, e.mac);
+        }
         e.underTransport = true;
     }
+    if (settled) pending.delete(key);
 }
 
 /**

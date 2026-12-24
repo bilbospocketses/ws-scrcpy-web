@@ -16,7 +16,7 @@ import { Config } from '../Config';
 import { Logger } from '../Logger';
 import { lookupIpv4 } from '../network/lookupIpv4';
 import { resolveMac } from '../network/MacResolver';
-import { hostOf, scanAddressFor } from '../network/scanIdentity';
+import { hostOf, scanAddressFor, transportRowKey } from '../network/scanIdentity';
 import { shArg } from '../security/deviceInput';
 import { classifyDeviceKind } from './deviceKind';
 import { Properties } from './Properties';
@@ -92,6 +92,7 @@ export class Device extends TypedEmitter<DeviceEvents> {
     public setState(state: string): void {
         this.stateGeneration++;
         this.sighted = false;
+        this.descriptor['properties.read'] = false;
         if (state === 'device') {
             this.connected = true;
             this.properties = undefined;
@@ -401,10 +402,13 @@ export class Device extends TypedEmitter<DeviceEvents> {
                         this.backfillMac(serial);
                         this.claimTransportAddress(serial);
                     } else {
-                        filePendingUnderTransport(Config.getInstance().db, this.udid);
-                        this.claimOwnTransport();
+                        this.keyByTransport();
                     }
                     this.sighted = true;
+                    // The card shows a name kept under the transport only from
+                    // here on, so it is told even if nothing else changed.
+                    if (!this.descriptor['properties.read']) changed = true;
+                    this.descriptor['properties.read'] = true;
                     this.settleSightingWaiters(true);
                 } catch {
                     /* best-effort */
@@ -492,27 +496,39 @@ export class Device extends TypedEmitter<DeviceEvents> {
     }
 
     /**
+     * The device here has no serial that names it: file a name typed at connect
+     * under the transport (issue 1003). No model means the properties came back
+     * empty, so its serial may only be late.
+     */
+    public keyByTransport(): void {
+        const answered = Boolean(this.descriptor['ro.product.model']);
+        filePendingUnderTransport(Config.getInstance().db, this.udid, answered);
+        this.claimOwnTransport();
+    }
+
+    /**
      * Take the address of a device keyed by its transport (issue 1003) from
      * whichever device had it before, so a rescan does not offer that one's
      * name, and record it against the transport once that has a name, so the
-     * rescan offers this one. The row holds the model too: without one,
-     * `adoptTransportSettings` would hand the settings kept here to whichever
-     * device answers next. A transport nobody named writes no row. No model
-     * means the properties were not really read. Best-effort.
+     * rescan offers this one. The row has a key of its own (`transportRowKey`):
+     * one under the bare transport id is a pre-M11 row, whose settings the next
+     * device with a serial adopts (`adoptTransportSettings`). A transport nobody
+     * named writes no row. Best-effort.
      */
     public claimOwnTransport(): void {
         const model = this.descriptor['ro.product.model'];
         if (!/:\d+$/.test(this.udid) || !model) return;
         const db = Config.getInstance().db;
         const generation = this.stateGeneration;
+        const row = transportRowKey(this.udid);
         scanAddressFor(this.udid, lookupIpv4)
             .then((address) => {
                 if (generation !== this.stateGeneration) return;
-                db.devices.releaseAddress(address, this.udid);
+                db.devices.releaseAddress(address, row);
                 if (!db.devices.hasLabel(this.udid)) return;
                 const manufacturer = this.descriptor['ro.product.manufacturer'] || null;
-                db.devices.upsertDevice({ serial: this.udid, manufacturer, model });
-                db.devices.claimAddress(this.udid, address, Date.now());
+                db.devices.upsertDevice({ serial: row, manufacturer, model });
+                db.devices.claimAddress(row, address, Date.now());
             })
             .catch(() => {
                 /* best-effort */

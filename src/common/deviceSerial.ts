@@ -16,13 +16,15 @@
  * - `EMULATOR<version>`: the Android emulator's default serial, built from the
  *   emulator's own version (`EMULATOR37.1.11.0` in emulator 37.1.11's binary,
  *   `EMULATOR37X1X11X0` as the guest reports it), so every AVD started by one
- *   emulator version has the same one.
+ *   emulator version has the same one;
+ * - `unidentified`: what adbd advertises over mDNS for a device with no serial
+ *   (over TLS it is a random id, which only the device's own answer exposes).
  *
  * Shared by the server (tracker sighting, duplicate merge, names) and the
  * client (settings binding, names), so the two never disagree on what
  * identifies a device.
  */
-const PLACEHOLDER_SERIALS: ReadonlySet<string> = new Set(['', 'UNKNOWN', '0123456789ABCDEF']);
+const PLACEHOLDER_SERIALS: ReadonlySet<string> = new Set(['', 'UNKNOWN', 'UNIDENTIFIED', '0123456789ABCDEF']);
 
 const EMULATOR_SERIAL = /^EMULATOR\d+(?:[X.]\d+)+$/;
 

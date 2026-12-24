@@ -209,7 +209,11 @@ export class DeviceTracker extends BaseDeviceTracker<GoogDeviceDescriptor, never
         if (nameRow) {
             const nameCell = nameRow.querySelector('td:last-child') as HTMLTableCellElement;
             if (nameCell) {
-                DeviceTracker.buildLabelCell(nameCell, deviceKey(device['ro.serialno'], device.udid), labels);
+                const key = deviceKey(device['ro.serialno'], device.udid);
+                // Until the device is read, a name kept under its address may be
+                // the one of another device that had the address before.
+                const known = key !== device.udid || device['properties.read'] === true;
+                DeviceTracker.buildLabelCell(nameCell, key, known ? labels : {});
             }
         }
 
@@ -581,6 +585,8 @@ export class DeviceTracker extends BaseDeviceTracker<GoogDeviceDescriptor, never
                     (res) => res.ok,
                     () => false,
                 );
+                // Escape closed this editor meanwhile: a late answer changes nothing.
+                if (!cell.contains(input)) return;
                 if (!saved) {
                     // The editor stays open with the typed text, to try again.
                     setSaving(false);
@@ -601,7 +607,7 @@ export class DeviceTracker extends BaseDeviceTracker<GoogDeviceDescriptor, never
 
             input.addEventListener('keydown', (e) => {
                 if (e.key === 'Enter') save();
-                if (e.key === 'Escape' && !saving) renderDisplay(currentLabel);
+                if (e.key === 'Escape') renderDisplay(currentLabel);
             });
 
             input.focus();

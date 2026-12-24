@@ -23,6 +23,17 @@ import { isUniqueSerial } from '../../common/deviceSerial';
 /** The observed-device row for a probe address, if the app has ever seen it. */
 export type DeviceByAddress = (address: string) => { serial: string; model: string | null } | undefined;
 
+const TRANSPORT_ROW = 'transport:';
+
+/**
+ * The `devices` key of a device with no serial of its own (issue 1003), which is
+ * known only by its adb transport. Not the bare transport id: the device tracker
+ * folds a row under that, left from before M11, into the serial it reads there.
+ */
+export function transportRowKey(udid: string): string {
+    return `${TRANSPORT_ROW}${udid}`;
+}
+
 /**
  * The set of addresses a scan should treat as already connected.
  *
@@ -87,8 +98,9 @@ export function resolveHitIdentity(input: HitIdentityInput): { label: string; mo
     const hitIsAddress = isProbeAddressSerial(input.hitSerial, input.address);
 
     const hitSerial = !hitIsAddress && isUniqueSerial(input.hitSerial) ? input.hitSerial : undefined;
-    const observedKey = observed && isUniqueSerial(observed.serial) ? observed.serial : undefined;
-    const byTransport = observedKey !== undefined && splitHostPort(observedKey) !== null;
+    const byTransport = observed?.serial.startsWith(TRANSPORT_ROW) ?? false;
+    const observedSerial = byTransport ? observed?.serial.slice(TRANSPORT_ROW.length) : observed?.serial;
+    const observedKey = byTransport || isUniqueSerial(observedSerial) ? observedSerial : undefined;
 
     let label = input.explicitLabel;
     if (label === undefined && hitSerial) label = input.labelFor(hitSerial);

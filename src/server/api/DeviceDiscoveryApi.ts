@@ -17,11 +17,11 @@ import { deviceKeyFor, SERIAL_RETRY_AFTER_S, SERIAL_WAIT_MS } from './deviceKeyF
 import { upsertObservedDevices } from './deviceObserved';
 import {
     applyPendingLabels,
-    filePendingUnderTransport,
     forgetPendingLabels,
     rememberPendingLabel,
     serialReadOn,
     transportKey,
+    withdrawAdvertisedName,
 } from './pendingLabels';
 import { BodyTooLargeError, InvalidJsonError, readJsonBodyStrict, sendInternalError } from './utils';
 
@@ -158,13 +158,16 @@ export class DeviceDiscoveryApi {
                 // A subnet-scan (TCP-probe) hit posts its probe address as
                 // `serial`. That is not the device's identity: the card reads
                 // labels by `ro.serialno`, so it is looked up below instead
-                // (row 19.5). Only a real serial (an mDNS hit's) is trusted, and
+                // (row 19.5). An mDNS hit's is what the device advertised, and
                 // one many devices share is no serial here (issue 1003).
-                const knownSerial =
-                    serial && isUniqueSerial(serial) && !isProbeAddressSerial(serial, address) ? serial : undefined;
-                // mDNS path: serial is known upfront, save the label before connecting.
-                if (knownSerial && label) {
-                    db.devices.setLabel(userId, knownSerial, label);
+                const advertised =
+                    serial && isUniqueSerial(serial) && !isProbeAddressSerial(serial, address)
+                        ? { serial, before: db.devices.getLabel(userId, serial) }
+                        : undefined;
+                // mDNS path: save the label under the advertised serial before
+                // connecting. It stays there if the device confirms the serial.
+                if (advertised && label) {
+                    db.devices.setLabel(userId, advertised.serial, label);
                 }
                 const result = await this.adbClient.connect(address);
                 const success = result.includes('connected');
@@ -192,9 +195,13 @@ export class DeviceDiscoveryApi {
                     // it, rather than under the address, which would go stale.
                     // Once the tracker has read the device and it has no serial
                     // that names it, the transport is its key (issue 1003).
+                    //
+                    // An advertised serial is no answer from the device (adbd
+                    // makes one up when there is none), so it is neither noted
+                    // as read nor given the address; the tracker's read decides.
                     try {
-                        let realSerial = knownSerial;
-                        if (!realSerial) {
+                        let realSerial: string | undefined;
+                        if (!advertised) {
                             const lookedUp = (
                                 await this.adbClient.shell(address, 'getprop ro.serialno').catch(() => '')
                             ).trim();
@@ -203,7 +210,7 @@ export class DeviceDiscoveryApi {
                         const ip = hostOf(address);
                         // No MAC in a container: `ip neigh` is not in the image, and
                         // through docker's NAT it could not see a LAN device anyway.
-                        const mac = (label || realSerial) && !inContainer() ? await resolveMac(ip) : null;
+                        const mac = (label || realSerial || advertised) && !inContainer() ? await resolveMac(ip) : null;
                         const scanAddress = await scanAddressFor(address, lookupIpv4);
                         // The device tracker may have read the serial while the
                         // lookups above were awaited. Asked after the last await,
@@ -212,21 +219,21 @@ export class DeviceDiscoveryApi {
                         if (realSerial) {
                             // A name held from an earlier connect first, so one typed now wins.
                             applyPendingLabels(db, address, realSerial);
+                            if (label && advertised && advertised.serial !== realSerial) {
+                                withdrawAdvertisedName(db, userId, label, advertised);
+                            }
                             if (label) db.devices.setLabel(userId, realSerial, label);
                             db.devices.claimAddress(realSerial, scanAddress, Date.now());
                             if (mac) db.devices.recordMac(realSerial, mac);
-                        } else if (label) {
-                            rememberPendingLabel(address, userId, { label, mac, scanAddress });
+                        } else if (label || advertised) {
+                            rememberPendingLabel(address, userId, { label: label ?? '', mac, scanAddress, advertised });
                         }
                         if (label && mac) {
                             db.devices.setLabel(userId, mac, label);
                         }
+                        // The tracker may have read it before the name was held.
                         const tracked = realSerial ? undefined : trackedDevice(transportKey(address));
-                        if (label && tracked?.isKeyedByTransport()) {
-                            // The tracker read it before the name was held.
-                            filePendingUnderTransport(db, address);
-                            tracked.claimOwnTransport();
-                        }
+                        if (tracked?.isKeyedByTransport()) tracked.keyByTransport();
                     } catch {
                         // Serial or MAC lookup failed — partial persist is OK;
                         // user can edit label later from the card.
@@ -313,8 +320,15 @@ export class DeviceDiscoveryApi {
                 // The card sends the serial, or the adb transport when the device
                 // has no serial that names it or none was read yet. The last is
                 // settled first, as for stream settings: filed under the
-                // transport, the name would leave the card with the read.
-                const deviceId = await deviceKeyFor(serial, this.serialWaitMs);
+                // transport, the name would leave the card with the read. A
+                // serial the app has on record needs no read: a USB phone's is
+                // also its transport, and it can be renamed while offline.
+                const db = Config.getInstance().db;
+                const onRecord =
+                    isUniqueSerial(serial) &&
+                    !isProbeAddressSerial(serial, '') &&
+                    db.devices.getDevice(serial) !== undefined;
+                const deviceId = onRecord ? serial : await deviceKeyFor(serial, this.serialWaitMs);
                 if (deviceId === null) {
                     res.setHeader('Retry-After', String(SERIAL_RETRY_AFTER_S));
                     res.writeHead(503);
@@ -329,7 +343,6 @@ export class DeviceDiscoveryApi {
                     res.end(JSON.stringify({ error: 'serial does not name one device' }));
                     return true;
                 }
-                const db = Config.getInstance().db;
                 const userId = resolveUserId(req);
                 // The copy a connect filed under the device's MAC follows the
                 // serial: left alone, a rescan that reaches the device by MAC

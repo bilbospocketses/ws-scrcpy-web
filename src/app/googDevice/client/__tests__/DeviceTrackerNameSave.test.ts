@@ -57,6 +57,7 @@ const device = (udid: string, serial: string | undefined): GoogDeviceDescriptor 
         'ro.serialno': serial,
         'last.update.timestamp': 0,
         'screen.state': 'awake',
+        'properties.read': true,
     }) as unknown as GoogDeviceDescriptor;
 
 /** The list as a table refresh draws it: labels fetched once, then every row built. */
@@ -147,6 +148,38 @@ describe('a name that is not saved', () => {
 
         expect(shown(cell!)).toBe('old');
     });
+});
+
+it('a card whose device has not been read shows no name kept under its address', async () => {
+    stored[A] = 'container';
+    const unread = { ...device(A, ''), state: 'offline', 'properties.read': false } as GoogDeviceDescriptor;
+
+    const [cell] = await refresh([unread]);
+
+    expect(shown(cell!)).toBe('Unnamed Device');
+});
+
+it('escape closes the editor while a save is out, and the late answer changes nothing', async () => {
+    for (const late of [json(200, { success: true }), json(500, {})]) {
+        stored = { [A]: 'old' };
+        let release: (r: Response) => void = () => undefined;
+        const out = new Promise<Response>((r) => (release = r));
+        answer = () => out;
+        const [cell] = await refresh([device(A, '')]);
+        type(cell!, 'new');
+        press(cell!, 'Enter');
+
+        press(cell!, 'Escape');
+        expect(shown(cell!)).toBe('old');
+
+        button(cell!).click();
+        input(cell!)!.value = 'typing again';
+        release(late);
+        for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+
+        expect(input(cell!)!.value).toBe('typing again');
+        expect(error(cell!)).toBeUndefined();
+    }
 });
 
 it('enter plus a click sends one save', async () => {
