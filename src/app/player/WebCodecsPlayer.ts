@@ -526,9 +526,8 @@ export class WebCodecsPlayer extends BaseCanvasBasedPlayer {
                 const frame: VideoFrame = data.frame;
                 const cw = this.tag.width;
                 const ch = this.tag.height;
-                // The frame can be a few pixels smaller than the canvas
-                // (encoder alignment differs from scrcpy's metadata size), so
-                // always scale it to fill; see drawVideoFrame.
+                // The frame's size can differ from the canvas's, which follows
+                // scrcpy's metadata; drawVideoFrame decides how to scale it.
                 drawVideoFrame(this.context, frame, cw, ch);
                 frame.close();
             }

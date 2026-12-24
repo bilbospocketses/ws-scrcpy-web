@@ -335,15 +335,12 @@ The canvas is sized to the **display dimensions** (from scrcpy metadata), not th
 ```typescript
 protected drawDecoded = (): void => {
     const frame: VideoFrame = this.decodedFrames.shift().frame;
-    if (frame.displayWidth !== frame.codedWidth || frame.displayHeight !== frame.codedHeight) {
-        // Edge H.265 fix: use 8-arg drawImage with full coded rect as source
-        this.context.drawImage(frame, 0, 0, frame.codedWidth, frame.codedHeight, 0, 0, cw, ch);
-    } else {
-        this.context.drawImage(frame, 0, 0);
-    }
+    drawVideoFrame(this.context, frame, this.tag.width, this.tag.height);
     frame.close();
 };
 ```
+
+`drawVideoFrame()` (`videoFrameDraw.ts`) scales the frame to the canvas when its coded size equals its display size or exceeds it by at most 64 pixels in each dimension (`MAX_ALIGNMENT_PADDING`). A larger difference uses the coded rect as the source; see [Known Issues](#112-edge-h265-canvas-rendering).
 
 The frame queue is drained via `requestAnimationFrame`. When the queue is empty, the rAF loop stops and restarts when new frames arrive.
 
@@ -982,17 +979,19 @@ this.decoder.configure({ codec, codedWidth: codedW, codedHeight: codedH, ... });
 
 ### 11.2 Edge H.265 Canvas Rendering
 
-**Problem:** Microsoft Edge reports `VideoFrame.displayWidth !== VideoFrame.codedWidth` for H.265 content (e.g., displayWidth=1920, codedWidth=1920 but displayHeight=1080, codedHeight=1088). The default `drawImage(frame, 0, 0)` call would only render the display rect, leaving artifacts or stretching.
+**Problem:** For an H.265 stream Microsoft Edge was seen reporting a display size of 1280x720 with a coded size of 1920x1088, and `drawImage(frame, 0, 0)` rendered only the 1280x720 part (48a4b408). The coded rect was then used as the source for every frame whose two sizes differ. For plain alignment padding (1080 coded as 1088) that leaves a strip of the canvas bare: `drawImage` measures its source in display pixels, clips a larger rect to the frame and shrinks the destination with it.
 
-**Fix:** When display and coded dimensions differ, use the 8-argument form of `drawImage` to explicitly source from the full coded rect and scale to the canvas:
+**Now** (`drawVideoFrame()`): the coded rect is used only for a difference larger than alignment padding.
 
 ```typescript
-if (frame.displayWidth !== frame.codedWidth || frame.displayHeight !== frame.codedHeight) {
-    this.context.drawImage(frame, 0, 0, frame.codedWidth, frame.codedHeight, 0, 0, cw, ch);
+if (isAlignmentPadding(codedWidth, displayWidth) && isAlignmentPadding(codedHeight, displayHeight)) {
+    ctx.drawImage(frame, 0, 0, canvasWidth, canvasHeight); // 0 to 64 extra pixels
 } else {
-    this.context.drawImage(frame, 0, 0);
+    ctx.drawImage(frame, 0, 0, codedWidth, codedHeight, 0, 0, canvasWidth, canvasHeight);
 }
 ```
+
+The large-difference branch is kept for lack of a check with a real H.265 stream in Edge, not because it is proven right. Scaling the frame to the canvas was once reverted as making Edge worse (cbab0381, 880f05cb), yet a constructed 1280x720 / 1920x1080 frame in Edge and Chrome 159 on Linux paints only part of the canvas with the coded rect. VP9 decoded in software by those two came with 64 to 88 extra pixels of width (1080 coded as 1152), so some VP9 sizes still take this branch and show a bare strip.
 
 ### 11.3 Touch Handler Destroyed During Stream Refresh (Race Condition)
 

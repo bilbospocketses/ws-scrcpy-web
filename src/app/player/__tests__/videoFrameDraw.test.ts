@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { drawVideoFrame } from '../videoFrameDraw';
+import { drawVideoFrame, MAX_ALIGNMENT_PADDING } from '../videoFrameDraw';
 
 function fakeContext() {
     const drawImage = vi.fn();
@@ -22,16 +22,16 @@ describe('drawVideoFrame', () => {
 
         drawVideoFrame(ctx, f, 662, 1472);
 
-        expect(ctx.drawImage).toHaveBeenCalledWith(f, 0, 0, 656, 1456, 0, 0, 662, 1472);
+        expect(ctx.drawImage.mock.calls).toEqual([[f, 0, 0, 662, 1472]]);
     });
 
-    it('uses the coded rect when display and coded differ', () => {
+    it('uses the coded rect when display and coded differ by more than padding', () => {
         const ctx = fakeContext();
-        const f = frame({ displayWidth: 416, displayHeight: 928, codedWidth: 416, codedHeight: 930 });
+        const f = frame({ displayWidth: 1280, displayHeight: 720, codedWidth: 1920, codedHeight: 1088 });
 
-        drawVideoFrame(ctx, f, 416, 928);
+        drawVideoFrame(ctx, f, 1920, 1080);
 
-        expect(ctx.drawImage).toHaveBeenCalledWith(f, 0, 0, 416, 930, 0, 0, 416, 928);
+        expect(ctx.drawImage.mock.calls).toEqual([[f, 0, 0, 1920, 1088, 0, 0, 1920, 1080]]);
     });
 
     it('fills an exactly matching canvas without a size change', () => {
@@ -40,6 +40,34 @@ describe('drawVideoFrame', () => {
 
         drawVideoFrame(ctx, f, 546, 1216);
 
-        expect(ctx.drawImage).toHaveBeenCalledWith(f, 0, 0, 546, 1216, 0, 0, 546, 1216);
+        expect(ctx.drawImage.mock.calls).toEqual([[f, 0, 0, 546, 1216]]);
+    });
+
+    it('fills the canvas from a frame whose coded size only adds alignment padding', () => {
+        const ctx = fakeContext();
+        const f = frame({ displayWidth: 1920, displayHeight: 1080, codedWidth: 1920, codedHeight: 1088 });
+
+        drawVideoFrame(ctx, f, 1920, 1080);
+
+        expect(ctx.drawImage.mock.calls).toEqual([[f, 0, 0, 1920, 1080]]);
+    });
+
+    it.each([
+        ['the most padding there can be, in both', 64, 64, true],
+        ['one pixel more in width', 65, 0, false],
+        ['one pixel more in height', 0, 65, false],
+        ['coded narrower than display', -1, 0, false],
+        ['coded shorter than display', 0, -1, false],
+    ])('draws the line at alignment padding: %s', (_name, extraWidth, extraHeight, isPadding) => {
+        expect(MAX_ALIGNMENT_PADDING).toBe(64);
+        const ctx = fakeContext();
+        const [codedWidth, codedHeight] = [1000 + extraWidth, 2000 + extraHeight];
+        const f = frame({ displayWidth: 1000, displayHeight: 2000, codedWidth, codedHeight });
+
+        drawVideoFrame(ctx, f, 500, 900);
+
+        expect(ctx.drawImage.mock.calls).toEqual([
+            isPadding ? [f, 0, 0, 500, 900] : [f, 0, 0, codedWidth, codedHeight, 0, 0, 500, 900],
+        ]);
     });
 });
