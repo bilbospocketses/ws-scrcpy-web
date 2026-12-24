@@ -176,7 +176,9 @@ export class RemoteShell extends Mw {
         term.onExit(({ exitCode: code }) => {
             if (OS_WINDOWS) {
                 // Only kill() makes node-pty stop the worker thread that reads the
-                // console's output; an exit by itself leaves it running.
+                // console's output; an exit by itself leaves it running (measured
+                // on Windows 11 build 26300, node-pty 1.1.0). The console host
+                // process stays either way, until this server ends.
                 this.endTerminal();
             } else {
                 // Here kill() does nothing but signal the pid, which may already
@@ -351,6 +353,10 @@ export class RemoteShell extends Mw {
     /**
      * Kill the terminal, once however often this runs. A second kill can close
      * the same Windows console handle twice, so the terminal is taken first.
+     *
+     * node-pty on Windows queues a kill made before the first output. The console
+     * writes some bytes of its own even for a process that prints nothing, so
+     * that kill still runs: measured on Windows 11 build 26300, node-pty 1.1.0.
      */
     private endTerminal(): void {
         const term = this.term;

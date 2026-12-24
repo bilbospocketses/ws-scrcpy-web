@@ -61,13 +61,17 @@ class SocketEnd extends EventTarget {
     }
 }
 
+/** What the console itself wrote for a child that prints nothing: measured on Windows 11 build 26300. */
+const CONSOLE_FIRST_BYTES = '\x1b[?9001h\x1b[?1004h';
+
 /**
  * node-pty 1.1.0's terminal. On Windows, until the first output has been handed
  * to every data listener, a write, a resize or a kill is queued, and it then
  * runs inside the socket's own data event, where nothing of ours can catch what
  * it throws; elsewhere each runs at once. The input is a real stream, as on
  * Windows, where the data goes to net.Socket.write as it came: that takes a
- * string or a view, and throws for a bare ArrayBuffer.
+ * string or a view, and throws for a bare ArrayBuffer. And on Windows the console
+ * writes CONSOLE_FIRST_BYTES soon after the spawn, so the queue does run.
  */
 class FakePty {
     /** Windows: how often a kill closed the console, and stopped the output worker. */
@@ -100,6 +104,21 @@ class FakePty {
     private readonly exitListeners: Array<(event: { exitCode: number }) => void> = [];
     private deferred: Array<() => void> = [];
     private ready = !this.windows;
+    /** Windows: settles once the console's own bytes are out; rejects with what a listener or a queued call threw. */
+    public readonly consoleReady = new Promise<void>((resolve, reject) => {
+        setImmediate(() => {
+            try {
+                this.consoleWritesFirst();
+                resolve();
+            } catch (error) {
+                reject(error);
+            }
+        });
+    });
+
+    private consoleWritesFirst(): void {
+        if (!this.ready) this.output(CONSOLE_FIRST_BYTES);
+    }
 
     onData(listener: (data: Buffer) => void): { dispose(): void } {
         this.dataListeners.push(listener);
@@ -137,6 +156,7 @@ class FakePty {
     }
 
     exit(exitCode: number): void {
+        this.consoleWritesFirst();
         this.exited = true;
         for (const listener of [...this.exitListeners]) listener({ exitCode });
     }
@@ -210,9 +230,20 @@ function start(fields: Record<string, unknown> = { rows: 30, cols: 100 }): FakeP
     return terminals[0]!;
 }
 
+/** The first output of a session: the console's own on Windows, the device's prompt elsewhere. */
+async function firstOutput(terminal: FakePty): Promise<void> {
+    if (host.platform === 'win32') {
+        await terminal.consoleReady;
+    } else {
+        terminal.output('$ ');
+    }
+    await flushMicrotasks();
+}
+
 /** A started session whose device has printed its prompt. */
 async function startWithPrompt(): Promise<FakePty> {
     const terminal = start();
+    await terminal.consoleReady;
     terminal.output('$ ');
     await flushMicrotasks();
     return terminal;
@@ -294,19 +325,19 @@ describe('RemoteShell on win32 has node-pty stop its output worker', () => {
     });
 
     it('once, when the exit waits for the last output to be sent', async () => {
-        const terminal = start();
+        const terminal = await startWithPrompt();
         terminal.output('bye');
 
         terminal.exit(3);
 
         await waitFor(() => expect(closed).toHaveBeenCalledWith(4500));
-        expect(received).toBe('bye');
+        expect(received).toBe(`${CONSOLE_FIRST_BYTES}$ bye`);
         expect(terminal.kill).toHaveBeenCalledTimes(1);
         expect(terminal).toMatchObject({ workerDisposals: 1, consoleCloses: 0 });
     });
 
     it('once, when a stop arrives between the exit and the close', async () => {
-        const terminal = start();
+        const terminal = await startWithPrompt();
         terminal.output('bye');
 
         terminal.exit(0);
@@ -328,26 +359,28 @@ describe('RemoteShell on win32 has node-pty stop its output worker', () => {
         expect(terminal).toMatchObject({ workerDisposals: 1, consoleCloses: 1 });
     });
 
-    it('with the first output, when the stop came before it', () => {
+    it('and close its console with its first bytes, when a silent shell is stopped at once', async () => {
         const terminal = start();
 
         channel.send(control('stop'));
         channel.close();
         expect(terminal, 'node-pty holds the kill').toMatchObject({ workerDisposals: 0, consoleCloses: 0 });
-        terminal.output('$ ');
+        await terminal.consoleReady;
 
         expect(terminal.kill).toHaveBeenCalledTimes(1);
         expect(terminal).toMatchObject({ workerDisposals: 1, consoleCloses: 1 });
     });
 
-    it('by asking once, when the process exits with no output ever', () => {
+    it('once, when the process exits without printing anything', async () => {
         const terminal = start();
+        await terminal.consoleReady;
 
         terminal.exit(1);
 
-        // node-pty holds this kill for an output that never comes.
-        expect(closed).toHaveBeenCalledWith(4500);
+        await waitFor(() => expect(closed).toHaveBeenCalledWith(4500));
+        expect(received).toBe(CONSOLE_FIRST_BYTES);
         expect(terminal.kill).toHaveBeenCalledTimes(1);
+        expect(terminal).toMatchObject({ workerDisposals: 1, consoleCloses: 0 });
     });
 
     it('and still closes the channel when that kill throws', async () => {
@@ -464,8 +497,7 @@ describe.each(PLATFORMS)('RemoteShell resize on %s', (platform) => {
         channel.send(control('resize', { rows: 31, cols: 114 }));
         channel.send(control('resize', { rows: 40, cols: 120 }));
         expect(terminal.resized).not.toHaveBeenCalled();
-        terminal.output('$ ');
-        await flushMicrotasks();
+        await firstOutput(terminal);
 
         expect(terminal.resized.mock.calls).toEqual([[120, 40]]);
     });
@@ -478,8 +510,7 @@ describe.each(PLATFORMS)('RemoteShell resize on %s', (platform) => {
         channel.send(control('resize', { rows: 31, cols: 114 }));
 
         // On Windows a throw here is an uncaught exception, which exits the server.
-        expect(() => terminal.output('error: device offline')).not.toThrow();
-        await flushMicrotasks();
+        await expect(firstOutput(terminal)).resolves.toBeUndefined();
 
         expect(logError).toHaveBeenCalledWith(expect.stringContaining(EXITED));
     });
@@ -489,8 +520,7 @@ describe.each(PLATFORMS)('RemoteShell resize on %s', (platform) => {
         channel.send(control('resize', { rows: 31, cols: 114 }));
 
         channel.send(control('stop'));
-        terminal.output('$ ');
-        await flushMicrotasks();
+        await firstOutput(terminal);
 
         expect(terminal.resized).not.toHaveBeenCalled();
     });
@@ -567,7 +597,7 @@ describe.each(PLATFORMS)('RemoteShell types what the user sent on %s', (platform
         expect(terminal.kill).not.toHaveBeenCalled();
     });
 
-    it('passes on a binary frame sent before the first output', () => {
+    it('passes on a binary frame sent before the first output', async () => {
         const terminal = start();
         const bytes = Uint8Array.of(0x1b, 0x5b, 0x4d, 0x20, 0xff, 0x00);
 
@@ -576,7 +606,7 @@ describe.each(PLATFORMS)('RemoteShell types what the user sent on %s', (platform
         expect(terminal.typed()).toHaveLength(platform === 'win32' ? 0 : bytes.length);
 
         // On Windows a throw here is an uncaught exception, which exits the server.
-        expect(() => terminal.output('$ ')).not.toThrow();
+        await expect(firstOutput(terminal)).resolves.toBeUndefined();
         expect(terminal.typed()).toEqual(Buffer.from(bytes));
     });
 
@@ -588,12 +618,12 @@ describe.each(PLATFORMS)('RemoteShell types what the user sent on %s', (platform
         ['a list of fragments', () => [Buffer.from([1]), Buffer.from([2, 3])]],
         ['a view into the middle of a larger buffer', () => Uint8Array.of(9, 9, 1, 2, 3, 9).subarray(2, 5)],
         ['a DataView into a larger buffer', () => new DataView(Uint8Array.of(9, 1, 2, 3, 9).buffer, 1, 3)],
-    ])('writes %s as a Buffer of exactly its own bytes', (_name, frame) => {
+    ])('writes %s as a Buffer of exactly its own bytes', async (_name, frame) => {
         const socket = new SocketEnd();
         RemoteShell.processRequest(socket as unknown as WS, { action: ACTION.SHELL } as never);
         socket.dispatchEvent(new MessageEvent('message', { data: control('start') }));
         const terminal = terminals[0]!;
-        terminal.output('$ ');
+        await firstOutput(terminal);
 
         socket.dispatchEvent(new MessageEvent('message', { data: frame() }));
 

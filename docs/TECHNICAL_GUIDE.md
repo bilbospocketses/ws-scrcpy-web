@@ -827,7 +827,10 @@ In production (MSI/AppImage), the Rust launcher (`ws-scrcpy-web-launcher.exe`) s
      until then (the latest wins), because node-pty on Windows would run it inside its own data event, where a throw ends
      the server. The terminal is killed at most once, in any order of `stop`, closed connection and process exit. After
      the process has exited it is killed on Windows only, where node-pty stops its output worker thread only in `kill()`;
-     elsewhere `kill()` would just signal a pid that may belong to another process by then
+     elsewhere `kill()` would just signal a pid that may belong to another process by then. Measured on Windows 11 build
+     26300 with node-pty 1.1.0: the console writes 16 bytes of its own even for a program that prints nothing, so a
+     `kill()` that node-pty queued for the first output still runs, and leaves no process or worker behind; a `kill()`
+     after a natural exit ends the worker, but the console host (`conhost.exe`) stays until the server stops
    - `FileListing` -- file manager operations
 
 **Graceful shutdown** (`gracefulShutdown()` in `index.ts`, its steps in `runGracefulShutdown()` in
