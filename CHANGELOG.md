@@ -32,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **docs: the README's glibc requirement says 2.34, not 2.31.** The node-pty prebuilts have had a 2.34 floor since 0.5.12 (#992), so RHEL 9, Ubuntu 22.04 and Debian 12 or newer work, and Ubuntu 20.04 or Debian 11 cannot load the terminal binary.
 - **docs(e2e): the e2e README says how a spec waits.** A new section, "Waits are hang guards, never speed checks", points at `WAIT_MS` and `TEST_MS` in `support/timeouts.ts` and at the no-progress download waits in `support/downloadWait.ts` (#996), so a new spec does not reintroduce a short timeout.
 
+### Fixed
+- **The file browser no longer deletes files you cannot see.** While a folder was still loading, the select-all box acted on the folder you had just left. Those files stayed selected, unseen, when the new listing came in, and a later **delete** removed them along with the ones you had picked; the question before it named only a number. Now nothing can be selected or deleted until the listing is in, every listing starts with nothing selected, and **delete** acts only on selected files that are on screen. That covers the filter too: a selected file the filter hides is not counted and not deleted, as **download** already left it out. It is selected again when the filter shows it.
+
 ### Security
 - **Three npm packages with known advisories are updated:** `minimatch` 11.0.19 (GHSA-g3hv-75wg-m249, GHSA-c859-jr93-m5j4), `parse5` 8.1.1 (GHSA-wp8c-jm64-5g84) and `semver` 7.8.6 (GHSA-rfgr-cjwv-66j6). `npm audit` reports none.
 

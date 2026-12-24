@@ -583,7 +583,8 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         }
         this.showLoading();
         this.entries = [];
-        this.selectedPaths.clear();
+        this.filteredEntries = [];
+        this.resetSelection(true);
         this.filterText = '';
         if (this.filterInput) this.filterInput.value = '';
 
@@ -665,10 +666,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
                         'entries for path:',
                         this.currentPath,
                     );
-                    this.applyFilterAndSort();
-                    this.renderBreadcrumbs();
-                    this.renderFileList();
-                    this.updateFooterInfo();
+                    this.showListing();
                 }
             };
             channel.addEventListener('message', onMessage);
@@ -679,6 +677,15 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
     }
 
     private pendingEntries: Entry[] = [];
+
+    /** Show the listing that has just come in, with nothing selected, whatever happened while it loaded. */
+    private showListing(): void {
+        this.resetSelection(false);
+        this.applyFilterAndSort();
+        this.renderBreadcrumbs();
+        this.renderFileList();
+        this.updateFooterInfo();
+    }
 
     private handleReply(channel: Multiplexer, e: MessageEvent): void {
         const data = new Uint8Array(e.data);
@@ -711,10 +718,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
                         download?.path,
                     );
                     this.currentPath = download?.path ?? this.currentPath;
-                    this.applyFilterAndSort();
-                    this.renderBreadcrumbs();
-                    this.renderFileList();
-                    this.updateFooterInfo();
+                    this.showListing();
                 }
                 return;
             }
@@ -926,7 +930,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
             this.filterText = this.filterInput?.value ?? '';
             this.applyFilterAndSort();
             this.renderFileList();
-            this.updateFooterInfo();
+            this.updateFooterState();
         });
         filterWrap.appendChild(this.filterInput);
         this.breadcrumbBar.appendChild(filterWrap);
@@ -1063,6 +1067,24 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
 
     // ── Selection ──
 
+    /** Select nothing. While a folder loads there is nothing to select or act on either. */
+    private resetSelection(loading: boolean): void {
+        this.selectedPaths.clear();
+        if (this.headerCheck) {
+            this.headerCheck.checked = false;
+            this.headerCheck.indeterminate = false;
+            this.headerCheck.disabled = loading;
+        }
+        for (const btn of [this.getDeleteBtn(), this.getDownloadBtn()]) if (btn) btn.disabled = true;
+    }
+
+    /** The selected paths among the rows on screen: what the filter hides is not acted on. */
+    private shownSelection(): string[] {
+        return this.filteredEntries
+            .map((e) => resolve(this.currentPath, e.name))
+            .filter((path) => this.selectedPaths.has(path));
+    }
+
     private toggleSelectAll(): void {
         if (!this.headerCheck) return;
         const selectAll = this.headerCheck.checked;
@@ -1088,7 +1110,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
     private updateHeaderCheck(): void {
         if (!this.headerCheck) return;
         const total = this.filteredEntries.length;
-        const selected = this.selectedPaths.size;
+        const selected = this.shownSelection().length;
         this.headerCheck.checked = total > 0 && selected === total;
         this.headerCheck.indeterminate = selected > 0 && selected < total;
     }
@@ -1096,7 +1118,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
     // ── Footer state ──
 
     private updateFooterState(): void {
-        const hasSelection = this.selectedPaths.size > 0;
+        const hasSelection = this.shownSelection().length > 0;
         const hasDirSelection = this.filteredEntries.some(
             (e) => e.isDirectory() && this.selectedPaths.has(resolve(this.currentPath, e.name)),
         );
@@ -1115,7 +1137,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         const info = this.getFooterInfo();
         if (!info) return;
 
-        const selectedCount = this.selectedPaths.size;
+        const selectedCount = this.shownSelection().length;
         const totalCount = this.filteredEntries.length;
 
         if (selectedCount > 0) {
@@ -1261,7 +1283,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
     // ── Delete ──
 
     private deleteSelected(): void {
-        const paths = Array.from(this.selectedPaths);
+        const paths = this.shownSelection();
         if (paths.length === 0) return;
         const count = paths.length;
         if (!confirm(`delete ${count} item${count > 1 ? 's' : ''}?`)) return;
