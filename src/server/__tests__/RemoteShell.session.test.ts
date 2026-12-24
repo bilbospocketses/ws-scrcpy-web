@@ -148,8 +148,8 @@ class FakePty {
         }
     }
 
-    output(text: string): void {
-        const data = this.windows ? text : Buffer.from(text);
+    output(text: string | Buffer): void {
+        const data = typeof text === 'string' && !this.windows ? Buffer.from(text) : text;
         for (const listener of [...this.dataListeners]) listener(data);
         this.ready = true;
         const deferred = this.deferred;
@@ -436,6 +436,21 @@ describe.each(['linux', 'darwin'] as const)(
         });
     },
 );
+
+describe('RemoteShell output on linux', () => {
+    beforeEach(() => connect('linux'));
+
+    it('keeps a character whole when its bytes come in two outputs', async () => {
+        const terminal = start();
+        const euro = Buffer.from('€');
+
+        terminal.output(euro.subarray(0, 1));
+        terminal.output(euro.subarray(1));
+
+        await waitFor(() => expect(received).not.toBe(''));
+        expect(received).toBe('€');
+    });
+});
 
 describe.each(PLATFORMS)('RemoteShell resize on %s', (platform) => {
     beforeEach(() => connect(platform));
