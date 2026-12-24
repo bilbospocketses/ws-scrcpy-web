@@ -45,6 +45,8 @@ afterEach(async () => {
         closing.closeAllConnections();
         await new Promise((resolve) => closing.close(resolve));
     }
+    // First, or a replaced `kill` would be what stopFakeAdbs calls.
+    vi.restoreAllMocks();
     await stopFakeAdbs();
     AdbDaemonManager._resetForTest();
     Config._resetForTest();
@@ -99,6 +101,29 @@ describe('the screenshot route over HTTP', () => {
         leaving.destroy();
         await exited(spawned[0]!);
 
+        const again = open(port, 'hang');
+        again.on('error', () => undefined);
+        again.end();
+        await waitFor(() => expect(spawned).toHaveLength(2));
+    });
+
+    it('starts no second adb for a device until the killed one is gone', async () => {
+        const port = await listen([screenshotApi]);
+        const leaving = open(port, 'hang');
+        leaving.on('error', () => undefined);
+        leaving.end();
+        await waitFor(() => expect(spawned).toHaveLength(1));
+        // The kill is requested, but this adb takes its time to go.
+        const kill = vi.spyOn(spawned[0]!, 'kill').mockReturnValue(true);
+        leaving.destroy();
+        await waitFor(() => expect(kill).toHaveBeenCalledTimes(1));
+
+        expect((await send(open(port, 'hang'))).status).toBe(409);
+        expect(spawned).toHaveLength(1);
+
+        kill.mockRestore();
+        spawned[0]!.kill('SIGKILL');
+        await exited(spawned[0]!);
         const again = open(port, 'hang');
         again.on('error', () => undefined);
         again.end();

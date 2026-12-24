@@ -1,4 +1,5 @@
 import type { ChildProcess } from 'child_process';
+import { getEventListeners } from 'events';
 import * as fs from 'fs';
 import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -27,6 +28,8 @@ beforeEach(() => {
 
 afterEach(async () => {
     vi.useRealTimers();
+    // First, or a replaced `kill` would be what stopFakeAdbs calls.
+    vi.restoreAllMocks();
     await stopFakeAdbs();
     AdbDaemonManager._resetForTest();
     dir[Symbol.dispose]();
@@ -160,5 +163,162 @@ describe('AdbClient.execOut', () => {
         controller.abort();
         expect((await failed).kind).toBe('aborted');
         expect(spawned).toHaveLength(0);
+    });
+});
+
+describe('AdbClient.execOut while the daemon is starting', () => {
+    let ready: () => void;
+    let fail: (err: Error) => void;
+    let ensureReady: ReturnType<typeof vi.spyOn>;
+
+    beforeEach(() => {
+        const readiness = new Promise<void>((resolve, reject) => {
+            ready = resolve;
+            fail = reject;
+        });
+        ensureReady = vi.spyOn(AdbDaemonManager.getInstance(client.adbPath), 'ensureReady').mockReturnValue(readiness);
+    });
+
+    it('rejects an aborted caller at once, and survives the startup failing later', async () => {
+        const controller = new AbortController();
+        const failed = failure(client.execOut('ok', [], NEVER_MS, controller.signal));
+        controller.abort();
+        // The daemon is still starting: only the abort can settle this.
+        const err = await failed;
+        expect(err.kind).toBe('aborted');
+        expect(err.childEnded).toBeUndefined();
+        expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+
+        // Unhandled, this rejection would fail the run.
+        fail(new Error('adb never came up'));
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(spawned).toHaveLength(0);
+    });
+
+    it('leaves the shared startup alone for the other callers', async () => {
+        const controller = new AbortController();
+        const failed = failure(client.execOut('ok', [], NEVER_MS, controller.signal));
+        const other = client.execOut('ok', [], NEVER_MS);
+        controller.abort();
+        await failed;
+        ready();
+        await expect(other).resolves.toEqual(FAKE_PNG);
+    });
+
+    it('does not even wait for the daemon when the caller has already aborted', async () => {
+        const err = await failure(client.execOut('ok', [], NEVER_MS, AbortSignal.abort()));
+        expect(err.kind).toBe('aborted');
+        expect(ensureReady).not.toHaveBeenCalled();
+    });
+
+    it('does not start adb for an abort that lands just after the daemon came up', async () => {
+        const controller = new AbortController();
+        const failed = failure(client.execOut('ok', [], NEVER_MS, controller.signal));
+        // Queued behind execOut's own wait on the same promise.
+        void Promise.resolve(ensureReady.mock.results[0]?.value).then(() => controller.abort());
+        ready();
+        expect((await failed).kind).toBe('aborted');
+        expect(spawned).toHaveLength(0);
+    });
+
+    it('passes a startup failure on, and leaves no listener behind', async () => {
+        const controller = new AbortController();
+        const result = client.execOut('ok', [], NEVER_MS, controller.signal);
+        fail(new Error('adb never came up'));
+        await expect(result).rejects.toThrow('adb never came up');
+        expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+    });
+});
+
+describe('AdbClient.execOut: the end of a killed adb', () => {
+    /** Start a capture that hangs, and make killing its adb do only what `kill` does. */
+    async function hanging(kill: () => boolean, noProgressMs = NEVER_MS) {
+        await client.startServer();
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        const controller = new AbortController();
+        const failed = failure(client.execOut('hang', [], noProgressMs, controller.signal));
+        await vi.advanceTimersByTimeAsync(0);
+        const child = spawned[0]!;
+        await output(child)(1);
+        return { controller, failed, child, kill: vi.spyOn(child, 'kill').mockImplementation(kill) };
+    }
+
+    it('rejects at once, and reports the end only when adb has really gone', async () => {
+        const { controller, failed, child, kill } = await hanging(() => true);
+        controller.abort();
+        const err = await failed;
+        const ended = vi.fn();
+        void err.childEnded?.then(ended);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(kill).toHaveBeenCalledTimes(1);
+        expect(err.childEnded).toBeInstanceOf(Promise);
+        expect(ended).not.toHaveBeenCalled();
+
+        kill.mockRestore();
+        child.kill('SIGKILL');
+        await expect(err.childEnded).resolves.toBe(true);
+    });
+
+    it('gives up on an adb that shows no exit within the no-progress window after the kill', async () => {
+        const { controller, failed } = await hanging(() => true, 1_000);
+        controller.abort();
+        const err = await failed;
+        const ended = vi.fn();
+        void err.childEnded?.then(ended);
+
+        await vi.advanceTimersByTimeAsync(999);
+        expect(ended).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(ended).toHaveBeenCalledWith(false);
+    });
+
+    it.each<[string, () => boolean]>([
+        ['returns false', () => false],
+        [
+            'throws',
+            () => {
+                throw new Error('kill EINVAL');
+            },
+        ],
+    ])('does not claim the end when kill %s', async (_name, kill) => {
+        const { controller, failed } = await hanging(kill);
+        controller.abort();
+        const err = await failed;
+        expect(err.kind).toBe('aborted');
+        await expect(err.childEnded).resolves.toBe(false);
+    });
+
+    it('kills once and settles once, whatever comes after', async () => {
+        const { controller, failed, child, kill } = await hanging(() => true, 1_000);
+        await vi.advanceTimersByTimeAsync(1_000);
+        const err = await failed;
+        expect(err.kind).toBe('timeout');
+
+        controller.abort();
+        child.emit('error', new Error('late'));
+        child.emit('close', 0, null);
+        await expect(err.childEnded).resolves.toBe(true);
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(kill).toHaveBeenCalledTimes(1);
+        expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+    });
+
+    it('does not kill an adb that has already exited while its pipes are still open', async () => {
+        const { controller, failed, child, kill } = await hanging(() => true);
+        child.emit('exit', 0, null);
+        controller.abort();
+        const err = await failed;
+        await expect(err.childEnded).resolves.toBe(true);
+        expect(kill).not.toHaveBeenCalled();
+    });
+
+    it('has no end to wait for when adb ended by itself or never started', async () => {
+        expect((await failure(client.execOut('fail', [], NEVER_MS))).childEnded).toBeUndefined();
+
+        const missing = path.join(dir.path, 'no-such-adb');
+        vi.spyOn(AdbDaemonManager.getInstance(missing), 'ensureReady').mockResolvedValue();
+        const err = await failure(new AdbClient(missing).execOut('ok', [], NEVER_MS));
+        expect(err.kind).toBe('spawn');
+        expect(err.childEnded).toBeUndefined();
     });
 });

@@ -31,6 +31,12 @@ export class AdbExecError extends Error {
         public readonly adbPath: string,
         public readonly args: readonly string[],
         public override readonly cause?: unknown,
+        /**
+         * Set by `execOut` when it had to stop a running adb: the kill was
+         * requested, which does not mean the process has gone. Resolves true
+         * once it has, or false when that could not be proven. Never rejects.
+         */
+        public readonly childEnded?: Promise<boolean>,
     ) {
         const argsPreview = args.join(' ');
         const causeMsg = cause instanceof Error ? cause.message : cause !== undefined ? String(cause) : '';
@@ -252,12 +258,39 @@ export class AdbClient {
      * before it is killed (AdbExecError 'timeout'). It is not a limit on the
      * whole transfer: a slow link that still delivers bytes is left alone.
      *
-     * Aborting `signal` kills adb and rejects with AdbExecError 'aborted'.
+     * Aborting `signal` rejects with AdbExecError 'aborted', also while the
+     * daemon is still starting, and kills adb if it is running.
+     *
+     * A failure is reported at once, not when the killed adb has gone: a caller
+     * that must not overlap two of them waits for the error's `childEnded`.
      */
     async execOut(serial: string, args: string[], noProgressMs: number, signal?: AbortSignal): Promise<Buffer> {
         assertSerial(serial);
-        await this.daemon.ensureReady();
-        return this.spawnBuffer(['-s', serial, 'exec-out', ...args], noProgressMs, signal);
+        const adbArgs = ['-s', serial, 'exec-out', ...args];
+        await this.daemonReady(adbArgs, signal);
+        return this.spawnBuffer(adbArgs, noProgressMs, signal);
+    }
+
+    /**
+     * `ensureReady` for a caller that may leave. Only this caller's wait ends:
+     * the startup is shared, and goes on for the others.
+     */
+    private async daemonReady(args: string[], signal?: AbortSignal): Promise<void> {
+        if (!signal) return this.daemon.ensureReady();
+        const aborted = (): AdbExecError => new AdbExecError('aborted', this.adbPath, args);
+        if (signal.aborted) throw aborted();
+        let onAbort = (): void => undefined;
+        const left = new Promise<never>((_resolve, reject) => {
+            onAbort = () => reject(aborted());
+        });
+        signal.addEventListener('abort', onAbort, { once: true });
+        try {
+            // The race handles both promises, so a startup that fails after the
+            // caller has left is not an unhandled rejection.
+            await Promise.race([this.daemon.ensureReady(), left]);
+        } finally {
+            signal.removeEventListener('abort', onAbort);
+        }
     }
 
     private spawnBuffer(args: string[], noProgressMs: number, signal?: AbortSignal): Promise<Buffer> {
@@ -282,10 +315,37 @@ export class AdbClient {
                 signal?.removeEventListener('abort', onAbort);
                 fn();
             };
+            let exited = false;
+            const exit = new Promise<true>((resolveExit) => {
+                const onEnd = (): void => {
+                    exited = true;
+                    resolveExit(true);
+                };
+                child.once('exit', onEnd);
+                child.once('close', onEnd);
+            });
+            // Called at most once, by the one `fail` that settles.
+            const stop = (): Promise<boolean> => {
+                if (exited) return exit;
+                try {
+                    if (!child.kill('SIGKILL')) return Promise.resolve(false);
+                } catch {
+                    return Promise.resolve(false);
+                }
+                return new Promise((resolveStop) => {
+                    const unproven = setTimeout(() => resolveStop(false), noProgressMs);
+                    unproven.unref();
+                    void exit.then(() => {
+                        clearTimeout(unproven);
+                        resolveStop(true);
+                    });
+                });
+            };
             const fail = (kind: AdbExecErrorKind, cause?: unknown): void => {
                 finish(() => {
-                    child.kill('SIGKILL');
-                    reject(new AdbExecError(kind, this.adbPath, args, cause));
+                    // No pid: it never started, so there is nothing to stop.
+                    const childEnded = child.pid === undefined ? undefined : stop();
+                    reject(new AdbExecError(kind, this.adbPath, args, cause, childEnded));
                 });
             };
             const onAbort = (): void => fail('aborted');

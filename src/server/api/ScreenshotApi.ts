@@ -10,7 +10,13 @@ export const SCREENSHOT_PATH = '/api/devices/screenshot';
 /** How long adb may produce nothing before the capture is given up. */
 export const SCREENSHOT_NO_PROGRESS_MS = 20_000;
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-/** How far into the output the PNG may start. */
+/** How every PNG starts: the signature, then an IHDR chunk with 13 bytes of data. */
+const PNG_START = Buffer.concat([PNG_SIGNATURE, Buffer.from([0, 0, 0, 13]), Buffer.from('IHDR')]);
+/** How every PNG ends: the empty IEND chunk with its CRC. */
+const PNG_END = Buffer.from([0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
+/** The start, IHDR's data and CRC, and the end. */
+const PNG_MIN_BYTES = PNG_START.length + 13 + 4 + PNG_END.length;
+/** The PNG's signature must lie within this much of the output. */
 const PNG_SEARCH_BYTES = 8 * 1024;
 const LOGGED_OUTPUT_CHARS = 300;
 
@@ -36,12 +42,17 @@ export function buildScreencapArgs(): string[] {
  * On Android 14+ with several physical displays, screencap warns on stderr that
  * it was given no display id, and adbd's exec service merges stderr into
  * stdout, so the PNG does not always start at byte 0. Returns undefined when no
- * PNG signature lies within the first 8 KB.
+ * PNG starts within the first 8 KB, or when the output does not stop where a
+ * PNG ends: cut short, or followed by something else. The image data between
+ * the two is not checked.
  */
 export function extractPng(output: Buffer): { png: Buffer; prefix: Buffer } | undefined {
-    const start = output.subarray(0, PNG_SEARCH_BYTES).indexOf(PNG_SIGNATURE);
+    const headerBytes = PNG_START.length - PNG_SIGNATURE.length;
+    const start = output.subarray(0, PNG_SEARCH_BYTES + headerBytes).indexOf(PNG_START);
     if (start === -1) return undefined;
-    return { png: output.subarray(start), prefix: output.subarray(0, start) };
+    const png = output.subarray(start);
+    if (png.length < PNG_MIN_BYTES || !png.subarray(-PNG_END.length).equals(PNG_END)) return undefined;
+    return { png, prefix: output.subarray(0, start) };
 }
 
 /** Device output as one log line: no control characters, so it cannot forge a line of its own. */
@@ -64,7 +75,9 @@ function printable(text: string): string {
  * the other captures the wrong display or none. Any other display is refused.
  *
  * One capture per device at a time, each stopped when its client disconnects:
- * a capture is a child process holding up to 32 MiB.
+ * a capture is a child process holding up to 32 MiB. The client of a stopped
+ * capture is answered at once, but the device stays taken until that process is
+ * gone.
  *
  * Auth follows the normal /api gate: open mode resolves the implicit admin;
  * with sign-in on, the browser must have a session. This is a read-only device
@@ -112,6 +125,7 @@ export class ScreenshotApi {
             return refuse(409, 'a full-resolution screenshot of this device is already being taken');
         }
         this.capturing.add(udid);
+        let childEnded: Promise<boolean> | undefined;
         const abort = new AbortController();
         // 'close' also follows a response that was sent in full.
         const onClose = (): void => {
@@ -126,7 +140,7 @@ export class ScreenshotApi {
             const found = extractPng(output);
             if (!found) {
                 const start = printable(output.subarray(0, PNG_SEARCH_BYTES).toString()).slice(0, LOGGED_OUTPUT_CHARS);
-                log.warn(`${udid}: screencap returned ${output.length} bytes without a PNG signature: ${start}`);
+                log.warn(`${udid}: screencap returned ${output.length} bytes that are not a complete PNG: ${start}`);
                 return refuse(
                     502,
                     'screencap did not return a PNG (the device may be locked or the display unavailable)',
@@ -144,6 +158,7 @@ export class ScreenshotApi {
             res.end(found.png);
             return true;
         } catch (err) {
+            if (err instanceof AdbExecError) childEnded = err.childEnded;
             if (abort.signal.aborted) {
                 log.info(`${udid}: full-resolution screenshot stopped, the client disconnected`);
                 return true;
@@ -153,7 +168,15 @@ export class ScreenshotApi {
             return refuse(502, FAILURE_MESSAGES[err instanceof AdbExecError ? err.kind : 'unknown']);
         } finally {
             res.off('close', onClose);
-            this.capturing.delete(udid);
+            if (childEnded) void this.freeWhenEnded(udid, childEnded);
+            else this.capturing.delete(udid);
         }
+    }
+
+    private async freeWhenEnded(udid: string, childEnded: Promise<boolean>): Promise<void> {
+        if (!(await childEnded)) {
+            log.warn(`${udid}: adb is still running after the kill, end not proven`);
+        }
+        this.capturing.delete(udid);
     }
 }

@@ -21,8 +21,11 @@ import * as path from 'path';
  * as ScreenshotApi fixes every other argument.
  */
 
-/** The PNG signature plus bytes a text-mode pipe would mangle. */
-export const FAKE_PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x0d, 0x0a, 0xff, 0x00]);
+/** A complete, valid 1x1 PNG: IHDR, IDAT and IEND, each with its real CRC. */
+export const FAKE_PNG = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==',
+    'base64',
+);
 
 const SCRIPT = `
 const fs = require('fs');

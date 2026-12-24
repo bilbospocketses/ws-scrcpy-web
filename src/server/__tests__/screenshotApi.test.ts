@@ -1,7 +1,8 @@
 import { EventEmitter } from 'events';
 import type { IncomingMessage, ServerResponse } from 'http';
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest';
-import { type AdbClient, AdbExecError, type AdbExecErrorKind } from '../AdbClient';
+import { AdbClient, AdbExecError, type AdbExecErrorKind } from '../AdbClient';
+import { AdbDaemonManager } from '../AdbDaemonManager';
 import {
     buildScreencapArgs,
     extractPng,
@@ -10,8 +11,9 @@ import {
     ScreenshotApi,
 } from '../api/ScreenshotApi';
 import { Logger } from '../Logger';
+import { FAKE_PNG as PNG } from './helpers/fakeAdb';
 
-const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01, 0x02]);
+const PNG_SIGNATURE = PNG.subarray(0, 8);
 
 // What Android 14+ screencap prints to stderr on a device with several
 // physical displays; adbd merges it into stdout ahead of the PNG.
@@ -76,7 +78,7 @@ describe('buildScreencapArgs', () => {
 });
 
 describe('extractPng', () => {
-    it('accepts the PNG signature', () => {
+    it('accepts a complete PNG', () => {
         expect(extractPng(PNG)).toEqual({ png: PNG, prefix: Buffer.alloc(0) });
     });
 
@@ -94,6 +96,35 @@ describe('extractPng', () => {
         const atTheEdge = Buffer.alloc(8192 - 8, 'x');
         expect(extractPng(Buffer.concat([atTheEdge, PNG]))?.png).toEqual(PNG);
         expect(extractPng(Buffer.concat([atTheEdge, Buffer.from('x'), PNG]))).toBeUndefined();
+    });
+
+    it('rejects a PNG cut short at any byte', () => {
+        for (let length = 0; length < PNG.length; length++) {
+            expect(extractPng(PNG.subarray(0, length)), `${length} bytes`).toBeUndefined();
+        }
+    });
+
+    it('rejects a signature that no IHDR chunk of length 13 follows', () => {
+        const wrongName = Buffer.from(PNG);
+        wrongName.write('IDAT', 12);
+        const wrongLength = Buffer.from(PNG);
+        wrongLength.writeUInt32BE(14, 8);
+        expect(extractPng(wrongName)).toBeUndefined();
+        expect(extractPng(wrongLength)).toBeUndefined();
+    });
+
+    it('rejects a header and an end with no room for the header data between them', () => {
+        const hollow = Buffer.concat([PNG.subarray(0, 16), PNG.subarray(-12)]);
+        expect(extractPng(hollow)).toBeUndefined();
+    });
+
+    it('rejects bytes after the end of the PNG', () => {
+        expect(extractPng(Buffer.concat([PNG, Buffer.from('\n')]))).toBeUndefined();
+    });
+
+    it('skips a false signature and finds the PNG behind it', () => {
+        const prefix = Buffer.concat([Buffer.from('noise '), PNG_SIGNATURE, Buffer.from(' more '), PNG_SIGNATURE]);
+        expect(extractPng(Buffer.concat([prefix, PNG]))).toEqual({ png: PNG, prefix });
     });
 });
 
@@ -177,6 +208,16 @@ describe('ScreenshotApi', () => {
         const execOut = vi.fn().mockResolvedValue(Buffer.from('Error opening display\n'));
         const r = makeRes();
         await api(execOut).handle(makeReq('POST', `${SCREENSHOT_PATH}?udid=S1`), r.res);
+        expect(r.getStatus()).toBe(502);
+        expect(String(r.getJson()?.['error'])).toMatch(/did not return a PNG/);
+    });
+
+    it.each([
+        ['a bare signature', PNG_SIGNATURE],
+        ['a truncated PNG', PNG.subarray(0, -1)],
+    ])('answers 502 for %s', async (_name, output) => {
+        const r = makeRes();
+        await api(vi.fn().mockResolvedValue(output)).handle(makeReq('POST', `${SCREENSHOT_PATH}?udid=S1`), r.res);
         expect(r.getStatus()).toBe(502);
         expect(String(r.getJson()?.['error'])).toMatch(/did not return a PNG/);
     });
@@ -265,6 +306,73 @@ describe('ScreenshotApi', () => {
         const r = makeRes();
         await screenshots.handle(makeReq('POST', `${SCREENSHOT_PATH}?udid=S1`), r.res);
         expect(r.getStatus()).toBe(200);
+    });
+
+    /** Fail a capture of S1 whose killed adb has not been seen to end. */
+    async function failWithAdbStillEnding() {
+        let end: (proven: boolean) => void = () => undefined;
+        const childEnded = new Promise<boolean>((resolve) => {
+            end = resolve;
+        });
+        const execOut = vi
+            .fn()
+            .mockRejectedValueOnce(new AdbExecError('timeout', '/deps/adb', [], undefined, childEnded))
+            .mockResolvedValue(PNG);
+        const screenshots = api(execOut);
+        const capture = async () => {
+            const r = makeRes();
+            await screenshots.handle(makeReq('POST', `${SCREENSHOT_PATH}?udid=S1`), r.res);
+            return r.getStatus();
+        };
+        // The client gets its answer without waiting for that end.
+        expect(await capture()).toBe(502);
+        expect(await capture()).toBe(409);
+        expect(execOut).toHaveBeenCalledTimes(1);
+        return { capture, end };
+    }
+
+    it('keeps the device until the killed adb has ended', async () => {
+        const { capture, end } = await failWithAdbStillEnding();
+        end(true);
+        await Promise.resolve();
+        expect(await capture()).toBe(200);
+        expect(loggedText()).not.toContain('end not proven');
+    });
+
+    it('frees the device when the end cannot be proven, and says so', async () => {
+        const { capture, end } = await failWithAdbStillEnding();
+        end(false);
+        await Promise.resolve();
+        expect(loggedText()).toContain('S1: adb is still running after the kill, end not proven');
+        expect(await capture()).toBe(200);
+    });
+
+    it('frees the device when the client leaves while the adb daemon is still starting', async () => {
+        let failStartup: (err: Error) => void = () => undefined;
+        const readiness = new Promise<void>((_resolve, reject) => {
+            failStartup = reject;
+        });
+        const adb = new AdbClient('/fake/screenshot/adb');
+        const ensureReady = vi
+            .spyOn(AdbDaemonManager.getInstance(adb.adbPath), 'ensureReady')
+            .mockReturnValue(readiness);
+        const screenshots = new ScreenshotApi(adb);
+
+        const left = makeRes();
+        const first = screenshots.handle(makeReq('POST', `${SCREENSHOT_PATH}?udid=S1`), left.res);
+        left.res.emit('close');
+        // Nothing but the disconnect can end this: the daemon is still starting.
+        await first;
+        expect(left.getStatus()).toBe(0);
+
+        const retry = makeRes();
+        const second = screenshots.handle(makeReq('POST', `${SCREENSHOT_PATH}?udid=S1`), retry.res);
+        expect(retry.getStatus()).toBe(0);
+        expect(ensureReady).toHaveBeenCalledTimes(2);
+
+        failStartup(new Error('adb never came up'));
+        await second;
+        expect(retry.getStatus()).toBe(502);
     });
 
     it.each(['GET', 'HEAD', 'PUT'])('answers 405 for %s', async (method) => {
