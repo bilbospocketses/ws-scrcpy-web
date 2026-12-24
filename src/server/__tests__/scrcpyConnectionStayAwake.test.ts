@@ -22,6 +22,11 @@ const h = vi.hoisted(() => ({
     settings: [] as string[],
     launches: [] as string[],
     infos: [] as string[],
+    /** What the phone answers when it is asked for its serial. */
+    serial: '',
+    /** How often it was asked, and when set, what the answer waits for. */
+    serialLookups: 0,
+    holdSerial: undefined as Promise<void> | undefined,
     /** When set, `settings get` waits for it. */
     holdGet: undefined as Promise<void> | undefined,
     /** When true, writing the setting never answers: the device is unreachable. */
@@ -31,6 +36,11 @@ const h = vi.hoisted(() => ({
 vi.mock('../AdbClient', () => ({
     AdbClient: class {
         async shell(serial: string, cmd: string): Promise<string> {
+            if (cmd === 'getprop ro.serialno') {
+                h.serialLookups++;
+                await h.holdSerial;
+                return h.serial;
+            }
             if (cmd.startsWith('getprop')) return '34';
             if (!cmd.startsWith('settings ')) return '';
             h.settings.push(`${serial} ${cmd}`);
@@ -140,6 +150,9 @@ beforeEach(() => {
     h.holdGet = undefined;
     h.hangWrites = false;
     udid = `phone-${++udidCount}`;
+    h.serial = udid;
+    h.serialLookups = 0;
+    h.holdSerial = undefined;
     vi.spyOn(steps, 'createTcpServer').mockResolvedValue({ server: { close() {} }, port: 1 });
     vi.spyOn(steps, 'acceptSockets').mockImplementation(async () => {
         const video = new FakeDeviceSocket();
@@ -281,6 +294,22 @@ describe('graceful shutdown puts a held setting back', () => {
         await shutdown(order);
 
         expect(order).toEqual(['kill-server with 0', 'backup store']);
+        expect(saved()).toEqual([]);
+    });
+
+    it('while the phone is still being asked for its serial: nothing is changed afterwards', async () => {
+        let answer!: () => void;
+        h.holdSerial = new Promise((resolve) => (answer = resolve));
+        await view({ stayAwake: true });
+        await waitFor(() => expect(h.serialLookups).toBe(1));
+        const order: string[] = [];
+
+        await shutdown(order);
+        expect(order).toEqual(['kill-server with 0', 'backup store']);
+
+        answer();
+        for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+        expect(h.settings).toEqual([]);
         expect(saved()).toEqual([]);
     });
 

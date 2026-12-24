@@ -33,13 +33,22 @@ function fakeSettings(initial: Record<string, unknown> = {}) {
     };
 }
 
+const SERIAL_LOOKUP = 'getprop ro.serialno';
+
 /**
  * A phone that holds the setting, and an adb that takes a moment to answer and
- * notices when two commands for the phone overlap.
+ * notices when two `settings` commands for the phone overlap. It answers a
+ * serial lookup at any address; those are listed in `lookups`, not `commands`.
  */
-function fakePhone(value: string) {
+function fakePhone(value: string, serial = SERIAL) {
     const phone = {
         value,
+        serial,
+        /** The address of every serial lookup. */
+        lookups: [] as string[],
+        /** Runs before a serial lookup is answered; throw or wait in it. */
+        beforeLookup: undefined as (() => Promise<void> | void) | undefined,
+        /** Every `settings` command. */
         commands: [] as string[],
         addresses: [] as string[],
         running: 0,
@@ -47,6 +56,11 @@ function fakePhone(value: string) {
         /** Runs before a command is carried out; throw or wait in it. */
         before: undefined as ((cmd: string) => Promise<void> | void) | undefined,
         shell: async (address: string, cmd: string): Promise<string> => {
+            if (cmd === SERIAL_LOOKUP) {
+                phone.lookups.push(address);
+                await phone.beforeLookup?.();
+                return `${phone.serial}\n`;
+            }
             phone.commands.push(cmd);
             phone.addresses.push(address);
             if (++phone.running > 1) phone.overlapped = true;
@@ -67,15 +81,25 @@ function fakePhone(value: string) {
 function setup(value = '0', initial: Record<string, unknown> = {}) {
     const settings = fakeSettings(initial);
     const phone = fakePhone(value);
-    const manager = new StayAwakeManager({ settings: () => settings, adb: () => phone });
+    const deps = { settings: () => settings, adb: () => phone };
+    const manager = new StayAwakeManager(deps);
+    // The tracker has read the phone's serial over USB, where it is the udid too.
+    trackerReads(SERIAL);
     /** Everything queued so far has run. */
-    const settled = async () => {
-        // A claim is filed one promise turn after acquire().
+    const settled = async (which = manager) => {
+        // A claim is filed a few promise turns after acquire().
         await new Promise((resolve) => setImmediate(resolve));
-        expect(await manager.drain(120_000)).toEqual([]);
+        expect(await which.drain(120_000)).toEqual([]);
     };
     const saved = () => settings.get(stayAwakeKey(SERIAL));
-    return { settings, phone, manager, settled, saved };
+    /** What the next server process starts with: the same store and phone, no memory. */
+    const restarted = () => new StayAwakeManager(deps);
+    return { settings, phone, manager, settled, saved, restarted };
+}
+
+/** The device tracker read `serial` on the transport at `address`. */
+function trackerReads(address: string, serial = SERIAL): void {
+    applyPendingLabels({} as never, address, serial);
 }
 
 beforeEach(() => {
@@ -293,8 +317,10 @@ describe('StayAwakeManager: several sessions on one device', () => {
         const settings = fakeSettings();
         const phones: Record<string, ReturnType<typeof fakePhone>> = {
             [SERIAL]: fakePhone('0'),
-            OTHER0PHONE: fakePhone('0'),
+            OTHER0PHONE: fakePhone('0', 'OTHER0PHONE'),
         };
+        trackerReads(SERIAL);
+        trackerReads('OTHER0PHONE', 'OTHER0PHONE');
         const manager = new StayAwakeManager({
             settings: () => settings,
             adb: () => ({ shell: (address, cmd) => phones[address]!.shell(address, cmd) }),
@@ -359,6 +385,32 @@ describe('StayAwakeManager: released before it was turned on', () => {
         sighted();
         await settled();
         expect(phone.commands).toEqual([]);
+        expect(phone.lookups).toEqual([]);
+    });
+
+    it('released while the phone is being asked for its serial: nothing is turned on, and no holder is left', async () => {
+        const { phone, manager, settled, saved } = setup('0');
+        let answer: (() => void) | undefined;
+        phone.beforeLookup = () => new Promise<void>((resolve) => (answer = resolve));
+        const hold = manager.acquire(WIFI);
+        await waitFor(() => expect(answer).toBeDefined());
+
+        hold.release();
+        // Nothing can come of the lookup any more, so a shutdown need not wait for it.
+        expect(await manager.drain(120_000)).toEqual([]);
+        answer!();
+        await settled();
+        expect(phone.commands).toEqual([]);
+        expect(saved()).toBeUndefined();
+
+        // Were it still a holder, this session's end would not restore.
+        const next = manager.acquire(SERIAL);
+        await settled();
+        next.release();
+        await settled();
+        expect(phone.commands).toEqual([GET, ON, put('0')]);
+        expect(phone.value).toBe('0');
+        expect(h.warnings).toEqual([]);
     });
 });
 
@@ -392,16 +444,19 @@ describe('StayAwakeManager: one device, whatever address it is reached at', () =
         expect(saved()).toBe('0');
     });
 
-    it('a claim filed under the address is joined, not duplicated, once the serial is known', async () => {
+    it('a session that starts before the tracker has read the serial asks the phone for it', async () => {
         const { settings, phone, manager, settled, saved } = setup('0');
+
         const early = manager.acquire(WIFI);
         await settled();
-        expect(settings.get(stayAwakeKey(WIFI))).toBe('0');
+        expect(phone.lookups).toEqual([WIFI]);
+        expect(saved()).toBe('0');
+        expect(settings.get(stayAwakeKey(WIFI))).toBeUndefined();
 
-        applyPendingLabels({} as never, WIFI, SERIAL);
+        trackerReads(WIFI);
         const late = manager.acquire(WIFI);
         await settled();
-        expect(saved()).toBeUndefined();
+        expect(phone.lookups).toEqual([WIFI]);
 
         early.release();
         await settled();
@@ -409,6 +464,113 @@ describe('StayAwakeManager: one device, whatever address it is reached at', () =
         late.release();
         await settled();
         expect(phone.value).toBe('0');
+        expect(saved()).toBeNull();
+    });
+
+    // Review round 1, case 1: the Wi-Fi session was filed under its address and
+    // the USB one under the serial, so the second saved our own 7.
+    it.each(['wifi', 'usb'] as const)(
+        'an early Wi-Fi session, then one over USB: one original, one queue, restored by the last (%s leaves first)',
+        async (firstOut) => {
+            const { settings, phone, manager, settled, saved } = setup('0');
+            const wifi = manager.acquire(WIFI);
+            await settled();
+            trackerReads(WIFI);
+            const usb = manager.acquire(SERIAL);
+            await settled();
+            expect(phone.commands).toEqual([GET, ON]);
+            expect(settings.set.mock.calls).toEqual([[stayAwakeKey(SERIAL), '0']]);
+
+            const [first, last] = firstOut === 'wifi' ? [wifi, usb] : [usb, wifi];
+            first.release();
+            await settled();
+            expect(phone.value).toBe('7');
+            expect(phone.commands).toEqual([GET, ON]);
+
+            last.release();
+            await settled();
+            expect(phone.value).toBe('0');
+            expect(phone.commands).toEqual([GET, ON, put('0')]);
+            expect(saved()).toBeNull();
+            expect(phone.overlapped).toBe(false);
+        },
+    );
+
+    it('two sessions being identified at once end up as holders of one device', async () => {
+        const { settings, phone, manager, settled, saved } = setup('0');
+        _resetPendingLabelsForTest();
+        const answers: (() => void)[] = [];
+        phone.beforeLookup = () => new Promise<void>((resolve) => answers.push(resolve));
+        const wifi = manager.acquire(WIFI);
+        const usb = manager.acquire(SERIAL);
+        await waitFor(() => expect(answers).toHaveLength(2));
+
+        for (const answer of answers) answer();
+        await settled();
+        expect(phone.commands).toEqual([GET, ON]);
+        expect(settings.set.mock.calls).toEqual([[stayAwakeKey(SERIAL), '0']]);
+
+        usb.release();
+        await settled();
+        expect(phone.value).toBe('7');
+        wifi.release();
+        await settled();
+        expect(phone.commands).toEqual([GET, ON, put('0')]);
+        expect(phone.value).toBe('0');
+        expect(saved()).toBeNull();
+        expect(phone.overlapped).toBe(false);
+    });
+});
+
+describe('StayAwakeManager: a phone that cannot be told from others is left alone', () => {
+    it.each(['', 'unknown', '0123456789ABCDEF', 'EMULATOR37X1X11X0'])(
+        'its serial is %j: no setting is read or changed, and the log says why, once',
+        async (serial) => {
+            const { settings, phone, manager, settled } = setup('0');
+            phone.serial = serial;
+
+            const hold = manager.acquire(WIFI);
+            await settled();
+            hold.release();
+            await settled();
+
+            expect(phone.lookups).toEqual([WIFI]);
+            expect(phone.commands).toEqual([]);
+            expect(settings.set).not.toHaveBeenCalled();
+            expect(h.warnings).toHaveLength(1);
+            expect(h.warnings[0]).toContain(WIFI);
+            expect(h.warnings[0]).toContain('not turned on');
+            expect(h.warnings[0]).toContain(JSON.stringify(serial));
+        },
+    );
+
+    it('it does not answer: the same', async () => {
+        const { settings, phone, manager, settled } = setup('0');
+        phone.beforeLookup = () => {
+            throw new Error('device offline');
+        };
+
+        manager.acquire(WIFI);
+        await settled();
+
+        expect(phone.commands).toEqual([]);
+        expect(settings.set).not.toHaveBeenCalled();
+        expect(h.warnings).toHaveLength(1);
+        expect(h.warnings[0]).toContain('device offline');
+    });
+
+    it('a shared serial the connect route noted for the address does not count either', async () => {
+        const { settings, phone, manager, settled } = setup('0');
+        phone.serial = '0123456789ABCDEF';
+        trackerReads(WIFI, '0123456789ABCDEF');
+
+        manager.acquire(WIFI);
+        manager.recover(WIFI);
+        await settled();
+
+        expect(phone.commands).toEqual([]);
+        expect(settings.set).not.toHaveBeenCalled();
+        expect(h.warnings).toHaveLength(1);
     });
 });
 
@@ -422,6 +584,42 @@ describe('StayAwakeManager: recovering what an earlier session left', () => {
         expect(phone.commands).toEqual([put('0')]);
         expect(saved()).toBeNull();
         expect(h.infos).toHaveLength(1);
+    });
+
+    // Review round 1, case 2: the value was saved under the Wi-Fi address, where
+    // nobody looked for it once the serial was known.
+    it.each(['the same server', 'a restarted server'])(
+        'an early Wi-Fi session whose restore failed is recovered at the same address by %s',
+        async (by) => {
+            const { phone, manager, settled, saved, restarted } = setup('0');
+            const hold = manager.acquire(WIFI);
+            await settled();
+            phone.before = () => {
+                throw new Error('device offline');
+            };
+            hold.release();
+            await settled();
+            expect(phone.value).toBe('7');
+            expect(saved()).toBe('0');
+
+            phone.before = undefined;
+            trackerReads(WIFI);
+            const recovering = by === 'the same server' ? manager : restarted();
+            recovering.recover(WIFI);
+            await settled(recovering);
+
+            expect(phone.value).toBe('0');
+            expect(saved()).toBeNull();
+        },
+    );
+
+    it('does nothing at an address whose serial is not known', async () => {
+        const { phone, manager, settled, saved } = setup('7', { [stayAwakeKey(SERIAL)]: '0' });
+        manager.recover(WIFI);
+        await settled();
+        expect(phone.commands).toEqual([]);
+        expect(phone.lookups).toEqual([]);
+        expect(saved()).toBe('0');
     });
 
     it('nothing saved means no adb command', async () => {

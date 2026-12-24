@@ -727,7 +727,7 @@ export class ScrcpyConnection extends Mw {
 
     /**
      * How long a stay-awake claim waits for the tracker to read which device
-     * answers at this address before it is filed under the address itself.
+     * answers at this address before it asks the device itself.
      */
     private static readonly STAY_AWAKE_SERIAL_WAIT_MS = 3000;
 

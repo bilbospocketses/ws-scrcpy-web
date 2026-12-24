@@ -1,3 +1,4 @@
+import { isUniqueSerial } from '../common/deviceSerial';
 import { AdbClient } from './AdbClient';
 import { serialReadOn } from './api/pendingLabels';
 import { Config } from './Config';
@@ -19,9 +20,13 @@ import { Logger } from './Logger';
  * or a device that drops off mid-stream, leaves a record: `recover` puts the
  * value back when the device is next seen (ControlCenter calls it).
  *
- * Everything is keyed by the device's real serial, because one phone can be
- * connected over USB and Wi-Fi at once and keeps its serial when its address
- * changes. Commands still go to the address the caller is using.
+ * Everything is keyed by the device's real serial, and only by it, because one
+ * phone can be connected over USB and Wi-Fi at once and keeps its serial when
+ * its address changes. The setting is never changed before the serial is known:
+ * a value saved under an address would not be found by the phone's other
+ * sessions, which would save our own 7 as the original, nor by `recover`. A
+ * device with no serial of its own is left alone. Commands still go to the
+ * address the caller is using.
  */
 const SETTING = 'stay_on_while_plugged_in';
 /** AC (1), USB (2) and wireless (4) chargers together. */
@@ -69,6 +74,16 @@ function isOriginal(value: unknown): value is string {
     return typeof value === 'string' && (value === UNSET || /^\d+$/.test(value));
 }
 
+/**
+ * The serial already read on the transport at `udid`, if it names one device.
+ * Checked here because the connect route notes any serial the device reports,
+ * placeholders that many devices share included.
+ */
+function knownSerial(udid: string): string | undefined {
+    const serial = serialReadOn(udid);
+    return isUniqueSerial(serial) ? serial : undefined;
+}
+
 export class StayAwakeManager {
     private readonly log = Logger.for('StayAwake');
     private readonly devices = new Map<string, DeviceState>();
@@ -81,7 +96,7 @@ export class StayAwakeManager {
      * reaches the caller, because a stream is worth having without it.
      *
      * `sighted` settles once the tracker has read which device answers at
-     * `udid`, so that the claim is filed under its serial.
+     * `udid`, or has taken too long; the device is then asked itself.
      */
     public acquire(udid: string, sighted: Promise<unknown> = Promise.resolve()): StayAwakeHold {
         let released = false;
@@ -97,9 +112,20 @@ export class StayAwakeManager {
                 this.enqueue(held, () => this.restoreIfUnheld(held, udid));
             },
         };
-        const file = () => {
+        const file = async () => {
             if (released) return;
-            const held = this.stateFor(udid);
+            let serial: string;
+            try {
+                serial = knownSerial(udid) ?? (await this.askSerial(udid));
+            } catch (err) {
+                if (!released) this.warnNotTurnedOn(udid, err);
+                return;
+            }
+            // Released while the device was asked: nothing may change any more.
+            // From here to the end nothing is awaited, so sessions identified
+            // at the same moment still find one state.
+            if (released) return;
+            const held = this.stateFor(serial);
             device = held;
             held.holders.add(hold);
             this.enqueue(held, () => this.turnOn(held, hold, udid));
@@ -111,10 +137,13 @@ export class StayAwakeManager {
     /**
      * Put back a value an earlier session left behind on the device at `udid`,
      * unless a live session is keeping it awake. Does nothing, and runs no adb
-     * command, when nothing is saved for the device.
+     * command, when nothing is saved for the device or its serial is not known
+     * yet; the tracker calls again once it has read it.
      */
     public recover(udid: string): void {
-        const device = this.stateFor(udid);
+        const serial = knownSerial(udid);
+        if (!serial) return;
+        const device = this.stateFor(serial);
         this.enqueue(device, () => this.restoreIfUnheld(device, udid));
     }
 
@@ -122,6 +151,10 @@ export class StayAwakeManager {
      * Wait until every queued step has run, or `timeoutMs` has passed. Returns
      * the devices whose steps had not finished, which a shutdown leaves for
      * `recover` at the next start.
+     *
+     * A device still being asked for its serial is not waited for. A shutdown
+     * releases every session before it drains, and a released session changes
+     * nothing when its answer comes (`acquire`).
      */
     public async drain(timeoutMs: number): Promise<string[]> {
         const busy = () => [...this.devices.values()].filter((device) => device.pending > 0);
@@ -142,17 +175,31 @@ export class StayAwakeManager {
         return busy().map((device) => device.key);
     }
 
-    private stateFor(udid: string): DeviceState {
-        const key = serialReadOn(udid) ?? udid;
-        // Filed under the address because the serial was not known in time: the
-        // sessions that follow join that entry instead of reading our own 7 as
-        // the device's original.
-        const byAddress = this.devices.get(udid);
-        const known = byAddress?.holders.size ? byAddress : this.devices.get(key);
+    /** The serial from the device itself; throws when it gives none that names one device. */
+    private async askSerial(udid: string): Promise<string> {
+        const serial = (await this.deps.adb().shell(udid, 'getprop ro.serialno')).trim();
+        if (!isUniqueSerial(serial)) {
+            throw new Error(`the device has no serial of its own (it reports ${JSON.stringify(serial)})`);
+        }
+        return serial;
+    }
+
+    private stateFor(serial: string): DeviceState {
+        const known = this.devices.get(serial);
         if (known) return known;
-        const device: DeviceState = { key, holders: new Set(), on: false, tail: Promise.resolve(), pending: 0 };
-        this.devices.set(key, device);
+        const device: DeviceState = {
+            key: serial,
+            holders: new Set(),
+            on: false,
+            tail: Promise.resolve(),
+            pending: 0,
+        };
+        this.devices.set(serial, device);
         return device;
+    }
+
+    private warnNotTurnedOn(device: string, err: unknown): void {
+        this.log.warn(`${device}: stay awake not turned on for this session: ${(err as Error).message}`);
     }
 
     private enqueue(device: DeviceState, step: () => Promise<void>): void {
@@ -189,7 +236,7 @@ export class StayAwakeManager {
             // Without the old value there is no way back, so the setting is
             // left alone for this session.
             device.holders.delete(hold);
-            this.log.warn(`${device.key}: stay awake not turned on for this session: ${(err as Error).message}`);
+            this.warnNotTurnedOn(device.key, err);
             return;
         }
         // A write that fails here may still have reached the device, so the
