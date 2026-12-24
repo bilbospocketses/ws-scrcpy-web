@@ -21,15 +21,9 @@ afterEach(() => {
 });
 
 describe('fullResScreenshotUrl', () => {
-    it('builds the device route and omits the default display', () => {
+    it('builds the device route', () => {
         expect(fullResScreenshotUrl('R58N336CRYD')).toBe('/api/devices/screenshot?udid=R58N336CRYD');
-        expect(fullResScreenshotUrl('R58N336CRYD', 0)).toBe('/api/devices/screenshot?udid=R58N336CRYD');
-    });
-
-    it('adds a non-zero display id', () => {
-        expect(fullResScreenshotUrl('10.0.0.5:5555', 2)).toBe(
-            '/api/devices/screenshot?udid=10.0.0.5%3A5555&displayId=2',
-        );
+        expect(fullResScreenshotUrl('10.0.0.5:5555')).toBe('/api/devices/screenshot?udid=10.0.0.5%3A5555');
     });
 });
 
@@ -47,15 +41,23 @@ describe('captureFullResolutionScreenshot', () => {
             clicked = this;
         });
 
-        await captureFullResolutionScreenshot('R58N336CRYD', 'SM-A515F', 2);
+        await captureFullResolutionScreenshot('R58N336CRYD', 'SM-A515F', 0);
 
-        expect(fetch).toHaveBeenCalledWith('/api/devices/screenshot?udid=R58N336CRYD&displayId=2', {
+        expect(fetch).toHaveBeenCalledWith('/api/devices/screenshot?udid=R58N336CRYD', {
+            method: 'POST',
             cache: 'no-store',
         });
         expect(create).toHaveBeenCalledWith(blob);
         expect(clicked?.href).toBe('blob:mock-screenshot');
         expect(clicked?.download).toContain('SM-A515F');
         expect(clicked?.download).toMatch(/\.png$/);
+    });
+
+    it('refuses any display but the main one before sending a request', async () => {
+        await expect(captureFullResolutionScreenshot('S1', 'Phone', 2)).rejects.toThrow(
+            'full-resolution screenshots work on the main display only',
+        );
+        expect(fetch).not.toHaveBeenCalled();
     });
 
     it('surfaces the server error text', async () => {

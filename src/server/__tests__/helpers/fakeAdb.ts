@@ -1,0 +1,102 @@
+import type { ChildProcess } from 'child_process';
+import * as fs from 'fs';
+import * as path from 'path';
+
+/**
+ * A fake adb that is a REAL child process, for tests of what AdbClient does
+ * with one: pipes, exit codes, kill.
+ *
+ * It is a node script, and no single file is directly spawnable as a script on
+ * Windows, Linux and macOS alike (a shebang means nothing to Windows, and node
+ * refuses to spawn a `.cmd` without a shell). So the test file mocks
+ * `child_process` with `withFakeAdb`, whose `spawn` runs a `.cjs` "binary" as
+ * `node <script> ...args`. Everything else about the spawn is untouched:
+ *
+ *     vi.mock('child_process', async (importOriginal) => {
+ *         const { withFakeAdb } = await import('./helpers/fakeAdb');
+ *         return withFakeAdb(await importOriginal<typeof import('child_process')>());
+ *     });
+ *
+ * The device serial picks the behavior (see the script), because a caller such
+ * as ScreenshotApi fixes every other argument.
+ */
+
+/** The PNG signature plus bytes a text-mode pipe would mangle. */
+export const FAKE_PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x0d, 0x0a, 0xff, 0x00]);
+
+const SCRIPT = `
+const fs = require('fs');
+const path = require('path');
+if (process.argv[2] === 'start-server') process.exit(0);
+const mode = process.argv[3];
+const hang = () => setInterval(() => {}, 1000);
+
+if (mode === 'ok') {
+    process.stdout.write(Buffer.from('${FAKE_PNG.toString('hex')}', 'hex'));
+} else if (mode === 'args') {
+    process.stdout.write(JSON.stringify(process.argv.slice(2)));
+} else if (mode === 'hang') {
+    // Some output, then nothing, forever.
+    process.stdout.write('x');
+    hang();
+} else if (mode === 'steps') {
+    // One byte each time the test creates the next step-<n> file beside this
+    // script: to stdout for an even step, to stderr for an odd one. Ends after
+    // the step the test names 'last'.
+    let step = 0;
+    setInterval(() => {
+        if (fs.existsSync(path.join(__dirname, 'last'))) process.exit(0);
+        if (!fs.existsSync(path.join(__dirname, 'step-' + step))) return;
+        (step % 2 === 0 ? process.stdout : process.stderr).write('x');
+        step++;
+    }, 5);
+} else if (mode === 'flood') {
+    // Never ends by itself.
+    const chunk = Buffer.alloc(1024 * 1024);
+    const pump = () => { while (process.stdout.write(chunk)); };
+    process.stdout.on('drain', pump);
+    pump();
+} else if (mode === 'fail') {
+    process.stdout.write('partial');
+    process.stderr.write("error: device 'fail' not found");
+    process.exitCode = 1;
+}
+`;
+
+/** Every fake adb started, oldest first, `start-server` runs excluded. */
+export const spawned: ChildProcess[] = [];
+
+/** Write the fake adb into `dir` and return the path to use as `adbPath`. */
+export function writeFakeAdb(dir: string): string {
+    const file = path.join(dir, 'fake-adb.cjs');
+    fs.writeFileSync(file, SCRIPT);
+    return file;
+}
+
+/** `child_process` with a `spawn` that can run the fake adb. */
+export function withFakeAdb(actual: typeof import('child_process')): typeof import('child_process') {
+    const spawn = (command: string, args: readonly string[], options: import('child_process').SpawnOptions) => {
+        if (!command.endsWith('.cjs')) return actual.spawn(command, args, options);
+        const child = actual.spawn(process.execPath, [command, ...args], options);
+        if (args[0] !== 'start-server') spawned.push(child);
+        return child;
+    };
+    return { ...actual, spawn: spawn as unknown as typeof actual.spawn };
+}
+
+/** Resolves when the operating system reports that the child has exited. */
+export function exited(child: ChildProcess): Promise<void> {
+    if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+    return new Promise((resolve) => child.once('exit', () => resolve()));
+}
+
+/** afterEach: stop whatever a failed test left running, and forget them all. */
+export async function stopFakeAdbs(): Promise<void> {
+    for (const child of spawned.splice(0)) {
+        const gone = exited(child);
+        // A child that never started has no pid and will never report an exit.
+        if (child.pid === undefined) continue;
+        child.kill('SIGKILL');
+        await gone;
+    }
+}

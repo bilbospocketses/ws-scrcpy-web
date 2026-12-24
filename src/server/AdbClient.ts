@@ -18,7 +18,7 @@ export interface MdnsDevice {
     port: number;
 }
 
-export type AdbExecErrorKind = 'timeout' | 'spawn' | 'exit' | 'unknown';
+export type AdbExecErrorKind = 'timeout' | 'spawn' | 'exit' | 'aborted' | 'unknown';
 
 /**
  * Typed error thrown by AdbClient on any failure path. Carries the resolved
@@ -247,16 +247,26 @@ export class AdbClient {
      * avoids the device shell's PTY/newline mangling, which is exactly what a
      * binary payload such as `screencap -p` needs. The output is capped at
      * 32 MiB so a misbehaving command cannot exhaust the server's memory.
+     *
+     * `noProgressMs` is how long adb may produce NOTHING, on stdout or stderr,
+     * before it is killed (AdbExecError 'timeout'). It is not a limit on the
+     * whole transfer: a slow link that still delivers bytes is left alone.
+     *
+     * Aborting `signal` kills adb and rejects with AdbExecError 'aborted'.
      */
-    async execOut(serial: string, args: string[], timeoutMs: number = DEFAULT_TIMEOUT_MS.shell): Promise<Buffer> {
+    async execOut(serial: string, args: string[], noProgressMs: number, signal?: AbortSignal): Promise<Buffer> {
         assertSerial(serial);
         await this.daemon.ensureReady();
-        return this.spawnBuffer(['-s', serial, 'exec-out', ...args], timeoutMs);
+        return this.spawnBuffer(['-s', serial, 'exec-out', ...args], noProgressMs, signal);
     }
 
-    private spawnBuffer(args: string[], timeoutMs: number): Promise<Buffer> {
+    private spawnBuffer(args: string[], noProgressMs: number, signal?: AbortSignal): Promise<Buffer> {
         const MAX_BUFFER = 32 * 1024 * 1024;
         return new Promise((resolve, reject) => {
+            if (signal?.aborted) {
+                reject(new AdbExecError('aborted', this.adbPath, args));
+                return;
+            }
             const child = spawn(this.adbPath, args, {
                 cwd: this.cwd,
                 stdio: ['ignore', 'pipe', 'pipe'],
@@ -268,7 +278,8 @@ export class AdbClient {
             const finish = (fn: () => void): void => {
                 if (settled) return;
                 settled = true;
-                clearTimeout(timer);
+                clearTimeout(noProgressTimer);
+                signal?.removeEventListener('abort', onAbort);
                 fn();
             };
             const fail = (kind: AdbExecErrorKind, cause?: unknown): void => {
@@ -277,10 +288,16 @@ export class AdbClient {
                     reject(new AdbExecError(kind, this.adbPath, args, cause));
                 });
             };
-            const timer = setTimeout(() => fail('timeout'), timeoutMs);
-            timer.unref?.();
+            const onAbort = (): void => fail('aborted');
+            signal?.addEventListener('abort', onAbort, { once: true });
+            const noProgressTimer = setTimeout(
+                () => fail('timeout', new Error(`no output for ${noProgressMs} ms`)),
+                noProgressMs,
+            );
+            noProgressTimer.unref();
             child.stdout.on('data', (chunk: Buffer) => {
                 if (settled) return;
+                noProgressTimer.refresh();
                 size += chunk.length;
                 if (size > MAX_BUFFER) {
                     fail('unknown', new Error(`adb output exceeded ${MAX_BUFFER} bytes`));
@@ -289,30 +306,24 @@ export class AdbClient {
                 chunks.push(chunk);
             });
             child.stderr.on('data', (chunk: Buffer) => {
+                if (settled) return;
+                noProgressTimer.refresh();
                 if (stderr.length < 8192) stderr += chunk.toString();
             });
             child.on('error', (err) => {
                 const e = err as NodeJS.ErrnoException;
                 fail(e.code === 'ENOENT' || e.code === 'EACCES' ? 'spawn' : 'unknown', err);
             });
-            child.on('close', (code, signal) => {
+            child.on('close', (code, killedBy) => {
+                // Our own kills settle in `fail`, so a signal seen here came
+                // from something else and is not a timeout.
                 finish(() => {
                     if (code === 0) {
                         resolve(Buffer.concat(chunks));
                         return;
                     }
-                    if (signal === 'SIGKILL') {
-                        reject(new AdbExecError('timeout', this.adbPath, args, new Error(stderr.trim())));
-                        return;
-                    }
-                    reject(
-                        new AdbExecError(
-                            'exit',
-                            this.adbPath,
-                            args,
-                            new Error(stderr.trim() || `adb exited with code ${code}`),
-                        ),
-                    );
+                    const ending = killedBy ? `adb was killed by ${killedBy}` : `adb exited with code ${code}`;
+                    reject(new AdbExecError('exit', this.adbPath, args, new Error(stderr.trim() || ending)));
                 });
             });
         });

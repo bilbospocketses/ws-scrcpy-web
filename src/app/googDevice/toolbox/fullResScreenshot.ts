@@ -4,12 +4,10 @@
  * and leaves no file on the device.
  */
 
-export function fullResScreenshotUrl(udid: string, displayId?: number): string {
-    const params = new URLSearchParams({ udid });
-    if (typeof displayId === 'number' && displayId > 0) {
-        params.set('displayId', String(displayId));
-    }
-    return `/api/devices/screenshot?${params.toString()}`;
+import { DisplayInfo } from '../../DisplayInfo';
+
+export function fullResScreenshotUrl(udid: string): string {
+    return `/api/devices/screenshot?${new URLSearchParams({ udid }).toString()}`;
 }
 
 async function errorMessage(response: Response): Promise<string> {
@@ -22,12 +20,21 @@ async function errorMessage(response: Response): Promise<string> {
     return `screenshot failed (HTTP ${response.status})`;
 }
 
+/**
+ * `displayId` is the display being streamed. Only the main one can be captured:
+ * screencap names displays by a different id than scrcpy does, so for any other
+ * the server would save the main display's picture instead.
+ */
 export async function captureFullResolutionScreenshot(
     udid: string,
     deviceName: string,
-    displayId?: number,
+    displayId: number = DisplayInfo.DEFAULT_DISPLAY,
 ): Promise<void> {
-    const response = await fetch(fullResScreenshotUrl(udid, displayId), { cache: 'no-store' });
+    if (displayId !== DisplayInfo.DEFAULT_DISPLAY) {
+        throw new Error('full-resolution screenshots work on the main display only');
+    }
+    // POST: the server refuses anything an image tag on another page could send.
+    const response = await fetch(fullResScreenshotUrl(udid), { method: 'POST', cache: 'no-store' });
     if (!response.ok) {
         throw new Error(await errorMessage(response));
     }

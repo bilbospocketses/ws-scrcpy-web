@@ -1,9 +1,22 @@
+import { EventEmitter } from 'events';
 import type { IncomingMessage, ServerResponse } from 'http';
-import { describe, expect, it, vi } from 'vitest';
-import type { AdbClient } from '../AdbClient';
-import { buildScreencapArgs, isPng, SCREENSHOT_PATH, SCREENSHOT_TIMEOUT_MS, ScreenshotApi } from '../api/ScreenshotApi';
+import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest';
+import { type AdbClient, AdbExecError, type AdbExecErrorKind } from '../AdbClient';
+import {
+    buildScreencapArgs,
+    extractPng,
+    SCREENSHOT_NO_PROGRESS_MS,
+    SCREENSHOT_PATH,
+    ScreenshotApi,
+} from '../api/ScreenshotApi';
+import { Logger } from '../Logger';
 
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01, 0x02]);
+
+// What Android 14+ screencap prints to stderr on a device with several
+// physical displays; adbd merges it into stdout ahead of the PNG.
+const MULTI_DISPLAY_WARNING =
+    '[Warning] Multiple displays were found, but no display id was specified! Defaulting to the first display found.\n';
 
 function makeReq(method: string, url: string): IncomingMessage {
     return { method, url, headers: {} } as unknown as IncomingMessage;
@@ -13,7 +26,8 @@ function makeRes() {
     let status = 0;
     const headers: Record<string, string> = {};
     let body: Buffer | undefined;
-    const res = {
+    const res = Object.assign(new EventEmitter(), {
+        writableEnded: false,
         writeHead(code: number, h?: Record<string, string>) {
             status = code;
             if (h) {
@@ -25,11 +39,12 @@ function makeRes() {
             headers[name.toLowerCase()] = value;
         },
         end(chunk?: Buffer | string) {
+            res.writableEnded = true;
             if (chunk !== undefined) body = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         },
-    } as unknown as ServerResponse;
+    });
     return {
-        res,
+        res: res as unknown as ServerResponse,
         getStatus: () => status,
         getHeader: (name: string) => headers[name.toLowerCase()],
         getBody: () => body,
@@ -41,25 +56,44 @@ function api(execOut: ReturnType<typeof vi.fn>): ScreenshotApi {
     return new ScreenshotApi({ execOut } as unknown as AdbClient);
 }
 
+let logged: MockInstance[];
+const loggedText = () => logged.flatMap((spy) => spy.mock.calls.flat().map(String)).join('\n');
+
+beforeEach(() => {
+    logged = (['info', 'warn', 'error'] as const).map((level) =>
+        vi.spyOn(Logger.prototype, level).mockImplementation(() => {}),
+    );
+});
+
+afterEach(() => {
+    vi.restoreAllMocks();
+});
+
 describe('buildScreencapArgs', () => {
     it('captures the default display to stdout', () => {
         expect(buildScreencapArgs()).toEqual(['screencap', '-p']);
-        expect(buildScreencapArgs(0)).toEqual(['screencap', '-p']);
-    });
-
-    it('passes -d for a non-zero display', () => {
-        expect(buildScreencapArgs(2)).toEqual(['screencap', '-p', '-d', '2']);
     });
 });
 
-describe('isPng', () => {
+describe('extractPng', () => {
     it('accepts the PNG signature', () => {
-        expect(isPng(PNG)).toBe(true);
+        expect(extractPng(PNG)).toEqual({ png: PNG, prefix: Buffer.alloc(0) });
     });
 
     it('rejects short or non-PNG data', () => {
-        expect(isPng(Buffer.from([0x89, 0x50]))).toBe(false);
-        expect(isPng(Buffer.from('Error opening display'))).toBe(false);
+        expect(extractPng(Buffer.from([0x89, 0x50]))).toBeUndefined();
+        expect(extractPng(Buffer.from('Error opening display'))).toBeUndefined();
+    });
+
+    it('separates text printed ahead of the PNG', () => {
+        const prefix = Buffer.from(MULTI_DISPLAY_WARNING);
+        expect(extractPng(Buffer.concat([prefix, PNG]))).toEqual({ png: PNG, prefix });
+    });
+
+    it('looks for the signature in the first 8 KB only', () => {
+        const atTheEdge = Buffer.alloc(8192 - 8, 'x');
+        expect(extractPng(Buffer.concat([atTheEdge, PNG]))?.png).toEqual(PNG);
+        expect(extractPng(Buffer.concat([atTheEdge, Buffer.from('x'), PNG]))).toBeUndefined();
     });
 });
 
@@ -68,27 +102,55 @@ describe('ScreenshotApi', () => {
         const execOut = vi.fn().mockResolvedValue(PNG);
         const r = makeRes();
 
-        await api(execOut).handle(makeReq('GET', `${SCREENSHOT_PATH}?udid=S1`), r.res);
+        await api(execOut).handle(makeReq('POST', `${SCREENSHOT_PATH}?udid=S1`), r.res);
 
         expect(r.getStatus()).toBe(200);
         expect(r.getHeader('content-type')).toBe('image/png');
         expect(r.getHeader('content-length')).toBe(String(PNG.length));
         expect(r.getHeader('cache-control')).toBe('no-store');
         expect(r.getBody()).toEqual(PNG);
-        expect(execOut).toHaveBeenCalledWith('S1', ['screencap', '-p'], SCREENSHOT_TIMEOUT_MS);
+        expect(execOut).toHaveBeenCalledWith(
+            'S1',
+            ['screencap', '-p'],
+            SCREENSHOT_NO_PROGRESS_MS,
+            expect.any(AbortSignal),
+        );
+        expect(loggedText()).toBe('');
     });
 
-    it('passes the stream display id through', async () => {
+    it('returns only the PNG when screencap prints a warning first, and logs the warning', async () => {
+        const execOut = vi.fn().mockResolvedValue(Buffer.concat([Buffer.from(MULTI_DISPLAY_WARNING), PNG]));
+        const r = makeRes();
+
+        await api(execOut).handle(makeReq('POST', `${SCREENSHOT_PATH}?udid=S1`), r.res);
+
+        expect(r.getStatus()).toBe(200);
+        expect(r.getHeader('content-length')).toBe(String(PNG.length));
+        expect(r.getBody()).toEqual(PNG);
+        expect(loggedText()).toContain(MULTI_DISPLAY_WARNING.trim());
+    });
+
+    it('accepts the main display named explicitly', async () => {
         const execOut = vi.fn().mockResolvedValue(PNG);
         const r = makeRes();
-        await api(execOut).handle(makeReq('GET', `${SCREENSHOT_PATH}?udid=S1&displayId=2`), r.res);
-        expect(execOut).toHaveBeenCalledWith('S1', ['screencap', '-p', '-d', '2'], SCREENSHOT_TIMEOUT_MS);
+        await api(execOut).handle(makeReq('POST', `${SCREENSHOT_PATH}?udid=S1&displayId=0`), r.res);
+        expect(r.getStatus()).toBe(200);
+        expect(execOut.mock.calls[0]?.[1]).toEqual(['screencap', '-p']);
+    });
+
+    it('refuses any other display: its id means something else to screencap', async () => {
+        const execOut = vi.fn().mockResolvedValue(PNG);
+        const r = makeRes();
+        await api(execOut).handle(makeReq('POST', `${SCREENSHOT_PATH}?udid=S1&displayId=2`), r.res);
+        expect(r.getStatus()).toBe(400);
+        expect(r.getJson()).toEqual({ error: 'full-resolution screenshots work on the main display only' });
+        expect(execOut).not.toHaveBeenCalled();
     });
 
     it('requires udid', async () => {
         const execOut = vi.fn();
         const r = makeRes();
-        await api(execOut).handle(makeReq('GET', SCREENSHOT_PATH), r.res);
+        await api(execOut).handle(makeReq('POST', SCREENSHOT_PATH), r.res);
         expect(r.getStatus()).toBe(400);
         expect(r.getJson()).toEqual({ error: 'udid is required' });
         expect(execOut).not.toHaveBeenCalled();
@@ -97,7 +159,7 @@ describe('ScreenshotApi', () => {
     it('rejects an invalid device id before invoking adb', async () => {
         const execOut = vi.fn();
         const r = makeRes();
-        await api(execOut).handle(makeReq('GET', `${SCREENSHOT_PATH}?udid=-bad`), r.res);
+        await api(execOut).handle(makeReq('POST', `${SCREENSHOT_PATH}?udid=-bad`), r.res);
         expect(r.getStatus()).toBe(400);
         expect(execOut).not.toHaveBeenCalled();
     });
@@ -105,33 +167,113 @@ describe('ScreenshotApi', () => {
     it('rejects a malformed display id', async () => {
         const execOut = vi.fn();
         const r = makeRes();
-        await api(execOut).handle(makeReq('GET', `${SCREENSHOT_PATH}?udid=S1&displayId=2x`), r.res);
+        await api(execOut).handle(makeReq('POST', `${SCREENSHOT_PATH}?udid=S1&displayId=2x`), r.res);
         expect(r.getStatus()).toBe(400);
+        expect(r.getJson()).toEqual({ error: 'displayId must be a non-negative integer' });
         expect(execOut).not.toHaveBeenCalled();
     });
 
     it('answers 502 when screencap returns something other than PNG', async () => {
         const execOut = vi.fn().mockResolvedValue(Buffer.from('Error opening display\n'));
         const r = makeRes();
-        await api(execOut).handle(makeReq('GET', `${SCREENSHOT_PATH}?udid=S1`), r.res);
+        await api(execOut).handle(makeReq('POST', `${SCREENSHOT_PATH}?udid=S1`), r.res);
         expect(r.getStatus()).toBe(502);
         expect(String(r.getJson()?.['error'])).toMatch(/did not return a PNG/);
     });
 
-    it('answers 502 with the adb failure text', async () => {
-        const execOut = vi.fn().mockRejectedValue(new Error('adb exit (path=/deps/adb, args="exec-out screencap -p")'));
-        const r = makeRes();
-        await api(execOut).handle(makeReq('GET', `${SCREENSHOT_PATH}?udid=S1`), r.res);
-        expect(r.getStatus()).toBe(502);
-        expect(r.getJson()?.['error']).toBe('adb exit (path=/deps/adb, args="exec-out screencap -p")');
-    });
-
-    it('answers 405 for non-GET', async () => {
-        const execOut = vi.fn();
+    it('logs the first 300 characters of output that is not a PNG, without control characters', async () => {
+        const text = `\u001b[31mError opening\r\ndisplay\u0000\u0007 ${'y'.repeat(400)}`;
+        const execOut = vi.fn().mockResolvedValue(Buffer.from(text));
         const r = makeRes();
         await api(execOut).handle(makeReq('POST', `${SCREENSHOT_PATH}?udid=S1`), r.res);
+
+        const line = loggedText();
+        expect(line).toContain('Error opening display');
+        expect(line).not.toMatch(/\p{Cc}/u);
+        const shown = line.slice(line.indexOf('[31mError'));
+        expect(shown).toHaveLength(300);
+    });
+
+    it.each<[AdbExecErrorKind, string]>([
+        ['timeout', 'adb stopped answering while taking the screenshot'],
+        ['spawn', 'adb could not be started'],
+        ['exit', 'adb could not take the screenshot (the device may be offline or unauthorized)'],
+        ['unknown', 'the screenshot failed'],
+    ])('answers 502 with a fixed message for an adb %s failure, and logs the detail', async (kind, message) => {
+        const failure = new AdbExecError(kind, '/deps/adb', ['exec-out', 'screencap'], new Error('device said no'));
+        const r = makeRes();
+        await api(vi.fn().mockRejectedValue(failure)).handle(makeReq('POST', `${SCREENSHOT_PATH}?udid=S1`), r.res);
+
+        expect(r.getStatus()).toBe(502);
+        expect(r.getJson()).toEqual({ error: message });
+        expect(r.getBody()?.toString()).not.toContain('/deps/adb');
+        expect(loggedText()).toContain('/deps/adb');
+        expect(loggedText()).toContain('device said no');
+    });
+
+    it('answers 502 with a fixed message for an error that did not come from adb', async () => {
+        const r = makeRes();
+        await api(vi.fn().mockRejectedValue(new Error('ENOENT /deps/adb'))).handle(
+            makeReq('POST', `${SCREENSHOT_PATH}?udid=S1`),
+            r.res,
+        );
+        expect(r.getStatus()).toBe(502);
+        expect(r.getJson()).toEqual({ error: 'the screenshot failed' });
+        expect(loggedText()).toContain('ENOENT /deps/adb');
+    });
+
+    it('takes one capture per device at a time', async () => {
+        const finish: ((png: Buffer) => void)[] = [];
+        const execOut = vi.fn(() => new Promise<Buffer>((resolve) => finish.push(resolve)));
+        const screenshots = api(execOut);
+        const capture = (udid: string) => {
+            const r = makeRes();
+            return { r, done: screenshots.handle(makeReq('POST', `${SCREENSHOT_PATH}?udid=${udid}`), r.res) };
+        };
+
+        const first = capture('S1');
+        const second = capture('S1');
+        await second.done;
+        expect(second.r.getStatus()).toBe(409);
+        expect(second.r.getJson()).toEqual({
+            error: 'a full-resolution screenshot of this device is already being taken',
+        });
+        expect(execOut).toHaveBeenCalledTimes(1);
+
+        // Another device is not held up.
+        const other = capture('S2');
+        expect(execOut).toHaveBeenCalledTimes(2);
+
+        finish[0]!(PNG);
+        finish[1]!(PNG);
+        await Promise.all([first.done, other.done]);
+        expect(first.r.getStatus()).toBe(200);
+        expect(other.r.getStatus()).toBe(200);
+
+        // The first capture is over, so the device is free again.
+        const third = capture('S1');
+        expect(execOut).toHaveBeenCalledTimes(3);
+        finish[2]!(PNG);
+        await third.done;
+        expect(third.r.getStatus()).toBe(200);
+    });
+
+    it('frees the device after a failed capture', async () => {
+        const execOut = vi.fn().mockRejectedValueOnce(new Error('no')).mockResolvedValueOnce(PNG);
+        const screenshots = api(execOut);
+        await screenshots.handle(makeReq('POST', `${SCREENSHOT_PATH}?udid=S1`), makeRes().res);
+        const r = makeRes();
+        await screenshots.handle(makeReq('POST', `${SCREENSHOT_PATH}?udid=S1`), r.res);
+        expect(r.getStatus()).toBe(200);
+    });
+
+    it.each(['GET', 'HEAD', 'PUT'])('answers 405 for %s', async (method) => {
+        const execOut = vi.fn();
+        const r = makeRes();
+        await api(execOut).handle(makeReq(method, `${SCREENSHOT_PATH}?udid=S1`), r.res);
         expect(r.getStatus()).toBe(405);
-        expect(r.getHeader('allow')).toBe('GET');
+        expect(r.getHeader('allow')).toBe('POST');
+        expect(execOut).not.toHaveBeenCalled();
     });
 
     it('does not claim other URLs', async () => {

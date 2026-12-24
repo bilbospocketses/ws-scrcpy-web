@@ -77,41 +77,38 @@ export class GoogToolBox extends ToolBox {
             return button;
         });
         if (player.supportsScreenshot) {
-            const screenshot = new ToolBoxButton(
-                'Take screenshot (right-click: full resolution)',
-                SvgImage.Icon.CAMERA,
-            );
+            const SCREENSHOT_TITLE = 'Take screenshot (right-click: full resolution)';
+            const screenshot = new ToolBoxButton(SCREENSHOT_TITLE, SvgImage.Icon.CAMERA);
             screenshot.addEventListener('click', () => {
                 player.createScreenshot(client.getDeviceName());
             });
             const button = screenshot.getElement();
+            let failureTimer: ReturnType<typeof setTimeout> | undefined;
             button.addEventListener('contextmenu', (event) => {
                 event.preventDefault();
-                const originalTitle = button.title;
+                if (button.disabled) return;
+                clearTimeout(failureTimer);
                 button.disabled = true;
-                button.title = 'Capturing full-resolution screenshot…';
-                void captureFullResolutionScreenshot(
+                button.title = 'capturing full-resolution screenshot…';
+                captureFullResolutionScreenshot(
                     udid,
                     client.getDeviceName() || 'device',
-                    player.getDisplayInfo()?.displayId,
+                    // Where the stream's own URL takes its display from. The
+                    // player's display info is always the default display's.
+                    player.getVideoSettings().displayId,
                 )
+                    .then(() => {
+                        button.title = SCREENSHOT_TITLE;
+                    })
                     .catch((err: Error) => {
                         console.error('[GoogToolBox] full-resolution screenshot failed:', err);
-                        button.title = `Full-resolution screenshot failed: ${err.message}`;
-                        setTimeout(() => {
-                            if (button.title.startsWith('Full-resolution screenshot failed')) {
-                                button.title = originalTitle;
-                            }
+                        button.title = `full-resolution screenshot failed: ${err.message}`;
+                        failureTimer = setTimeout(() => {
+                            button.title = SCREENSHOT_TITLE;
                         }, 5000);
                     })
                     .finally(() => {
                         button.disabled = false;
-                        if (
-                            button.title !== originalTitle &&
-                            !button.title.startsWith('Full-resolution screenshot failed')
-                        ) {
-                            button.title = originalTitle;
-                        }
                     });
             });
             elements.push(screenshot);

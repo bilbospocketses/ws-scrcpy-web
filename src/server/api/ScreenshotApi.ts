@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'http';
-import { AdbClient } from '../AdbClient';
+import { AdbClient, AdbExecError, type AdbExecErrorKind } from '../AdbClient';
 import { Config } from '../Config';
 import { Logger } from '../Logger';
 import { assertSerial } from '../security/deviceInput';
@@ -7,35 +7,72 @@ import { assertSerial } from '../security/deviceInput';
 const log = Logger.for('ScreenshotApi');
 
 export const SCREENSHOT_PATH = '/api/devices/screenshot';
-export const SCREENSHOT_TIMEOUT_MS = 20_000;
-const MAX_SCREENSHOT_BYTES = 32 * 1024 * 1024;
-const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+/** How long adb may produce nothing before the capture is given up. */
+export const SCREENSHOT_NO_PROGRESS_MS = 20_000;
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+/** How far into the output the PNG may start. */
+const PNG_SEARCH_BYTES = 8 * 1024;
+const LOGGED_OUTPUT_CHARS = 300;
 
-export function buildScreencapArgs(displayId?: number): string[] {
-    const args = ['screencap', '-p'];
-    if (typeof displayId === 'number' && displayId > 0) {
-        args.push('-d', String(displayId));
-    }
-    return args;
-}
+/**
+ * What the browser is told. The error itself names the adb path and arguments,
+ * so it goes to the log only.
+ */
+const FAILURE_MESSAGES: Record<AdbExecErrorKind, string> = {
+    timeout: 'adb stopped answering while taking the screenshot',
+    spawn: 'adb could not be started',
+    exit: 'adb could not take the screenshot (the device may be offline or unauthorized)',
+    aborted: 'the screenshot was canceled',
+    unknown: 'the screenshot failed',
+};
 
-export function isPng(bytes: Buffer): boolean {
-    if (bytes.length < PNG_SIGNATURE.length) return false;
-    return PNG_SIGNATURE.every((byte, i) => bytes[i] === byte);
+export function buildScreencapArgs(): string[] {
+    return ['screencap', '-p'];
 }
 
 /**
- * GET /api/devices/screenshot?udid=<serial>[&displayId=<id>]
+ * Split `screencap -p` output into the PNG and whatever was printed ahead of it.
+ *
+ * On Android 14+ with several physical displays, screencap warns on stderr that
+ * it was given no display id, and adbd's exec service merges stderr into
+ * stdout, so the PNG does not always start at byte 0. Returns undefined when no
+ * PNG signature lies within the first 8 KB.
+ */
+export function extractPng(output: Buffer): { png: Buffer; prefix: Buffer } | undefined {
+    const start = output.subarray(0, PNG_SEARCH_BYTES).indexOf(PNG_SIGNATURE);
+    if (start === -1) return undefined;
+    return { png: output.subarray(start), prefix: output.subarray(0, start) };
+}
+
+/** Device output as one log line: no control characters, so it cannot forge a line of its own. */
+function printable(text: string): string {
+    return text.replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, ' ').trim();
+}
+
+/**
+ * POST /api/devices/screenshot?udid=<serial>[&displayId=0]
  *
  * Returns a native-resolution PNG from `adb exec-out screencap -p`. The command
- * writes to stdout, so the device leaves no file behind. `displayId` is passed
- * to `screencap -d` only when non-zero (Android 10+ supports it).
+ * writes to stdout, so the device leaves no file behind.
+ *
+ * POST, although it changes nothing on the device: a GET could be fired by an
+ * image tag on a page served from another port of this host, which carries our
+ * cookie and no Origin header.
+ *
+ * Main display only. A stream's display id is scrcpy's (Android's logical id),
+ * while `screencap -d` wants a SurfaceFlinger physical id, so passing one for
+ * the other captures the wrong display or none. Any other display is refused.
+ *
+ * One capture per device at a time, each stopped when its client disconnects:
+ * a capture is a child process holding up to 32 MiB.
  *
  * Auth follows the normal /api gate: open mode resolves the implicit admin;
  * with sign-in on, the browser must have a session. This is a read-only device
  * action like the stream itself, not an admin action.
  */
 export class ScreenshotApi {
+    private readonly capturing = new Set<string>();
+
     constructor(private readonly adb: AdbClient = new AdbClient(Config.getInstance().adbPath)) {}
 
     async handle(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
@@ -43,69 +80,80 @@ export class ScreenshotApi {
         if (url.split('?')[0] !== SCREENSHOT_PATH) return false;
 
         res.setHeader('Content-Type', 'application/json');
-        if (req.method !== 'GET') {
-            res.setHeader('Allow', 'GET');
-            res.writeHead(405);
-            res.end(JSON.stringify({ error: 'method not allowed' }));
+        const refuse = (status: number, error: string): true => {
+            res.writeHead(status);
+            res.end(JSON.stringify({ error }));
             return true;
+        };
+
+        if (req.method !== 'POST') {
+            res.setHeader('Allow', 'POST');
+            return refuse(405, 'method not allowed');
         }
 
         const params = new URL(url, 'http://localhost').searchParams;
         const udid = params.get('udid');
-        if (!udid) {
-            res.writeHead(400);
-            res.end(JSON.stringify({ error: 'udid is required' }));
-            return true;
-        }
+        if (!udid) return refuse(400, 'udid is required');
         try {
             assertSerial(udid);
         } catch {
-            res.writeHead(400);
-            res.end(JSON.stringify({ error: 'invalid device id' }));
-            return true;
+            return refuse(400, 'invalid device id');
         }
 
-        const rawDisplayId = params.get('displayId');
-        let displayId: number | undefined;
-        if (rawDisplayId !== null) {
-            if (!/^\d{1,10}$/.test(rawDisplayId)) {
-                res.writeHead(400);
-                res.end(JSON.stringify({ error: 'displayId must be a non-negative integer' }));
-                return true;
+        const displayId = params.get('displayId');
+        if (displayId !== null) {
+            if (!/^\d{1,10}$/.test(displayId)) return refuse(400, 'displayId must be a non-negative integer');
+            if (Number.parseInt(displayId, 10) !== 0) {
+                return refuse(400, 'full-resolution screenshots work on the main display only');
             }
-            displayId = Number.parseInt(rawDisplayId, 10);
         }
+
+        if (this.capturing.has(udid)) {
+            return refuse(409, 'a full-resolution screenshot of this device is already being taken');
+        }
+        this.capturing.add(udid);
+        const abort = new AbortController();
+        // 'close' also follows a response that was sent in full.
+        const onClose = (): void => {
+            if (!res.writableEnded) abort.abort();
+        };
+        res.on('close', onClose);
+        // The client may have left before this handler ran.
+        if (res.destroyed) onClose();
 
         try {
-            const screenshot = await this.adb.execOut(udid, buildScreencapArgs(displayId), SCREENSHOT_TIMEOUT_MS);
-            if (screenshot.length > MAX_SCREENSHOT_BYTES) {
-                res.writeHead(502);
-                res.end(JSON.stringify({ error: 'screenshot is too large' }));
-                return true;
-            }
-            if (!isPng(screenshot)) {
-                log.warn(`${udid}: screencap returned ${screenshot.length} bytes without a PNG signature`);
-                res.writeHead(502);
-                res.end(
-                    JSON.stringify({
-                        error: 'screencap did not return a PNG (the device may be locked or the display unavailable)',
-                    }),
+            const output = await this.adb.execOut(udid, buildScreencapArgs(), SCREENSHOT_NO_PROGRESS_MS, abort.signal);
+            const found = extractPng(output);
+            if (!found) {
+                const start = printable(output.subarray(0, PNG_SEARCH_BYTES).toString()).slice(0, LOGGED_OUTPUT_CHARS);
+                log.warn(`${udid}: screencap returned ${output.length} bytes without a PNG signature: ${start}`);
+                return refuse(
+                    502,
+                    'screencap did not return a PNG (the device may be locked or the display unavailable)',
                 );
-                return true;
+            }
+            if (found.prefix.length > 0) {
+                log.info(`${udid}: screencap printed ahead of the PNG: ${printable(found.prefix.toString())}`);
             }
             res.writeHead(200, {
                 'Content-Type': 'image/png',
-                'Content-Length': String(screenshot.length),
+                'Content-Length': String(found.png.length),
                 'Content-Disposition': 'attachment; filename="screenshot.png"',
                 'Cache-Control': 'no-store',
             });
-            res.end(screenshot);
+            res.end(found.png);
+            return true;
         } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            log.warn(`${udid}: full-resolution screenshot failed: ${message}`);
-            res.writeHead(502);
-            res.end(JSON.stringify({ error: message }));
+            if (abort.signal.aborted) {
+                log.info(`${udid}: full-resolution screenshot stopped, the client disconnected`);
+                return true;
+            }
+            const detail = err instanceof Error ? err.message : String(err);
+            log.warn(`${udid}: full-resolution screenshot failed: ${printable(detail)}`);
+            return refuse(502, FAILURE_MESSAGES[err instanceof AdbExecError ? err.kind : 'unknown']);
+        } finally {
+            res.off('close', onClose);
+            this.capturing.delete(udid);
         }
-        return true;
     }
 }
