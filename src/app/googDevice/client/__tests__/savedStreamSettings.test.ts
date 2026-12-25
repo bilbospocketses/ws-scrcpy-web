@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ACTION } from '../../../../common/Action';
 import type { ProbeResult } from '../../../../common/ProbeResult';
+import { trackStreams } from '../../../../testSupport/runningStreams';
 import { waitFor } from '../../../../testSupport/waitFor';
 import type GoogDeviceDescriptor from '../../../../types/GoogDeviceDescriptor';
 import type { ParamsStreamScrcpy } from '../../../../types/ParamsStreamScrcpy';
@@ -288,7 +289,10 @@ const videoRow = (codec: string | undefined, encoderName: string | undefined): R
     fit: false,
 });
 
+let stopStreams = () => {};
+
 beforeEach(() => {
+    stopStreams = trackStreams();
     HTMLDialogElement.prototype.showModal = vi.fn();
     HTMLDialogElement.prototype.close = vi.fn();
     vi.stubGlobal('fetch', vi.fn(fakeServer));
@@ -332,6 +336,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+    stopStreams();
     document.body.innerHTML = '';
     vi.unstubAllGlobals();
     vi.restoreAllMocks();

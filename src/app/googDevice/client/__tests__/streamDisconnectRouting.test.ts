@@ -71,6 +71,7 @@ vi.mock('../../../player/webCodecsConfig', async (importOriginal) => ({
     probeDecodeSupport: async () => true,
 }));
 
+import { pageKeyIsTaken, trackStreams } from '../../../../testSupport/runningStreams';
 import { waitFor } from '../../../../testSupport/waitFor';
 import type { ParamsStreamScrcpy } from '../../../../types/ParamsStreamScrcpy';
 import { settingsService } from '../../../client/SettingsService';
@@ -131,8 +132,11 @@ async function socketOpened(count = 1) {
     return h.demuxers[count - 1]!;
 }
 
+let stopStreams = () => {};
+
 beforeEach(() => {
     h.demuxers.length = 0;
+    stopStreams = trackStreams();
     StreamClientScrcpy.registerPlayer(FakePlayer as unknown as PlayerClass);
     vi.spyOn(settingsService, 'hydrateDevice').mockResolvedValue();
     HTMLDialogElement.prototype.showModal = vi.fn(function (this: HTMLDialogElement) {
@@ -145,8 +149,11 @@ beforeEach(() => {
 
 afterEach(() => {
     vi.useRealTimers();
+    stopStreams();
+    const keyLeftTaken = pageKeyIsTaken();
     vi.restoreAllMocks();
     document.body.replaceChildren();
+    expect(keyLeftTaken).toBe(false);
 });
 
 describe('startStream routes a stream end to exactly one of onError / onDisconnect', () => {

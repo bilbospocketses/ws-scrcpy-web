@@ -389,6 +389,10 @@ export class StreamClientScrcpy
             this.player.setSessionInfo(meta.videoCodec, meta.audioCodec, meta.videoEncoder || this.params.encoderName);
         }
 
+        // Only now does the server have the device's control socket; UHID devices
+        // asked for before that would never be created.
+        if (this.uhidWanted) this.toggleUhid(true);
+
         // Public hook — fire after session metadata is parsed. Mirrors the
         // fields used by the stats overlay above so there is a single source
         // of truth for codec/encoder/resolution.
@@ -428,6 +432,15 @@ export class StreamClientScrcpy
     private isRefreshing = false;
     /** Set once, by a stop, and never cleared: an instance runs one stream. */
     private isStopping = false;
+    /**
+     * The connection has ended and Refresh has not made a new one: the last
+     * picture may still be up, but the page has its keyboard and mouse back.
+     */
+    private hasEnded = false;
+    /** What the toolbar's input controls ask for; it takes effect while there is a connection. */
+    private keyboardWanted = true;
+    private uhidWanted = false;
+    private dpadMode = true;
 
     public onDisconnected = (ev?: CloseEvent): void => {
         // Decide failure-vs-normal FIRST, before any callback runs. The
@@ -449,6 +462,10 @@ export class StreamClientScrcpy
         if (this.isRefreshing) return;
         this.touchHandler?.release();
         this.touchHandler = undefined;
+        // Before the callbacks: the page may never call stop(), and an ended stream
+        // that kept listening would swallow every key pressed on it.
+        this.hasEnded = true;
+        KeyInputHandler.removeEventListener(this);
         // Exactly one of the two. Without an error hook the end still has to be
         // reported, so a failure falls back to the disconnect callback.
         if (failure && this.onErrorReceived) {
@@ -630,8 +647,8 @@ export class StreamClientScrcpy
         this.demuxer.onSessionChange(this.onSessionChange);
         this.demuxer.onDisconnect(this.onDisconnected);
 
-        // Always enable keyboard capture
-        this.setHandleKeyboardEvents(true);
+        // Keyboard capture is on unless its box was unticked meanwhile
+        this.setHandleKeyboardEvents(this.keyboardWanted);
 
         console.log(TAG, player.getName(), udid);
     }
@@ -754,18 +771,39 @@ export class StreamClientScrcpy
         this.demuxer.onMetadata(this.onMetadata);
         this.demuxer.onSessionChange(this.onSessionChange);
         this.demuxer.onDisconnect(this.onDisconnected);
+        if (this.hasEnded) this.resumeInput();
     }
 
     public getDeviceName(): string {
         return this.deviceName;
     }
 
+    /** Whether input can reach the device, so that taking it from the page makes sense. */
+    private takesInput(): boolean {
+        return !!this.demuxer && !this.hasEnded && !this.isStopping;
+    }
+
+    /**
+     * Refresh connected an ended stream again: take back the input the end let
+     * go of, as the toolbar shows it. UHID follows in onMetadata.
+     */
+    private resumeInput(): void {
+        this.hasEnded = false;
+        this.uhidKeyboard = undefined;
+        this.uhidMouse = undefined;
+        this.uhidManager = undefined;
+        if (this.player) this.setTouchListeners(this.player);
+        this.setHandleKeyboardEvents(this.keyboardWanted);
+    }
+
     public setDpadMode(enabled: boolean): void {
+        this.dpadMode = enabled;
         this.touchHandler?.setDpadMode(enabled);
     }
 
     public setHandleKeyboardEvents(enabled: boolean): void {
-        if (enabled) {
+        this.keyboardWanted = enabled;
+        if (enabled && this.takesInput()) {
             KeyInputHandler.addEventListener(this);
         } else {
             KeyInputHandler.removeEventListener(this);
@@ -773,8 +811,9 @@ export class StreamClientScrcpy
     }
 
     public toggleUhid(enabled: boolean): void {
+        this.uhidWanted = enabled;
         if (enabled) {
-            if (this.uhidManager) return;
+            if (this.uhidManager || !this.takesInput()) return;
             this.uhidManager = new UhidManager((msg) => this.sendMessage(msg));
             this.uhidManager.start();
 
@@ -801,7 +840,7 @@ export class StreamClientScrcpy
             this.uhidManager = undefined;
 
             // Re-enable touch handler
-            if (this.player) {
+            if (this.player && !this.hasEnded) {
                 this.setTouchListeners(this.player);
             }
         }
@@ -840,6 +879,7 @@ export class StreamClientScrcpy
     private setTouchListeners(player: BasePlayer): void {
         if (this.touchHandler) return;
         this.touchHandler = new FeaturedInteractionHandler(player, this);
+        this.touchHandler.setDpadMode(this.dpadMode);
     }
 
     public static createEntryForDeviceList(
