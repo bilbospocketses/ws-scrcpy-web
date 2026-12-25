@@ -1,4 +1,5 @@
 import { execFile } from 'child_process';
+import { randomBytes } from 'crypto';
 import { promisify } from 'util';
 
 import AdbProtocol from '../../common/AdbProtocol';
@@ -44,6 +45,10 @@ interface ListedEntry {
     problem?: string;
     gone?: boolean;
 }
+
+/** The largest file that can be downloaded: the server holds all of it until it is sent. */
+const MAX_DOWNLOAD = 50 * 1024 * 1024;
+const TOO_BIG = 'files over 50 MB cannot be downloaded yet';
 
 /** Of a name that is there, but that the device says nothing else about. */
 const UNKNOWN: RemoteStat = { mode: 0, size: 0, mtime: 0 };
@@ -269,25 +274,72 @@ export class AdbUtils {
     }
 
     /**
+     * The size of a file, or of the one a link leads to. Throws when the device cannot
+     * open it, with the device's reason: in what `adb exec-out` brings, that reason
+     * would pass for the file. A file that the kernel makes up as it is read, under
+     * /proc or /sys, has no blocks, and its size says nothing.
+     */
+    private static async askFile(serial: string, pathString: string): Promise<{ size: number; madeUp: boolean }> {
+        const path = shArg(pathString);
+        const answer = await adbClient.shell(
+            serial,
+            // Opened, not read: some files have no end. Android 6 has no `stat -L`.
+            `{ true < ${path} && { stat -L -c '%s %b' ${path} 2>/dev/null` +
+                ` || stat -c '%s %b' "$(readlink -f ${path})"; }; } 2>&1 || true`,
+        );
+        const [, size, blocks] = /^(\d+) (\d+)$/.exec(answer.trim()) ?? [];
+        if (size === undefined) {
+            const before = `${pathString}: `;
+            const at = answer.indexOf(before);
+            const reason = at < 0 ? answer : answer.slice(at + before.length);
+            throw new Error(reason.split('\n')[0]!.trim() || 'the device did not say whether the file can be read');
+        }
+        return { size: Number(size), madeUp: Number(blocks) === 0 };
+    }
+
+    /**
+     * The content of a file, all of it, or an error. `adb exec-out` has one stream and
+     * no exit code, so the command writes `cat`'s after the content, behind a mark
+     * that no file can hold.
+     */
+    private static async readFile(serial: string, pathString: string): Promise<Buffer> {
+        const { size, madeUp } = await this.askFile(serial, pathString);
+        if (size > MAX_DOWNLOAD) throw new Error(TOO_BIG);
+        const mark = randomBytes(16).toString('hex');
+        const output = await execFileAsync(
+            Config.getInstance().adbPath,
+            ['-s', serial, 'exec-out', `cat ${shArg(pathString)} 2>/dev/null; echo "${mark} $?"`],
+            { maxBuffer: MAX_DOWNLOAD + 64, encoding: 'buffer' },
+        ).then(
+            ({ stdout }) => stdout as unknown as Buffer,
+            (error: NodeJS.ErrnoException) => {
+                // It has grown since, or the kernel makes it up.
+                throw error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ? new Error(TOO_BIG) : error;
+            },
+        );
+        const end = output.lastIndexOf(mark);
+        const [, code] = /^ (\d+)\r*\n$/.exec(end < 0 ? '' : output.toString('latin1', end + mark.length)) ?? [];
+        if (code === undefined) throw new Error('the connection ended before the whole file had arrived');
+        if (code !== '0') throw new Error('the device could not read the whole file');
+        // More is a file that is being written: what it had grown to. Less is one that
+        // was cut or replaced under way, and what arrived is neither the old nor the new.
+        if (end < size && !madeUp) {
+            throw new Error(`only ${end} of ${size} bytes arrived: the file became smaller while it was read`);
+        }
+        return output.subarray(0, end);
+    }
+
+    /**
      * Pipe file contents to a Multiplexer channel using the ADB sync protocol format.
-     * Sends DATA chunks then DONE.
+     * Sends DATA chunks then DONE, or a FAIL and nothing of the file.
      */
     public static async pipePullFileToStream(serial: string, pathString: string, stream: Multiplexer): Promise<void> {
         try {
-            // Use adb exec-out to stream binary file content
-            const { stdout } = await execFileAsync(
-                Config.getInstance().adbPath,
-                ['-s', serial, 'exec-out', `cat ${shArg(pathString)}`],
-                {
-                    maxBuffer: 50 * 1024 * 1024,
-                    encoding: 'buffer',
-                },
-            );
-            const data = stdout as unknown as Buffer;
+            const data = await this.readFile(serial, pathString);
             // Send in chunks of 64KB (matches ADB sync protocol typical chunk size)
             const CHUNK_SIZE = 64 * 1024;
             for (let offset = 0; offset < data.length; offset += CHUNK_SIZE) {
-                const chunk = data.slice(offset, Math.min(offset + CHUNK_SIZE, data.length));
+                const chunk = data.subarray(offset, offset + CHUNK_SIZE);
                 stream.send(Buffer.concat([Buffer.from(AdbProtocol.DATA, 'ascii'), chunk]));
             }
             stream.send(Buffer.from(AdbProtocol.DONE, 'ascii'));

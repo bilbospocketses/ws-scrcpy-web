@@ -152,6 +152,37 @@ describe('deviceInput', () => {
             expect(assertDeletablePaths(['/mnt/x/link/', '/mnt/x/a.txt '])).toEqual(['/mnt/x/link', '/mnt/x/a.txt ']);
         });
 
+        it('makes several slashes one before it looks', () => {
+            for (const root of ['//data', '//', '/storage//emulated///0', '//sdcard//']) {
+                expect(() => assertDeletablePaths([root])).toThrow('refusing to delete a protected root');
+            }
+            expect(assertDeletablePaths(['//mnt//x///a.txt'])).toEqual(['/mnt/x/a.txt']);
+        });
+
+        it.each([
+            '/data/media',
+            '/data/media/0',
+            '/mnt/user',
+            '/mnt/media_rw',
+            '/mnt/runtime',
+            '/mnt/pass_through',
+            '/mnt/installer',
+            '/mnt/androidwritable',
+            ...[
+                '/mnt/user/0',
+                '/mnt/runtime/default',
+                '/mnt/runtime/read',
+                '/mnt/runtime/write',
+                '/mnt/runtime/full',
+                '/mnt/pass_through/0',
+                '/mnt/installer/0',
+                '/mnt/androidwritable/0',
+            ].flatMap((mount) => [mount, `${mount}/emulated`, `${mount}/emulated/0`]),
+        ])('refuses the same storage under another mount: %s', (root) => {
+            expect(() => assertDeletablePaths([root])).toThrow(`refusing to delete a protected root: ${root}`);
+            expect(assertDeletablePaths([`${root}/x`])).toEqual([`${root}/x`]);
+        });
+
         it('allows entries beneath a protected root', () => {
             expect(assertDeletablePaths(['/sdcard/Download'])).toEqual(['/sdcard/Download']);
         });

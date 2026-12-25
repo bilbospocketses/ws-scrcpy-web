@@ -70,20 +70,41 @@ export function assertSafeRemotePath(name: unknown): string {
     return name;
 }
 
+// Where Android mounts the shared storage, or a view of it: in `/storage` for the
+// user, and beside it once for each kind of access an app can have. From init.rc and
+// vold, Android 6 to 13. Each has it as `emulated/<user>`; 0 is the device's owner.
+const STORAGE_MOUNTS = [
+    '/storage',
+    '/mnt/user/0',
+    '/mnt/runtime/default',
+    '/mnt/runtime/read',
+    '/mnt/runtime/write',
+    '/mnt/runtime/full',
+    '/mnt/pass_through/0',
+    '/mnt/installer/0',
+    '/mnt/androidwritable/0',
+];
+
 // Device storage/system roots whose recursive deletion would wipe user data or
 // brick the device. The file browser only ever deletes user-selected entries
-// *beneath* these, never the roots themselves, so we refuse them outright
-// (after normalising trailing slashes).
-const PROTECTED_ROOTS = new Set([
+// *beneath* these, never the roots themselves, so we refuse them outright: by the
+// path in the request here, and by the real one on the device (`deleteCommand`).
+export const PROTECTED_ROOTS: ReadonlySet<string> = new Set([
     '/',
     '/sdcard',
-    '/storage',
-    '/storage/emulated',
-    '/storage/emulated/0',
     '/data',
+    '/data/media',
+    '/data/media/0',
     '/system',
     '/vendor',
     '/mnt',
+    '/mnt/media_rw',
+    '/mnt/user',
+    '/mnt/runtime',
+    '/mnt/pass_through',
+    '/mnt/installer',
+    '/mnt/androidwritable',
+    ...STORAGE_MOUNTS.flatMap((mount) => [mount, `${mount}/emulated`, `${mount}/emulated/0`]),
     '/proc',
     '/dev',
 ]);
@@ -97,9 +118,11 @@ const MAX_DELETE_PATHS = 1000;
  * (`rm -rf`). The op is auth-gated, but a bug or a same-origin script could
  * still drive it, so we defend in depth: the list must be a bounded array of
  * absolute, well-formed paths with no `.`/`..` traversal segments, and must not
- * name a catastrophic storage/system root. Returns the validated paths, without a
- * slash at the end, else throws: through that slash `rm` would follow a link and
- * empty the folder it leads to, instead of removing the link.
+ * name a catastrophic storage/system root. Returns the validated paths, with one
+ * slash where there were several and none at the end, else throws: through a slash
+ * at the end `rm` would follow a link and empty the folder it leads to, instead of
+ * removing the link. A path that reaches such a root over a link is not seen here,
+ * only on the device: see `deleteCommand`.
  */
 export function assertDeletablePaths(paths: unknown): string[] {
     if (!Array.isArray(paths) || paths.length === 0) {
@@ -121,7 +144,7 @@ export function assertDeletablePaths(paths: unknown): string[] {
         if (p.split('/').some((seg) => seg === '.' || seg === '..')) {
             throw new Error(`path may not contain "." or ".." segments: ${JSON.stringify(p)}`);
         }
-        const normalized = p.replace(/\/+$/, '') || '/';
+        const normalized = p.replace(/\/+/g, '/').replace(/(?!^)\/$/, '');
         if (PROTECTED_ROOTS.has(normalized)) {
             throw new Error(`refusing to delete a protected root: ${normalized}`);
         }

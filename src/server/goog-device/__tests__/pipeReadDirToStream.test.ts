@@ -119,11 +119,19 @@ describe('a name with a space at its end reaches the device whole', () => {
     });
 
     it('in a download', async () => {
+        shellRaw.mockReset();
+        shellRaw.mockResolvedValue('1 8');
         execFile.mockImplementation((...args: unknown[]) => {
             (args.at(-1) as (e: null, out: { stdout: Buffer }) => void)(null, { stdout: Buffer.from('x') });
         });
         await AdbUtils.pipePullFileToStream('device-1', '/sdcard/a.txt ', { send: vi.fn(), close: vi.fn() } as never);
-        expect(execFile.mock.calls[0]![1]).toEqual(['-s', 'device-1', 'exec-out', "cat '/sdcard/a.txt '"]);
+        expect(shellRaw.mock.calls[0]![1]).toContain("< '/sdcard/a.txt ' ");
+        expect(execFile.mock.calls[0]![1]).toEqual([
+            '-s',
+            'device-1',
+            'exec-out',
+            expect.stringMatching(/^cat '\/sdcard\/a\.txt ' /),
+        ]);
     });
 });
 

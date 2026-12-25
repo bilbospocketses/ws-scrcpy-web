@@ -4,12 +4,13 @@ import { adbFailureReason } from '../adbFailure';
 import { resolveUserId } from '../auth/currentUser';
 import { Config } from '../Config';
 import { parseScreenState, SCREEN_STATE_COMMAND } from '../deviceScreenState';
+import { deleteCommand, deleteFailure } from '../goog-device/deleteOnDevice';
 import { Logger } from '../Logger';
 import { lookupIpv4 } from '../network/lookupIpv4';
 import { resolveMac } from '../network/MacResolver';
 import { detectSubnet } from '../network/SubnetDetector';
 import { hostOf, isProbeAddressSerial, scanAddressFor } from '../network/scanIdentity';
-import { assertDeletablePaths, isConnectAddress, shArg } from '../security/deviceInput';
+import { assertDeletablePaths, isConnectAddress } from '../security/deviceInput';
 import { inContainer } from './containerGuard';
 import { upsertObservedDevices } from './deviceObserved';
 import { applyPendingLabels, forgetPendingLabels, rememberPendingLabel, serialReadOn } from './pendingLabels';
@@ -324,7 +325,11 @@ export class DeviceDiscoveryApi {
                 const errors: { path: string; error: string }[] = [];
                 for (const filePath of safePaths) {
                     try {
-                        await this.adbClient.shell(udid, `rm -rf ${shArg(filePath)}`);
+                        const answer = await this.adbClient.shell(udid, deleteCommand(filePath));
+                        const failure = deleteFailure(filePath, answer);
+                        if (failure === undefined) continue;
+                        log.error(`delete failed: ${filePath}: ${answer}`);
+                        errors.push({ path: filePath, error: failure });
                     } catch (err) {
                         log.error(`delete failed: ${(err as Error).message}`);
                         errors.push({ path: filePath, error: adbFailureReason(err) });
