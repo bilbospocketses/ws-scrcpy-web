@@ -120,7 +120,8 @@ const STILL_TYPING = 'a longer text is still being typed on the device. try agai
  * queue of the device, so together they are held to what one may be: the next
  * waits until those before it are ten seconds old, and handled or dropped. While
  * a long text is being typed, or may still be after a stop, a short one would
- * land in the middle of it, so it is refused.
+ * land in the middle of it, so it is refused. Another viewer's can still start
+ * right after the question.
  */
 export class ShortTexts {
     private recent: Array<{ at: number; events: number }> = [];
