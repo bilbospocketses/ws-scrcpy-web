@@ -11,6 +11,7 @@ import { settingsService } from '../../client/SettingsService';
 import { CommandControlMessage } from '../../controlMessage/CommandControlMessage';
 import { ControlMessage } from '../../controlMessage/ControlMessage';
 import type { KeyCodeControlMessage } from '../../controlMessage/KeyCodeControlMessage';
+import { TextControlMessage } from '../../controlMessage/TextControlMessage';
 import type { DisplayInfo } from '../../DisplayInfo';
 import {
     FeaturedInteractionHandler,
@@ -25,7 +26,16 @@ import Util from '../../Util';
 import { html } from '../../ui/HtmlTag';
 import VideoSettings from '../../VideoSettings';
 import DeviceMessage from '../DeviceMessage';
+import { keyEvents } from '../injectText';
 import { type KeyEventListener, KeyInputHandler } from '../KeyInputHandler';
+import {
+    isShortText,
+    SHORT_TEXT_KEY_EVENTS,
+    ShortTexts,
+    type TypeTextOptions,
+    type TypeTextResult,
+    typeText,
+} from '../textTyping';
 import { GoogToolBox } from '../toolbox/GoogToolBox';
 import { UhidKeyboardHandler } from '../UhidKeyboardHandler';
 import { UhidManager } from '../UhidManager';
@@ -41,6 +51,7 @@ import {
 } from './codecSelection';
 import { DeviceTracker } from './DeviceTracker';
 import { RollingWindow } from './RollingWindow';
+import { SendTextModal } from './SendTextModal';
 
 type StartParams = {
     udid: string;
@@ -172,6 +183,7 @@ export class StreamClientScrcpy
     private static players: Map<string, PlayerClass> = new Map<string, PlayerClass>();
 
     private controlButtons?: HTMLElement | undefined;
+    private toolBox?: GoogToolBox | undefined;
     private deviceName = '';
     private touchHandler?: FeaturedInteractionHandler | undefined;
     private uhidManager?: UhidManager | undefined;
@@ -197,6 +209,26 @@ export class StreamClientScrcpy
     /** Each check is an adb round trip, so do not ask more often than this. */
     private static readonly LOCK_CHECK_INTERVAL_MS = 5000;
     private stopFn?: (() => void) | undefined;
+    /** The open "send text" dialog. It belongs to the stream, so it closes with it. */
+    private sendTextModal?: SendTextModal | undefined;
+    /**
+     * Whether the server passes control messages on. It drops them until its
+     * control socket to the device is up, and the metadata is the first thing it
+     * sends after that, seconds after the WebSocket opened.
+     */
+    private takesControl = false;
+    /** Whether the server on the connection of the moment types long texts. */
+    private typesLongText = false;
+    /** Whether it knows the TEXT channel at all. One that types no long text here may still know of another viewer's. */
+    private answersOnText = false;
+    private readonly shortTexts = new ShortTexts(
+        (text) => {
+            if (!this.takesControl) throw new Error('the connection was lost');
+            this.sendMessage(new TextControlMessage(text));
+        },
+        // An older server would never answer.
+        async () => this.answersOnText && !!(await this.demuxer?.isDeviceBusy()),
+    );
 
     /** Public hook — fires after session metadata is parsed. Used by the public startStream API. */
     public onMetadataReceived?: ((info: { codec: string; encoder: string; resolution: string }) => void) | undefined;
@@ -392,6 +424,9 @@ export class StreamClientScrcpy
     };
 
     public onMetadata = (meta: SessionMetadata): void => {
+        this.typesLongText = meta.typesLongText === true;
+        this.answersOnText = meta.typesLongText !== undefined;
+        if (!this.isStopping) this.setTakesControl(true);
         this.deviceName = meta.deviceName;
         console.log(
             TAG,
@@ -477,6 +512,7 @@ export class StreamClientScrcpy
         // Don't destroy touch handler during refresh — refreshStream manages it,
         // and a refresh is not the end of the session, so report nothing.
         if (this.isRefreshing) return;
+        this.setTakesControl(false);
         // Before the callbacks: the page may never call stop(), and an ended stream
         // that kept listening would swallow every key pressed on it.
         this.hasEnded = true;
@@ -564,8 +600,12 @@ export class StreamClientScrcpy
             this.isStopping = true;
             const parent = deviceView.parentElement;
             if (parent) parent.removeChild(deviceView);
-            // Before the socket closes, so that the removal of the virtual
-            // devices still reaches the phone.
+            this.setTakesControl(false);
+            this.sendTextModal?.close();
+            // Before the socket closes, so the release of any held key and the
+            // removal of the virtual devices still reach the phone. Waiting for
+            // the close event would also leave the page's keyboard taken until
+            // then.
             this.applyInput('none');
             document.removeEventListener('click', resumeAudio);
             document.removeEventListener('keydown', resumeAudio);
@@ -580,6 +620,7 @@ export class StreamClientScrcpy
         this.stopFn = () => stop();
 
         const googToolBox = GoogToolBox.createToolBox(udid, player, this, deviceKind);
+        this.toolBox = googToolBox;
         this.controlButtons = googToolBox.getHolderElement();
         deviceView.appendChild(this.controlButtons);
         const video = document.createElement('div');
@@ -676,6 +717,56 @@ export class StreamClientScrcpy
         this.demuxer?.sendControl(message);
     }
 
+    private setTakesControl(takesControl: boolean): void {
+        this.takesControl = takesControl;
+        this.toolBox?.setTakesControl(takesControl);
+        this.sendTextModal?.setTakesControl(takesControl);
+    }
+
+    /** Open the "send text" dialog, unless there is no connection to send on. */
+    public openSendText(): void {
+        if (this.sendTextModal) return;
+        if (!this.takesControl) {
+            console.warn(TAG, 'not connected, so there is nowhere to send text');
+            return;
+        }
+        // The dialog keeps every key on the page to itself, so a key held down now
+        // would stay down on the device, and on the device of any other stream on
+        // the page: its release would never get there. Hence all of them, not only
+        // this stream's.
+        const heldKeys = [...KeyInputHandler.releaseAll(), ...UhidKeyboardHandler.releaseAll()];
+        this.sendTextModal = new SendTextModal({
+            heldKeys,
+            typesLongText: this.typesLongText,
+            onSend: (text, options) => this.sendText(text, options),
+            onClose: () => {
+                this.sendTextModal = undefined;
+            },
+        });
+    }
+
+    /**
+     * Type `text` on the device: a short one through scrcpy, a long one piece by
+     * piece through the server. Always on the connection of the moment, so that a
+     * text can go on after a refresh.
+     */
+    private async sendText(text: string, options: Omit<TypeTextOptions, 'send'>): Promise<TypeTextResult> {
+        if (isShortText(text)) return this.shortTexts.send(text, options);
+        if (!this.typesLongText) {
+            // Never the short way instead: that is how a long text loses characters.
+            const characters = SHORT_TEXT_KEY_EVENTS / keyEvents('A');
+            const reason =
+                `only short texts can be typed here, up to about ${characters} characters, fewer with accents. for a ` +
+                'longer one, copy it, use the toolbar\'s "push host clipboard to device" button and paste on the device.';
+            return { end: 'refused', sent: 0, reason };
+        }
+        return typeText(text, {
+            ...options,
+            send: (piece) => this.demuxer?.typeText(piece) ?? Promise.reject(new Error('not connected')),
+            cancel: () => this.demuxer?.cancelText(),
+        });
+    }
+
     /**
      * Watch for the frames going very small, and find out why.
      *
@@ -765,9 +856,11 @@ export class StreamClientScrcpy
         // isRefreshing=false and destroys the touch handler.
         if (this.demuxer) {
             this.demuxer.onDisconnect(() => {});
+            this.demuxer.onMetadata(() => {});
         }
-        // While this socket can still carry the removal of the virtual devices,
-        // and with it the release of any key they hold.
+        this.setTakesControl(false);
+        // Held keys come up on the device, and the virtual devices go, while
+        // this connection still carries it.
         this.applyInput('none');
         this.demuxer?.close();
         this.audioPlayer?.stop();

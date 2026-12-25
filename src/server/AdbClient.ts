@@ -314,13 +314,17 @@ export class AdbClient {
      * pre-enumeration, this comment is the trip-wire to revisit the API.
      *
      * Throws `AdbExecError('stopped')` while adb is kept stopped.
+     *
+     * What must not show in this machine's process list goes to the command's
+     * standard input, with `stdin` set to `pipe`; the caller then handles that
+     * stream's errors, which otherwise end the server.
      */
-    shellSpawn(serial: string, command: string): ChildProcess {
+    shellSpawn(serial: string, command: string, stdin: 'ignore' | 'pipe' = 'ignore'): ChildProcess {
         assertSerial(serial);
         const args = ['-s', serial, 'shell', command];
         AdbDaemonManager.assertMayRun(this.adbPath, args);
         const child = spawn(this.adbPath, args, {
-            stdio: ['ignore', 'pipe', 'pipe'],
+            stdio: [stdin, 'pipe', 'pipe'],
             cwd: this.cwd,
         });
         AdbDaemonManager.trackChild(child);

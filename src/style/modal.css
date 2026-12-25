@@ -43,7 +43,7 @@
    padding:0 is critical: clicks on ::backdrop bubble to the <dialog> element,
    and we detect backdrop clicks by checking event.target === dialog.
    All visible content lives inside .modal-frame. */
-dialog.modal {
+dialog:is(.modal, .stream-dialog) {
     padding: 0;
     border: none;
     background: transparent;
@@ -53,12 +53,12 @@ dialog.modal {
 }
 
 /* ── Backdrop ── */
-dialog.modal::backdrop {
+dialog:is(.modal, .stream-dialog)::backdrop {
     background: rgba(0, 0, 0, 0.45);
 }
 
 /* ── Glassmorphism frame ── */
-dialog.modal .modal-frame {
+dialog:is(.modal, .stream-dialog) .modal-frame {
     font-family: var(--font-mono);
     color: var(--text-color, #ddd);
     width: clamp(400px, 50vw, 700px);
@@ -72,7 +72,7 @@ dialog.modal .modal-frame {
     overflow: hidden;
 }
 
-[data-theme="light"] dialog.modal .modal-frame {
+[data-theme="light"] dialog:is(.modal, .stream-dialog) .modal-frame {
     background: rgba(245, 248, 252, 0.87);
     border: 1px solid rgba(0, 0, 0, 0.1);
     box-shadow: 0 8px 32px rgba(0, 0, 0, 0.15);
@@ -80,15 +80,20 @@ dialog.modal .modal-frame {
 
 /* Nested-modal readability: when a second modal opens on top, the top one uses
    a fully opaque frame so its content is crisp over the lower modal's glass. */
-body:has(dialog.modal[open] ~ dialog.modal[open]) dialog.modal[open]:last-of-type .modal-frame {
+body:has(dialog.modal[open] ~ dialog:is(.modal, .stream-dialog)[open])
+    dialog:is(.modal, .stream-dialog)[open]:last-of-type
+    .modal-frame {
     background: rgb(42, 42, 42);
 }
 
-[data-theme="light"] body:has(dialog.modal[open] ~ dialog.modal[open]) dialog.modal[open]:last-of-type .modal-frame {
+[data-theme="light"]
+    body:has(dialog.modal[open] ~ dialog:is(.modal, .stream-dialog)[open])
+    dialog:is(.modal, .stream-dialog)[open]:last-of-type
+    .modal-frame {
     background: rgb(245, 248, 252);
 }
 
-dialog.modal .modal-frame button,
+dialog:is(.modal, .stream-dialog) .modal-frame button,
 dialog.modal .modal-frame select,
 dialog.modal .modal-frame input {
     font-family: var(--font-mono);
@@ -108,7 +113,7 @@ dialog.modal .modal-frame select {
 */
 
 /* Dialog element: transparent container, stays rendered during exit */
-dialog.modal {
+dialog:is(.modal, .stream-dialog) {
     opacity: 0;
     transition:
         opacity 0.2s ease-out,
@@ -116,13 +121,13 @@ dialog.modal {
         overlay 0.2s ease-out allow-discrete;
 }
 
-dialog.modal[open] {
+dialog:is(.modal, .stream-dialog)[open] {
     opacity: 1;
 }
 
 /* Frame: exit-end state (invisible, scaled down) */
 /* biome-ignore lint/style/noDescendingSpecificity: no background here; the earlier higher-specificity rule sets background only — disjoint properties, see the audit note at the top */
-dialog.modal .modal-frame {
+dialog:is(.modal, .stream-dialog) .modal-frame {
     opacity: 0;
     transform: scale(0.96) translateY(8px);
     transition:
@@ -132,13 +137,13 @@ dialog.modal .modal-frame {
 
 /* Frame: visible state when open */
 /* biome-ignore lint/style/noDescendingSpecificity: no background here; the earlier higher-specificity rule sets background only — disjoint properties, see the audit note at the top */
-dialog.modal[open] .modal-frame {
+dialog:is(.modal, .stream-dialog)[open] .modal-frame {
     opacity: 1;
     transform: scale(1) translateY(0);
 }
 
 /* Backdrop: exit-end state */
-dialog.modal::backdrop {
+dialog:is(.modal, .stream-dialog)::backdrop {
     background: rgba(0, 0, 0, 0.45);
     opacity: 0;
     transition:
@@ -147,26 +152,26 @@ dialog.modal::backdrop {
 }
 
 /* Backdrop: visible state when open */
-dialog.modal[open]::backdrop {
+dialog:is(.modal, .stream-dialog)[open]::backdrop {
     opacity: 1;
 }
 
 /* Entry animation: these are the "from" values when [open] is first applied */
 @starting-style {
-    dialog.modal[open] {
+    dialog:is(.modal, .stream-dialog)[open] {
         opacity: 0;
     }
-    dialog.modal[open] .modal-frame {
+    dialog:is(.modal, .stream-dialog)[open] .modal-frame {
         opacity: 0;
         transform: scale(0.96) translateY(8px);
     }
-    dialog.modal[open]::backdrop {
+    dialog:is(.modal, .stream-dialog)[open]::backdrop {
         opacity: 0;
     }
 }
 
 /* ── Header ── */
-dialog.modal .modal-header {
+dialog:is(.modal, .stream-dialog) .modal-header {
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -175,19 +180,19 @@ dialog.modal .modal-header {
     flex-shrink: 0;
 }
 
-dialog.modal .modal-title {
+dialog:is(.modal, .stream-dialog) .modal-title {
     font-size: 15px;
     font-weight: 600;
 }
 
-dialog.modal .modal-header-controls {
+dialog:is(.modal, .stream-dialog) .modal-header-controls {
     display: flex;
     align-items: center;
     gap: 40px;
 }
 
 /* Reset home-page theme-toggle fixed positioning when it's reused inside a modal */
-dialog.modal .modal-header-controls .theme-toggle {
+dialog:is(.modal, .stream-dialog) .modal-header-controls .theme-toggle {
     position: static;
     top: auto;
     right: auto;
@@ -199,7 +204,7 @@ dialog.modal .modal-header-controls .theme-toggle {
     border-radius: 0;
 }
 
-dialog.modal .modal-close {
+dialog:is(.modal, .stream-dialog) .modal-close {
     background: transparent;
     border: none;
     color: var(--text-color-light, #888);
@@ -209,12 +214,12 @@ dialog.modal .modal-close {
     font-size: 18px;
 }
 
-dialog.modal .modal-close:hover {
+dialog:is(.modal, .stream-dialog) .modal-close:hover {
     color: var(--text-color, #ddd);
 }
 
 /* ── Body (scrollable) ── */
-dialog.modal .modal-body {
+dialog:is(.modal, .stream-dialog) .modal-body {
     padding: 1rem;
     overflow-y: auto;
     flex: 1;
@@ -222,7 +227,7 @@ dialog.modal .modal-body {
 }
 
 /* ── Footer ── */
-dialog.modal .modal-footer {
+dialog:is(.modal, .stream-dialog) .modal-footer {
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -525,6 +530,25 @@ dialog.connect-modal .modal-frame {
     max-width: 95vw;
 }
 
+/* A long device label must not widen the stream frame. `width: fit-content`
+ * on the frame takes its intrinsic width from the widest child, and the header
+ * title is plain text — a custom name made the frame wider than the
+ * video + toolbar and left a black strip on the right of the mirror.
+ * Inline-size containment keeps the header out of the frame's inline-size
+ * calculation; the title flexes and truncates instead, and ConnectModal puts
+ * the full name in its tooltip. */
+dialog.connect-modal .modal-header {
+    contain: inline-size;
+}
+
+dialog.connect-modal .modal-title {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
 /* biome-ignore lint/style/noDescendingSpecificity: dialog.connect-modal and dialog.modal.shell-modal are mutually exclusive — no element matches both */
 dialog.connect-modal .modal-body {
     padding: 0;
@@ -545,7 +569,115 @@ dialog.connect-modal .modal-body {
 dialog.connect-modal .video-layer,
 dialog.connect-modal .touch-layer {
     max-width: calc(95vw - 3.715rem);
-    max-height: calc(90vh - 2.5rem);
+    /* 4rem, not 2.5rem: the cap must leave room for the modal header, about
+     * 3.4rem (3.6 with some fonts). The header keeps that height because the
+     * title no longer wraps (above). At 2.5rem the canvas was taller than the
+     * body, so the bottom of the device screen — the Android navigation bar —
+     * was clipped. */
+    max-height: calc(90vh - 4rem);
+}
+
+/* ── Send text as key presses ──
+ * The stream opens this one, so it also shows on embed.html and on any page
+ * that calls startStream(). Those have no app.css, may have no data-theme
+ * attribute for the light-theme overrides above to match, and may have styles
+ * of their own:
+ * - Its class is .stream-dialog where the app's dialogs have .modal, which
+ *   Bootstrap and Bulma hide until their own script shows it.
+ * - The tokens it needs beyond those of ws-scrcpy.css are set on the dialog,
+ *   with app.css's values (design-tokens.test.ts holds them equal), so that
+ *   they do not change what the page itself calls --font-mono or the like. */
+dialog.stream-dialog {
+    /* A reset such as Tailwind's takes away the margin that centers a dialog. */
+    margin: auto;
+}
+
+/* Bulma draws its own × for this class name and pins it to the corner. */
+dialog.stream-dialog .modal-close {
+    position: static;
+    width: auto;
+    min-width: 0;
+    max-width: none;
+    height: auto;
+    min-height: 0;
+    max-height: none;
+}
+
+dialog.stream-dialog .modal-close::before,
+dialog.stream-dialog .modal-close::after {
+    content: none;
+}
+
+dialog.send-text-modal {
+    --modal-divider: var(--button-border-color);
+    --font-size: 14px;
+    --font-mono: Consolas, "Segoe UI Mono", "SF Mono", Menlo, "Liberation Mono", "DejaVu Sans Mono", monospace;
+    --main-bg-color: #2a2a2a;
+    --stream-bg-color: #333333;
+    --text-color-light: #a8a8a8;
+}
+
+@media (prefers-color-scheme: light) {
+    :root:not([data-theme="dark"]) dialog.send-text-modal {
+        --main-bg-color: #ffffff;
+        --stream-bg-color: #f0f2f5;
+        --text-color-light: #495057;
+    }
+}
+
+[data-theme="light"] dialog.send-text-modal {
+    --main-bg-color: #ffffff;
+    --stream-bg-color: #f0f2f5;
+    --text-color-light: #495057;
+}
+
+/* biome-ignore lint/style/noDescendingSpecificity: the earlier higher-specificity rules are the nested and light-theme frames, which are meant to win where they match */
+dialog.send-text-modal .modal-frame {
+    width: min(560px, 92vw);
+    background: var(--main-bg-color);
+    border-color: var(--button-border-color);
+}
+
+dialog.send-text-modal .modal-button:hover {
+    background: var(--stream-bg-color);
+}
+
+dialog.send-text-modal .send-text-hint {
+    margin: 0 0 0.6rem;
+    font-size: 0.9em;
+    opacity: 0.75;
+}
+
+dialog.send-text-modal textarea.send-text-input {
+    box-sizing: border-box;
+    width: 100%;
+    min-height: 8rem;
+    resize: vertical;
+    padding: 0.5rem;
+    border: 1px solid var(--button-border-color);
+    border-radius: 6px;
+    background: var(--stream-bg-color);
+    color: var(--text-color);
+    font-family: var(--font-mono);
+    font-size: var(--font-size);
+}
+
+dialog.send-text-modal .send-text-warning {
+    margin: 0.6rem 0 0;
+    color: var(--warning-color);
+    font-size: 0.9em;
+    overflow-wrap: anywhere;
+}
+
+dialog.send-text-modal .send-text-status,
+dialog.send-text-modal .send-text-waiting {
+    margin: 0.6rem 0 0;
+    font-size: 0.9em;
+}
+
+dialog.send-text-modal .modal-button:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
 }
 
 /* ── List files modal overrides ── */

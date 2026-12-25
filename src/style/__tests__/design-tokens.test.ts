@@ -275,3 +275,134 @@ describe('settings card tokens', () => {
         expect(modal).not.toMatch(/\[data-theme="light"\][^{]*\.(settings-card|section-card|settings-callout)\b/);
     });
 });
+
+// The one dialog the stream itself opens, so the one that also shows on
+// embed.html: no app.css, and no data-theme attribute. In light mode its text
+// was dark on the base dialog's dark glass.
+describe('the send text dialog is readable without app.css or a data-theme attribute', () => {
+    const modal = stripComments(readStyle('modal.css'));
+    /** Selector and body of every flat rule in modal.css. */
+    const rules = [...modal.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => ({
+        selector: (m[1] as string).trim(),
+        body: m[2] as string,
+    }));
+    const own = rules.filter((r) => r.selector.includes('dialog.send-text-modal'));
+    /** What it takes from the shared dialog rules. */
+    const shared = rules.filter((r) =>
+        /^(dialog:is\(\.modal, \.stream-dialog\) \.(modal-frame|modal-header|modal-title|modal-close|modal-body|modal-footer)|\.modal-button)$/.test(
+            r.selector,
+        ),
+    );
+
+    it('finds the rules it checks (control)', () => {
+        expect(own.length).toBeGreaterThanOrEqual(3);
+        expect(shared.length).toBeGreaterThanOrEqual(7);
+    });
+
+    it('paints its frame from a token instead of the base dark glass', () => {
+        const frame = own.filter((r) => r.selector === 'dialog.send-text-modal .modal-frame');
+        expect(frame.map((r) => r.body).join('')).toContain('background: var(--main-bg-color);');
+    });
+
+    /** The dialog's own tokens, by theme, as `themeBlocks` gives a stylesheet's. */
+    const set = (prefix: string) => {
+        const rule = rules.find((r) => r.selector === `${prefix}dialog.send-text-modal`);
+        return declarationsAt(`x{${rule?.body ?? ''}}`, 0);
+    };
+    const dialog = {
+        dark: set(''),
+        light: set('[data-theme="light"] '),
+        autoLight: set(':root:not([data-theme="dark"]) '),
+    };
+
+    it('finds every token it uses, in all three theme blocks', () => {
+        const page = themeBlocks('ws-scrcpy.css');
+        const used = new Set(
+            [...own, ...shared].flatMap((r) => [...r.body.matchAll(/var\(\s*(--[\w-]+)/g)].map((m) => m[1] as string)),
+        );
+        expect([...used]).toEqual(expect.arrayContaining(['--main-bg-color', '--text-color', '--modal-divider']));
+        /** The same in both themes, so the light blocks need not repeat them. */
+        const themeless = ['--modal-divider', '--font-size', '--font-mono'];
+        for (const token of used) {
+            if (themeless.includes(token)) {
+                expect(dialog.dark.has(token), `${token} missing from the dialog`).toBe(true);
+                continue;
+            }
+            for (const theme of ['dark', 'light', 'autoLight'] as const) {
+                const found = dialog[theme].has(token) || page[theme]?.has(token);
+                expect(found, `${token} missing in ${theme}`).toBe(true);
+            }
+        }
+    });
+
+    it("gives its own tokens app.css's values, so it looks the same on the app's pages", () => {
+        const app = themeBlocks('app.css');
+        const css = stripComments(readStyle('app.css'));
+        for (const token of ['--main-bg-color', '--stream-bg-color', '--text-color-light']) {
+            expect(dialog.dark.get(token), `${token} (dark)`).toBe(app.dark.get(token));
+            expect(dialog.light.get(token), `${token} (light)`).toBe(app.light.get(token));
+            expect(dialog.autoLight.get(token), `${token} (auto light)`).toBe(app.light.get(token));
+        }
+        for (const token of ['--font-size', '--font-mono']) {
+            const value = css.match(new RegExp(`${token}\\s*:\\s*([^;]+);`))?.[1];
+            expect(value).toBeTruthy();
+            expect(dialog.dark.get(token), token).toBe(value);
+        }
+    });
+
+    it('sets them on itself and not on the root of a page that only embeds a stream', () => {
+        // Tailwind v4 names its monospace font --font-mono too.
+        const css = stripComments(readStyle('ws-scrcpy.css'));
+        expect(css, 'control').toMatch(/--text-color\s*:/);
+        for (const token of [
+            '--font-size',
+            '--font-mono',
+            '--main-bg-color',
+            '--stream-bg-color',
+            '--text-color-light',
+        ]) {
+            expect(css, token).not.toMatch(new RegExp(`${token}\\s*:`));
+        }
+    });
+
+    it('takes the shared dialog look under a class of its own, for pages whose `.modal` is hidden', () => {
+        // Where the app's dialogs are `dialog.modal`, this one is `dialog.stream-dialog`.
+        expect(rules.some((r) => r.selector === 'dialog:is(.modal, .stream-dialog)')).toBe(true);
+    });
+});
+
+describe('the connect modal shows the whole device screen', () => {
+    const modal = stripComments(readStyle('modal.css'));
+    const rule = (selector: string) => {
+        const at = modal.indexOf(`${selector} {`);
+        expect(at, selector).toBeGreaterThan(-1);
+        return modal.slice(at, modal.indexOf('}', at));
+    };
+
+    it('leaves the canvas room for the header, whose title stays on one line', () => {
+        // Less than 4rem cut off the bottom of the screen, the navigation bar.
+        const caps = 'dialog.connect-modal .video-layer,\ndialog.connect-modal .touch-layer';
+        expect(rule(caps)).toContain('max-height: calc(90vh - 4rem);');
+        expect(rule('dialog.connect-modal .modal-title')).toContain('white-space: nowrap;');
+    });
+
+    it('does not let a long device name widen it, which left a black strip', () => {
+        expect(rule('dialog.connect-modal .modal-header')).toContain('contain: inline-size;');
+        expect(rule('dialog.connect-modal .modal-title')).toContain('text-overflow: ellipsis;');
+    });
+});
+
+describe('stream toolbar', () => {
+    it('scrolls when the window is too short for its buttons', () => {
+        const css = stripComments(readStyle('ws-scrcpy.css'));
+        const at = css.search(/(^|\n)\.control-buttons-list\s*\{/);
+        expect(css.slice(at, css.indexOf('}', at))).toMatch(/overflow-y:\s*auto;/);
+    });
+
+    it('fills the send text icon from the toolbar token, like the icons beside it', () => {
+        const icon = (name: string) => fs.readFileSync(path.resolve('src/public/images/buttons', name), 'utf8');
+        expect(icon('refresh.svg'), 'control').toContain('fill="var(--svg-button-fill)"');
+        expect(icon('send_text.svg')).toContain('fill="var(--svg-button-fill)"');
+        expect(icon('send_text.svg')).not.toMatch(/stroke|currentColor/);
+    });
+});

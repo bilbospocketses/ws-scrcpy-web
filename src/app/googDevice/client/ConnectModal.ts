@@ -20,6 +20,9 @@ export class ConnectModal extends Modal {
     ) {
         super({ title: deviceLabel });
         this.dialog.classList.add('connect-modal');
+        // The title is cut short when the stream is narrower than the device name (modal.css).
+        const title = this.dialog.querySelector<HTMLElement>('.modal-title');
+        if (title) title.title = deviceLabel;
         // Which device this stream is, for a stream link entered again while it is open (#995).
         this.dialog.dataset['udid'] = params.udid;
 

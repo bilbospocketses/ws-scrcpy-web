@@ -352,7 +352,7 @@ async function canvasBox(page: Page): Promise<CanvasBox> {
  * Resize the viewport and return the canvas box once it has stopped moving.
  *
  * `.video-layer` is capped by `max-width: calc(95vw - 3.715rem)` /
- * `max-height: calc(90vh - 2.5rem)` inside the stream modal, so its box tracks
+ * `max-height: calc(90vh - 4rem)` inside the stream modal, so its box tracks
  * the viewport — but only after the resize has been applied and laid out. Two
  * identical readings is the settle condition.
  */

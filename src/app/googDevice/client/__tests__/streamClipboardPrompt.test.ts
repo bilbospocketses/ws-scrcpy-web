@@ -35,7 +35,7 @@ vi.mock('../../toolbox/GoogToolBox', () => ({
     GoogToolBox: {
         createToolBox: () => {
             const holder = document.createElement('div');
-            return { getHolderElement: () => holder };
+            return { getHolderElement: () => holder, setTakesControl: () => undefined };
         },
     },
 }));

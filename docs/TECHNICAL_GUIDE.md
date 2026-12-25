@@ -82,6 +82,7 @@ src/
 │   │   │   ├── ConnectModal.ts      # Stream experience modal (extends Modal)
 │   │   │   ├── ShellModal.ts         # ADB shell terminal modal (extends Modal)
 │   │   │   ├── ListFilesModal.ts    # File browser modal (extends Modal)
+│   │   │   ├── SendTextModal.ts     # Send text as key presses (extends Modal, section 5.5)
 │   │   │   ├── FileIconUtils.ts     # SVG file type icons + extension mapping
 │   │   │   ├── streamDeepLink.ts     # #!action=stream links open a device's stream (section 14)
 │   │   │   └── DeviceTracker.ts      # Device list UI
@@ -92,6 +93,8 @@ src/
 │   │   ├── UhidKeyboardHandler.ts    # Keyboard events -> USB HID key reports
 │   │   ├── UhidMouseHandler.ts       # Pointer lock mouse -> USB HID mouse reports
 │   │   ├── KeyInputHandler.ts        # Legacy scrcpy keycode input (Android keycodes)
+│   │   ├── injectText.ts             # What can be typed on the device, and how much of it at a time (section 5.5)
+│   │   ├── textTyping.ts             # Short texts through scrcpy, long ones piece by piece (section 5.5)
 │   │   ├── hid-usage-tables.ts       # Browser code -> USB HID keycode mapping tables
 │   │   └── toolbox/                  # Toolbar UI (GoogToolBox)
 │   ├── controlMessage/
@@ -120,11 +123,12 @@ src/
 │   │   ├── Mw.ts                     # Middleware base class
 │   │   ├── WebsocketMultiplexer.ts   # Multiplexes sub-protocols over a single WS
 │   │   └── HostTracker.ts            # Announces the local device tracker (HSTS channel)
+│   ├── goog-device/DeviceTyper.ts    # Types long text with `input text`, one piece at a time per device (section 5.5)
 │   └── services/
 │       ├── HttpServer.ts             # HTTP listener; static files via ../StaticFileServer.ts
 │       └── WebSocketServer.ts        # WS upgrade handler, routes to middleware
 ├── common/                            # Shared between server and browser
-│   ├── ChannelId.ts                  # Channel enum: VIDEO=0, AUDIO=1, CONTROL=2, DEVICE_MSG=3, METADATA=4, SESSION=5
+│   ├── ChannelId.ts                  # Channel enum: VIDEO=0, AUDIO=1, CONTROL=2, DEVICE_MSG=3, METADATA=4, SESSION=5, TEXT=6
 │   ├── ScrcpyCodec.ts               # Codec ID constants (4-byte magic values) and name lookup
 │   ├── Constants.ts                  # Server version, package name, device paths
 │   ├── Action.ts                     # WebSocket action identifiers (STREAM_SCRCPY, PROBE_DEVICE, etc.)
@@ -151,6 +155,7 @@ All communication between browser and server flows through a single WebSocket co
 | `DEVICE_MSG` | `3` | Server -> Browser | Clipboard, ACK and UHID output from device. Relayed as raw control-socket chunks, not one message per frame; the browser reassembles them (`DeviceMessageFramer`). An unknown message type stops reassembly for the rest of the connection, since its length, and so the next message's start, cannot be known |
 | `METADATA` | `4` | Server -> Browser | Session metadata (sent once at start) |
 | `SESSION` | `5` | Server -> Browser | Capture-session change: the device rotated or the capture was resized (`{width, height}` JSON, sent on each change) |
+| `TEXT` | `6` | Both | Long text to type on the device (JSON): `{id, text}` from the browser, `{id, elapsedMs}` or `{id, error}` back when the device is through with it, `{cancel: true}` from the browser to end it; `{id, isBusy: true}` asks whether one is being typed, answered with `{id, busy}` (section 5.5) |
 
 Wire format for every WebSocket message:
 
@@ -215,7 +220,7 @@ Each control message type is identified by its first byte:
 | Type | ID | Description |
 |------|----|-------------|
 | `TYPE_KEYCODE` | `0` | Android keycode press/release |
-| `TYPE_TEXT` | `1` | Text injection |
+| `TYPE_TEXT` | `1` | Text injection (payload: length u32 BE, UTF-8 text; scrcpy's limit is 300 bytes). For short texts only: a long one loses characters this way (section 5.5) |
 | `TYPE_TOUCH` | `2` | Touch event (32 bytes payload) |
 | `TYPE_SCROLL` | `3` | Scroll event with position |
 | `TYPE_BACK_OR_SCREEN_ON` | `4` | Back button or wake screen |
@@ -262,6 +267,7 @@ WebSocket -> ScrcpyDemuxer.onMessage()
     -> channel 3 -> deviceMsgCallback(payload)
     -> channel 4 -> handleMetadata() -> metadataCallback(parsed JSON)
     -> channel 5 -> handleSessionChange() -> sessionChangeCallback({width, height})
+    -> channel 6 -> handleTextAnswer() -> settles the promise of typeText()
 ```
 
 Channel 5 is deliberately not a re-sent channel 4. `StreamClientScrcpy.onMetadata` constructs the `AudioPlayer`, so announcing a rotation by re-sending METADATA would build a fresh audio pipeline on every rotation.
@@ -335,15 +341,12 @@ The canvas is sized to the **display dimensions** (from scrcpy metadata), not th
 ```typescript
 protected drawDecoded = (): void => {
     const frame: VideoFrame = this.decodedFrames.shift().frame;
-    if (frame.displayWidth !== frame.codedWidth || frame.displayHeight !== frame.codedHeight) {
-        // Edge H.265 fix: use 8-arg drawImage with full coded rect as source
-        this.context.drawImage(frame, 0, 0, frame.codedWidth, frame.codedHeight, 0, 0, cw, ch);
-    } else {
-        this.context.drawImage(frame, 0, 0);
-    }
+    drawVideoFrame(this.context, frame, this.tag.width, this.tag.height);
     frame.close();
 };
 ```
+
+`drawVideoFrame()` (`videoFrameDraw.ts`) scales the frame to the canvas when its coded size equals its display size or exceeds it by at most 128 pixels in each dimension (`MAX_ALIGNMENT_PADDING`). A larger difference uses the coded rect as the source; see [Known Issues](#112-edge-h265-canvas-rendering).
 
 The frame queue is drained via `requestAnimationFrame`. When the queue is empty, the rAF loop stops and restarts when new frames arrive.
 
@@ -466,7 +469,7 @@ UHID (User-space HID) creates virtual USB devices on the Android device via scrc
 
 **UhidManager** orchestrates the lifecycle:
 - On enable: sends `UhidCreateMessage` for keyboard (ID=1) and mouse (ID=2)
-- On disable: sends `UhidDestroyMessage` for both
+- On disable, and when the stream stops (before its socket is closed): sends `UhidDestroyMessage` for both
 - When active, disables the regular touch handler and keyboard handler
 
 **UhidKeyboardHandler:**
@@ -476,17 +479,38 @@ UHID (User-space HID) creates virtual USB devices on the Android device via scrc
 - Sends 8-byte keyboard reports: `[modifier, reserved, key1, key2, key3, key4, key5, key6]`
 - Maximum 6 simultaneous keys (USB HID boot protocol limit)
 - On detach, sends an empty report to release all keys
+- When the window loses the focus or the page is hidden, sends one if a key is held: the release will go to another window. `KeyInputHandler` does the same with an up message per key. That covers the focus moving into an iframe of the page and, for `embed.html`, out to its host page. Back on the page, a repeat or a release of such a key is ignored until it is pressed again
 
 **UhidMouseHandler:**
 - Uses Pointer Lock API (`canvas.requestPointerLock()`) for relative mouse movement
 - Maps `event.movementX/Y` to signed 8-bit deltas (clamped to -127..127)
 - Sends 4-byte mouse reports: `[buttons, dx, dy, wheel]`
-- Button state tracked as bitmask: bit 0 = left, bit 1 = right, bit 2 = middle
+- Button state tracked as bitmask: bit 0 = left, bit 1 = right, bit 2 = middle, bit 3 = back, bit 4 = forward, the five the descriptor declares; any further button is ignored. `MouseEvent.button` counts middle before right, so `buttonBit()` (`src/app/mouseButtons.ts`) translates
 - On pointer lock release, sends a zero report to release all buttons
 
 **HID Descriptors** (in `UhidCreateMessage.ts`):
 - Keyboard: Standard boot protocol descriptor (Usage Page 0x07, 8-byte reports)
 - Mouse: Standard 3-axis relative device (5 buttons, X/Y movement, scroll wheel)
+
+### 5.5 Sending Text as Key Presses
+
+The toolbar's **send text as key presses** button calls `StreamClientScrcpy.openSendText()`, which opens `SendTextModal` and types what the user pastes there.
+
+- **Two ways, by length:** a text of at most 200 key events (`SHORT_TEXT_KEY_EVENTS` in `textTyping.ts`; 100 small letters, 50 capitals or signs, fewer with accents) goes to scrcpy as one `TYPE_TEXT` control message. A longer one is typed piece by piece by the server. The short way has no answer, but it cannot pile up in the device's queue, and nearly every password takes it. Short texts sent one after the other share those 200 key events: the next waits, with the dialog open, until those before it are ten seconds old. That 200 always arrive has not been shown on a device yet.
+- **Why a long text does not go through scrcpy:** scrcpy injects each key event without waiting (`INJECT_MODE_ASYNC`), Android's `InputDispatcher` gives the focused app one key at a time, and it drops every event that is ten seconds old when its turn comes (`STALE_EVENT_TIMEOUT`, ten seconds from Android 5 to 16). Nobody is told. On two Android 13 devices 440 to 1,000 of 2,000 characters arrived, and keys and taps made meanwhile waited in the same queue and could be dropped too. The one scrcpy message that waits, `GET_CLIPBOARD` with the copy key, copies whatever is selected when the focus is not in a text field, and with clipboard autosync on it sends no reply.
+- **On the device:** the server types a long text with Android's own `input text` (`DeviceTyper`). It hands over each key event only when the one before is dealt with (`INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH`, from Android 5 to 16), so at most one of its keys is ever in the queue, and the command ends after the last. No clipboard is involved. A tap or a key from another viewer is handled between two keys of the text: it is neither held up nor dropped, but it lands in the middle, and one that moves the focus sends the rest elsewhere. `inputTextCommand()` quotes the text for the device's shell, writes an accented letter as its dead key and the letter, as scrcpy does, keeps `%s` from being read as a space, names the stream's display, and goes round the `input` script of Android 5, which does not quote its arguments.
+- **What is not known:** `input` ignores Android's answer when a key is refused, so a piece can end well although no window took it. If the window closes while text is being typed, the rest is lost. Hence "sent" in the dialog means handed to the device, and nothing more.
+- **Where a text can be seen:** our own server never logs it, and passes on nothing the device prints, only fixed reasons, because the output may repeat the text. From Android 7 on a long text goes through the standard input of `adb shell`, so this machine's process list shows only `adb -s <serial> shell exec sh`. Before Android 7 `adb shell` always has a terminal, which would echo a script on standard input, so there a long text is an argument of `adb` and can be read in the process list while its piece is typed. On the device itself each piece is an argument of `input` for that time, on every version. On Android 9 and older, longer texts are written to the device's own log. Keep passwords under 50 characters there, fewer with accents. (Read in the source of 5, 6, 7 and 9; 8 by inference. 10 and later have no such line there; a manufacturer's build may differ.) A short text takes neither way.
+- **In the browser:** `typeText()` (`textTyping.ts`) sends a piece on the TEXT channel and the next one only after the answer. All key events of a piece are made when its command starts, so the ten seconds count for the piece: one answered in less has lost nothing to age. The first piece has 50 key events, the next ones aim at 3 seconds by the speed of the last, with at least those 50 and at most 300 bytes: where `input` itself takes seconds to start, smaller ones would only take longer. A piece also ends between `%` and `s`, which take a command each. Sizes count key events, since a capital takes 4 and an accented letter up to 12. A piece that took ten seconds or more ends the typing, and the dialog says that characters may be missing.
+- **While it is typing:** the dialog stays open, counts the characters sent, and closes when all are. **stop**, Escape and × settle it at once, without waiting for the device; the box then holds the rest, and the dialog says how many of its first characters were on their way. A second Escape or × closes it. A click beside it does nothing. A refresh or a lost connection ends the typing in the same way.
+- **A stop on the server:** `{cancel: true}` on the TEXT channel, or the end of the stream, kills the `adb shell` of that viewer's piece and drops the pieces it has waiting. Pieces for one device take turns, also those of two viewers, and the next one starts only ten seconds after the start of the one cut off, whether or not the process has ended: the device may type on without adb, and by then Android drops what is left. The same goes for a piece that failed. A piece that goes on has no time limit.
+- **A short text meanwhile is refused:** while a piece is being typed on the device, by whichever viewer, or in those ten seconds, a short text would land in the middle. So the page asks on the TEXT channel first, without the text, and the server answers at once from `DeviceTyper.isBusy()`. If it is busy, nothing is sent, the text stays in the box, and the dialog says to try again in a few seconds. The server itself holds back nothing that goes to scrcpy: no touch, key or text ever waits behind a text. The answer holds only for the moment it is given: two viewers who type at once can still mix their texts, even inside a piece, if another piece starts after the question.
+- **A page and a server that do not match:** the server says `typesLongText` in the opening metadata. An older server does not, and it would never answer on the TEXT channel, so the page then asks it nothing, refuses a long text, says that only short ones can be typed, and points at the clipboard button. The server says `false` when it could not read the device's Android version: before 7 the standard input does not work, and from 7 on the argument would show the text for no reason. Such a server is still asked whether the device is busy, because another viewer's long text may be on its way; only one that sends no `typesLongText` at all is not. `TYPES_LONG_TEXT` in `DeviceTyper.ts` is one line that turns long texts off for every device, with the same refusal.
+- **The longest text** the dialog takes is `MAX_TEXT_LENGTH` (`injectText.ts`), 100,000 characters. Change it there only.
+- **Characters that are left out:** Android's virtual key map has no key for them. `unsupportedCharacters()` names them, on the composed text (NFC, so that `e` and a combining accent are sent as `é`): everything except printable ASCII, tab, newline, the accented letters made with a dead key (the list of scrcpy's `KeyComposition.java`) and `ç`, `Ç`, `ß`. The dialog shows them before sending and points at the clipboard button; the rest is still sent (`typeableText()`).
+- **Keys stay in the dialog:** `KeyInputHandler` listens on `document.body` and `UhidKeyboardHandler` on `document`, both in the bubble phase, so the dialog stops `keydown` and `keyup` at its own element. A key that closes the dialog on the way down (Enter, Escape) is released outside it, so its repeats and its release are swallowed until it comes up. A key already down when the dialog opens is the reverse case (as it is whenever capture ends: `KeyInputHandler` keeps the held keys per stream and releases them in `removeEventListener()`, and a refresh does so before it closes the socket): `openSendText()` calls `KeyInputHandler.releaseAll()` and `UhidKeyboardHandler.releaseAll()`, which send the release at once to the device of every stream on the page (the dialog takes the keys from all of them), and hands the key to the dialog so that the real release is swallowed too.
+- **Only while the device takes it:** the server takes no text, and drops control messages, until its control socket to the device is up (`ScrcpyConnection`), seconds after the WebSocket has opened. The opening METADATA is the first thing it sends after that, so `StreamClientScrcpy.takesControl` is set in `onMetadata()` and cleared by a refresh, a lost connection and the stop function. While it is off the toolbar button is disabled, with the reason in its tooltip, and an open dialog disables **send** and says to copy the text to keep it. It enables **send** again if the stream comes back, but nothing on the page can do that meanwhile: only the toolbar's refresh button reconnects, it is out of reach behind the dialog, and `StreamHandle` has no refresh. The stop function closes the dialog; the app's stream window runs it when the connection ends (after 4 s if it failed), `embed.html` does not.
+- **On other people's pages:** the dialog shows wherever `startStream()` is called. Its class is `stream-dialog` in place of `modal` (`ModalOptions.dialogClass`), because Bootstrap and Bulma hide `.modal`, and a hidden dialog that `showModal()` has opened locks the page. `modal.css` styles both classes. The tokens it needs beyond those of `ws-scrcpy.css` are set on the dialog itself, so the page keeps its own `--font-mono` and the like.
 
 ---
 
@@ -941,6 +965,7 @@ Browser WS connect (action=stream, udid=xxx, videoCodec=h265, ...)
     -> Start FrameReader on video + audio sockets
     -> Forward: TCP frames -> channel prefix -> WS send
     -> Forward: WS channel 2 -> control TCP socket
+    -> WS channel 6 -> DeviceTyper -> adb shell `input text`
     -> On disconnect: kill process, remove reverse, close sockets
 ```
 
@@ -1029,17 +1054,19 @@ this.decoder.configure({ codec, codedWidth: codedW, codedHeight: codedH, ... });
 
 ### 11.2 Edge H.265 Canvas Rendering
 
-**Problem:** Microsoft Edge reports `VideoFrame.displayWidth !== VideoFrame.codedWidth` for H.265 content (e.g., displayWidth=1920, codedWidth=1920 but displayHeight=1080, codedHeight=1088). The default `drawImage(frame, 0, 0)` call would only render the display rect, leaving artifacts or stretching.
+**Problem:** For an H.265 stream Microsoft Edge was seen reporting a display size of 1280x720 with a coded size of 1920x1088, and `drawImage(frame, 0, 0)` rendered only the 1280x720 part (48a4b408). The coded rect was then used as the source for every frame whose two sizes differ. For plain alignment padding (1080 coded as 1088) that leaves a strip of the canvas bare: `drawImage` measures its source in display pixels, clips a larger rect to the frame and shrinks the destination with it.
 
-**Fix:** When display and coded dimensions differ, use the 8-argument form of `drawImage` to explicitly source from the full coded rect and scale to the canvas:
+**Now** (`drawVideoFrame()`): the coded rect is used only for a difference larger than alignment padding.
 
 ```typescript
-if (frame.displayWidth !== frame.codedWidth || frame.displayHeight !== frame.codedHeight) {
-    this.context.drawImage(frame, 0, 0, frame.codedWidth, frame.codedHeight, 0, 0, cw, ch);
+if (isAlignmentPadding(codedWidth, displayWidth) && isAlignmentPadding(codedHeight, displayHeight)) {
+    ctx.drawImage(frame, 0, 0, canvasWidth, canvasHeight); // 0 to 128 extra pixels
 } else {
-    this.context.drawImage(frame, 0, 0);
+    ctx.drawImage(frame, 0, 0, codedWidth, codedHeight, 0, 0, canvasWidth, canvasHeight);
 }
 ```
+
+The large-difference branch is kept for lack of a check with a real H.265 stream in Edge, not because it is proven right. Scaling the frame to the canvas was once reverted as making Edge worse (cbab0381, 880f05cb), yet a constructed 1280x720 / 1920x1080 frame in Edge and Chrome 159 on Linux paints only part of the canvas with the coded rect.
 
 ### 11.3 Touch Handler Destroyed During Stream Refresh (Race Condition)
 
@@ -1418,7 +1445,7 @@ Both buttons are built via DOM manipulation (not the `html` template tag) becaus
 - "WebCodecs" link label (renamed to "connect")
 - "opens in new tab" section (all buttons unified into single "opens in overlay" section)
 
-**Modal system:** All modals use native HTML `<dialog>` element with `.showModal()`, inheriting from the abstract `Modal` base class (`src/app/ui/Modal.ts`). This provides: top-layer rendering (no z-index conflicts), automatic focus trapping, built-in `::backdrop` for dimming, pointer event blocking on the underlying page (no manual scroll lock needed), and the `cancel` event for Escape key handling. Styling is in `src/style/modal.css` with glassmorphism effects and `@starting-style` CSS transitions for both open and close animations (pure CSS, no JS timing). Each modal controls its dismiss behavior via overridable hooks (`onEscapeKey`, `onBackdropClick`, `onCloseButtonClick`). Current modals: `ConfigureScrcpy` (settings, all dismiss vectors), `ConnectModal` (stream experience, escape/backdrop blocked), `ShellModal` (terminal, escape/backdrop blocked, close confirmation), `ListFilesModal` (file browser, all dismiss vectors, confirm if transfers active). **Header controls:** all headers expose a `.modal-header-controls` flexbox container (`gap: 40px`) holding a theme toggle button (sun/moon icon) and the close X — the page is inert behind `showModal()` and the main theme toggle is unreachable, so each modal gets its own. Subclasses can inject their own header buttons via `protected addHeaderButton(btn)` on the base class, which inserts at the **far left** of the controls so the theme toggle and X stay adjacent on the right for consistent UX across modals (used by ListFilesModal for its size-picker ⊞ button). The theme button reuses the home-page `.theme-toggle` style, but `modal.css` resets its `position: fixed; top: 12px; right: 12px; width/height/border-radius` so the button actually flows inside the header controls flex container instead of floating at the viewport corner. `StreamClientScrcpy.start()` accepts an optional `container` parameter — when provided, the stream renders into that container instead of `document.body`, and `setBodyClass('stream')` is skipped. ConnectModal passes `this.bodyEl` as the container. The `start()` method returns a `{ instance, stop }` object; ConnectModal stores the `stop` function and calls it in `onBeforeClose()`. Server disconnect triggers an `onDisconnect` callback that auto-closes the modal.
+**Modal system:** All modals use native HTML `<dialog>` element with `.showModal()`, inheriting from the abstract `Modal` base class (`src/app/ui/Modal.ts`). This provides: top-layer rendering (no z-index conflicts), automatic focus trapping, built-in `::backdrop` for dimming, pointer event blocking on the underlying page (no manual scroll lock needed), and the `cancel` event for Escape key handling. Styling is in `src/style/modal.css` with glassmorphism effects and `@starting-style` CSS transitions for both open and close animations (pure CSS, no JS timing). Each modal controls its dismiss behavior via overridable hooks (`onEscapeKey`, `onBackdropClick`, `onCloseButtonClick`). A click on the backdrop counts only if its press did not begin inside the dialog, as it does when text is selected with the mouse and let go outside. Current modals: `ConfigureScrcpy` (settings, all dismiss vectors), `ConnectModal` (stream experience, escape/backdrop blocked), `ShellModal` (terminal, escape/backdrop blocked, close confirmation), `ListFilesModal` (file browser, all dismiss vectors, confirm if transfers active), `SendTextModal` (text to type on the device, all dismiss vectors; opened and owned by `StreamClientScrcpy`, which closes it when the stream stops, section 5.5). **Header controls:** all headers expose a `.modal-header-controls` flexbox container (`gap: 40px`) holding a theme toggle button (sun/moon icon) and the close X — the page is inert behind `showModal()` and the main theme toggle is unreachable, so each modal gets its own (`themeToggle: false` leaves it out: `SendTextModal` does so on `embed.html`, because the button saves the server-wide theme). Subclasses can inject their own header buttons via `protected addHeaderButton(btn)` on the base class, which inserts at the **far left** of the controls so the theme toggle and X stay adjacent on the right for consistent UX across modals (used by ListFilesModal for its size-picker ⊞ button). The theme button reuses the home-page `.theme-toggle` style, but `modal.css` resets its `position: fixed; top: 12px; right: 12px; width/height/border-radius` so the button actually flows inside the header controls flex container instead of floating at the viewport corner. `StreamClientScrcpy.start()` accepts an optional `container` parameter — when provided, the stream renders into that container instead of `document.body`, and `setBodyClass('stream')` is skipped. ConnectModal passes `this.bodyEl` as the container. The `start()` method returns a `{ instance, stop }` object; ConnectModal stores the `stop` function and calls it in `onBeforeClose()`. Server disconnect triggers an `onDisconnect` callback that auto-closes the modal.
 
 ### 14.2 Available Network Devices
 

@@ -10,6 +10,7 @@ import { decodeWatchdogMessage, detectBrowserFamily } from './decodeWatchdogMess
 import { parseSPS, stripEmulationPrevention } from './h264-utils';
 import { HEVC_NAL_TYPE, hevcNalType, parseHevcSPS } from './h265-utils';
 import { annexBToLengthPrefixed, findFirstNaluOffset, findNaluByHeader } from './naluScanner';
+import { drawVideoFrame } from './videoFrameDraw';
 import { buildDecoderConfig, isConfiglessCodec, type VideoCodecName, WEBCODECS_CODEC_STRING } from './webCodecsConfig';
 import { WEBCODECS_PREFERRED_SETTINGS } from './webCodecsDefaults';
 
@@ -519,13 +520,9 @@ export class WebCodecsPlayer extends BaseCanvasBasedPlayer {
                 const frame: VideoFrame = data.frame;
                 const cw = this.tag.width;
                 const ch = this.tag.height;
-                // Edge H.265: displayWidth differs from codedWidth. Use full coded
-                // rect as source to draw the complete frame, not just the visible rect.
-                if (frame.displayWidth !== frame.codedWidth || frame.displayHeight !== frame.codedHeight) {
-                    this.context.drawImage(frame, 0, 0, frame.codedWidth, frame.codedHeight, 0, 0, cw, ch);
-                } else {
-                    this.context.drawImage(frame, 0, 0);
-                }
+                // The frame's size can differ from the canvas's, which follows
+                // scrcpy's metadata; drawVideoFrame decides how to scale it.
+                drawVideoFrame(this.context, frame, cw, ch);
                 frame.close();
             }
         }

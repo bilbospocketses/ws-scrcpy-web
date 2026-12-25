@@ -8,6 +8,16 @@ const PTS_FLAG_CONFIG = 0x8000000000000000n;
 const PTS_FLAG_KEYFRAME = 0x4000000000000000n;
 const PTS_CLEAR_FLAGS = 0x3fffffffffffffffn;
 
+const CONNECTION_LOST = 'the connection was lost';
+
+/** What the server says on the TEXT channel. */
+interface TextAnswer {
+    id: number;
+    elapsedMs?: number;
+    busy?: boolean;
+    error?: string;
+}
+
 export interface SessionMetadata {
     deviceName: string;
     videoCodec: string;
@@ -15,6 +25,11 @@ export interface SessionMetadata {
     screenHeight: number;
     audioCodec: string;
     videoEncoder?: string;
+    /**
+     * Whether the server types long texts on this device (`typeText`). Either way
+     * it answers `isDeviceBusy`; an older one says nothing here and answers neither.
+     */
+    typesLongText?: boolean;
 }
 
 export type VideoFrameCallback = (data: Uint8Array, pts: bigint, isConfig: boolean, isKeyframe: boolean) => void;
@@ -48,6 +63,9 @@ export class ScrcpyDemuxer {
     private sessionChangeCallback?: SessionChangeCallback;
     private disconnectCallback?: DisconnectCallback;
     private pendingControl: Uint8Array[] = [];
+    /** What has no answer on the TEXT channel yet, by the id it went out with. */
+    private readonly pendingText = new Map<number, { take: (a: TextAnswer) => void; reject: (e: Error) => void }>();
+    private nextTextId = 1;
     /**
      * DEVICE_MSG frames are TCP chunks, not messages (the server relays the
      * control socket's bytes as they arrive), so they are reassembled here.
@@ -61,7 +79,10 @@ export class ScrcpyDemuxer {
         this.ws.binaryType = 'arraybuffer';
         this.ws.onmessage = this.onMessage;
         this.ws.onopen = () => this.flushPending();
-        this.ws.onclose = (ev) => this.disconnectCallback?.(ev);
+        this.ws.onclose = (ev) => {
+            this.rejectPendingText(CONNECTION_LOST);
+            this.disconnectCallback?.(ev);
+        };
         this.ws.onerror = () => {};
     }
 
@@ -101,7 +122,56 @@ export class ScrcpyDemuxer {
         }
     }
 
+    /**
+     * Type a piece of a long text on the device. Resolves with the milliseconds
+     * that took, once the device is through with it; rejects with a reason for the
+     * user.
+     */
+    async typeText(text: string): Promise<number> {
+        const { elapsedMs, error } = await this.askText({ text });
+        if (typeof elapsedMs !== 'number') throw new Error(error || 'the device did not take it');
+        return elapsedMs;
+    }
+
+    /** Whether a long text is being typed on the device, by any viewer. Only for a server that sent `typesLongText`, true or false. */
+    async isDeviceBusy(): Promise<boolean> {
+        return (await this.askText({ isBusy: true })).busy === true;
+    }
+
+    private askText(question: { text: string } | { isBusy: true }): Promise<TextAnswer> {
+        return new Promise((take, reject) => {
+            if (this.ws.readyState !== WebSocket.OPEN) {
+                reject(new Error(CONNECTION_LOST));
+                return;
+            }
+            const id = this.nextTextId++;
+            this.pendingText.set(id, { take, reject });
+            this.sendText({ id, ...question });
+        });
+    }
+
+    /** Have the server end what it is typing for this stream. The promises of `typeText` reject at once. */
+    cancelText(): void {
+        this.rejectPendingText('stopped');
+        if (this.ws.readyState === WebSocket.OPEN) this.sendText({ cancel: true });
+    }
+
+    private sendText(message: object): void {
+        const payload = new TextEncoder().encode(JSON.stringify(message));
+        const msg = new Uint8Array(1 + payload.length);
+        msg[0] = ChannelId.TEXT;
+        msg.set(payload, 1);
+        this.ws.send(msg);
+    }
+
+    private rejectPendingText(reason: string): void {
+        for (const { reject } of this.pendingText.values()) reject(new Error(reason));
+        this.pendingText.clear();
+    }
+
     close(): void {
+        // No answer is read once this side has closed; the close event may take its time.
+        this.rejectPendingText(CONNECTION_LOST);
         if (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) {
             this.ws.close();
         }
@@ -138,6 +208,9 @@ export class ScrcpyDemuxer {
             case ChannelId.SESSION:
                 this.handleSessionChange(payload);
                 break;
+            case ChannelId.TEXT:
+                this.handleTextAnswer(payload);
+                break;
         }
     };
 
@@ -172,6 +245,16 @@ export class ScrcpyDemuxer {
             this.sessionChangeCallback?.(change);
         } catch {
             console.error('[ScrcpyDemuxer] Failed to parse session change');
+        }
+    }
+
+    private handleTextAnswer(payload: Uint8Array): void {
+        try {
+            const answer: TextAnswer = JSON.parse(new TextDecoder().decode(payload));
+            this.pendingText.get(answer.id)?.take(answer);
+            this.pendingText.delete(answer.id);
+        } catch {
+            console.error('[ScrcpyDemuxer] Failed to parse the answer to a text');
         }
     }
 

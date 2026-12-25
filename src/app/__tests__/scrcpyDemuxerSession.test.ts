@@ -106,4 +106,19 @@ describe('ScrcpyDemuxer session channel (item 24)', () => {
         expect(changes).toEqual([{ width: 1080, height: 2400 }]);
         errors.mockRestore();
     });
+
+    it('takes a control message on a socket that is already gone, without failing or sending', async () => {
+        // The release of a held key, when capture ends after the connection did.
+        const { KeyCodeControlMessage } = await import('../controlMessage/KeyCodeControlMessage');
+        const d = await demuxer();
+        const release = new KeyCodeControlMessage(1, 29, 0, 0);
+        d.sendControl(release);
+        expect(socket.sent, 'control: an open socket carries it').toHaveLength(1);
+
+        for (const closingOrClosed of [2, 3]) {
+            socket.readyState = closingOrClosed;
+            expect(() => d.sendControl(release)).not.toThrow();
+        }
+        expect(socket.sent).toHaveLength(1);
+    });
 });

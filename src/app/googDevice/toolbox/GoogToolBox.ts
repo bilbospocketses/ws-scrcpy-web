@@ -42,9 +42,22 @@ const BUTTONS = [
     },
 ];
 
+const SEND_TEXT_TITLE = 'send text as key presses';
+const NOT_CONNECTED = 'not connected';
+
 export class GoogToolBox extends ToolBox {
-    protected constructor(list: ToolBoxElement<any>[]) {
+    private readonly sendText: HTMLButtonElement;
+
+    protected constructor(list: ToolBoxElement<any>[], sendText: HTMLButtonElement) {
         super(list);
+        this.sendText = sendText;
+        this.setTakesControl(false);
+    }
+
+    /** Whether text sent now would reach the device; see `StreamClientScrcpy.takesControl`. */
+    public setTakesControl(takesControl: boolean): void {
+        this.sendText.disabled = !takesControl;
+        this.sendText.title = takesControl ? SEND_TEXT_TITLE : `${SEND_TEXT_TITLE} (${NOT_CONNECTED})`;
     }
 
     public static createToolBox(
@@ -184,6 +197,12 @@ export class GoogToolBox extends ToolBox {
         });
         elements.push(clipSet);
 
-        return new GoogToolBox(elements);
+        const sendText = new ToolBoxButton(SEND_TEXT_TITLE, SvgImage.Icon.SEND_TEXT);
+        sendText.addEventListener('click', () => {
+            client.openSendText();
+        });
+        elements.push(sendText);
+
+        return new GoogToolBox(elements, sendText.getElement());
     }
 }
