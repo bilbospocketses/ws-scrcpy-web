@@ -827,7 +827,9 @@ export class ServiceApi {
             // Revert installMode to local BEFORE the teardown so the relaunched
             // local instance reads local mode (mirrors the Windows revert-first ordering).
             // The exception is the system scope, where nothing relaunches: it reverts only
-            // once the teardown has started, so one that did not leaves the config true.
+            // once the teardown's start was requested, so a refused prompt or a start that
+            // throws leaves the config true. As root a missing program shows only later, by
+            // event, when the config has changed already.
             const newMode: InstallMode = scope === 'system' ? 'system' : 'user';
             const revertInstallMode = (): void => {
                 try {

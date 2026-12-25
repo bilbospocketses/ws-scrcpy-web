@@ -263,20 +263,20 @@ describe('StayAwakeManager: turning it on and putting it back', () => {
 });
 
 describe('StayAwakeManager: several sessions on one device', () => {
-    it('three holders: read once, set once, restored only by the last', async () => {
+    it('three holders: each reads, one sets, restored only by the last', async () => {
         const { phone, manager, settled } = setup('0');
         const holds = [manager.acquire(SERIAL), manager.acquire(SERIAL), manager.acquire(SERIAL)];
         await settled();
-        expect(phone.commands).toEqual([GET, ON]);
+        expect(phone.commands).toEqual([GET, ON, GET, GET]);
 
         holds[1]!.release();
         holds[0]!.release();
         await settled();
-        expect(phone.commands).toEqual([GET, ON]);
+        expect(phone.commands).toEqual([GET, ON, GET, GET]);
 
         holds[2]!.release();
         await settled();
-        expect(phone.commands).toEqual([GET, ON, restore('0')]);
+        expect(phone.commands).toEqual([GET, ON, GET, GET, restore('0')]);
     });
 
     it('releasing twice counts once', async () => {
@@ -482,19 +482,19 @@ describe('StayAwakeManager: one device, whatever address it is reached at', () =
             trackerReads(WIFI);
             const usb = manager.acquire(SERIAL);
             await settled();
-            expect(phone.commands).toEqual([GET, ON]);
+            expect(phone.commands).toEqual([GET, ON, GET]);
             expect(settings.set.mock.calls).toEqual([[stayAwakeKey(SERIAL), '0']]);
 
             const [first, last] = firstOut === 'wifi' ? [wifi, usb] : [usb, wifi];
             first.release();
             await settled();
             expect(phone.value).toBe('7');
-            expect(phone.commands).toEqual([GET, ON]);
+            expect(phone.commands).toEqual([GET, ON, GET]);
 
             last.release();
             await settled();
             expect(phone.value).toBe('0');
-            expect(phone.commands).toEqual([GET, ON, restore('0')]);
+            expect(phone.commands).toEqual([GET, ON, GET, restore('0')]);
             expect(saved()).toBeNull();
             expect(phone.overlapped).toBe(false);
         },
@@ -511,7 +511,7 @@ describe('StayAwakeManager: one device, whatever address it is reached at', () =
 
         for (const answer of answers) answer();
         await settled();
-        expect(phone.commands).toEqual([GET, ON]);
+        expect(phone.commands).toEqual([GET, ON, GET]);
         expect(settings.set.mock.calls).toEqual([[stayAwakeKey(SERIAL), '0']]);
 
         usb.release();
@@ -519,7 +519,7 @@ describe('StayAwakeManager: one device, whatever address it is reached at', () =
         expect(phone.value).toBe('7');
         wifi.release();
         await settled();
-        expect(phone.commands).toEqual([GET, ON, restore('0')]);
+        expect(phone.commands).toEqual([GET, ON, GET, restore('0')]);
         expect(phone.value).toBe('0');
         expect(saved()).toBeNull();
         expect(phone.overlapped).toBe(false);
@@ -828,6 +828,63 @@ describe('StayAwakeManager: putting it back only while it is ours', () => {
     });
 });
 
+describe('StayAwakeManager: every stream looks at the phone when it starts', () => {
+    it('the usual second stream costs one read and no write, and is not logged as turning it on', async () => {
+        const { phone, manager, settled, saved } = setup('0');
+        manager.acquire(SERIAL);
+        await settled();
+        phone.commands.length = 0;
+        h.infos.length = 0;
+
+        manager.acquire(SERIAL);
+        await settled();
+        expect(phone.commands).toEqual([GET]);
+        expect(phone.value).toBe('7');
+        expect(saved()).toBe('0');
+        expect(h.infos).toEqual([`${SERIAL}: stay awake is on already (stay_on_while_plugged_in was 0)`]);
+    });
+
+    it('the owner switches it off in between: a second stream turns it on, and their value comes back', async () => {
+        const { phone, manager, settled, saved } = setup('0');
+        const first = manager.acquire(SERIAL);
+        await settled();
+        phone.value = '3';
+
+        const second = manager.acquire(SERIAL);
+        await settled();
+        expect(phone.value).toBe('7');
+        expect(saved()).toBe('3');
+
+        first.release();
+        second.release();
+        await settled();
+        expect(phone.value).toBe('3');
+        expect(saved()).toBeNull();
+    });
+
+    it('a second stream whose read fails goes without, and the first still puts the value back', async () => {
+        const { phone, manager, settled, saved } = setup('0');
+        const first = manager.acquire(SERIAL);
+        await settled();
+        phone.before = () => {
+            throw new Error('device offline');
+        };
+        const second = manager.acquire(SERIAL);
+        await settled();
+        expect(h.warnings).toHaveLength(1);
+        expect(h.warnings[0]).toContain('not turned on');
+
+        phone.before = undefined;
+        first.release();
+        await settled();
+        expect(phone.value).toBe('0');
+        expect(saved()).toBeNull();
+        second.release();
+        await settled();
+        expect(phone.value).toBe('0');
+    });
+});
+
 describe('StayAwakeManager: another program does the same to the same phone', () => {
     /** Two servers, each with its own store, on one phone. */
     function twoServers(value: string, stores: [Record<string, unknown>?, Record<string, unknown>?] = []) {
@@ -890,6 +947,28 @@ describe('StayAwakeManager: another program does the same to the same phone', ()
             },
         );
     }
+
+    it.each(['0', '3', 'null'])(
+        'the other server has put %s back: a second stream here turns it on again, and that comes back at the end',
+        async (own) => {
+            const { phone, a, b } = twoServers(own);
+            await b.on();
+            await a.on();
+            await b.off();
+            expect(phone.value).toBe(own);
+
+            const second = a.manager.acquire(SERIAL);
+            await a.settled();
+            expect(phone.value).toBe('7');
+
+            await a.off();
+            expect(phone.value).toBe('7');
+            second.release();
+            await a.settled();
+            expect(phone.value).toBe(own);
+            expect([a.saved(), b.saved()]).toEqual([null, null]);
+        },
+    );
 
     it('both ending at the same moment leave the phone its own value', async () => {
         const { phone, a, b } = twoServers('0');
