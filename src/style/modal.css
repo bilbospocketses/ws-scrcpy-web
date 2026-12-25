@@ -271,8 +271,7 @@ dialog.modal .modal-controls input:not([type="checkbox"]) {
     padding: 4px 8px;
 }
 
-[data-theme="light"] dialog.modal .modal-controls select,
-[data-theme="light"] dialog.modal .modal-controls input:not([type="checkbox"]) {
+[data-theme="light"] dialog.modal .modal-controls select {
     background: #fff;
     border-color: rgba(0, 0, 0, 0.15);
     color: #333;
@@ -293,10 +292,18 @@ dialog.modal .modal-advanced select:disabled {
     background: rgba(255, 255, 255, 0.03);
 }
 
+/* The input half of the light rule for selects above. It outranks the focus and
+   disabled rules in between, and must stay before the light disabled rule below,
+   which has the same specificity. */
+[data-theme="light"] dialog.modal .modal-controls input:not([type="checkbox"]) {
+    background: #fff;
+    border-color: rgba(0, 0, 0, 0.15);
+    color: #333;
+}
+
+/* The select half of this rule is after the advanced section's light rule. */
 [data-theme="light"] dialog.modal .modal-controls input:disabled,
-[data-theme="light"] dialog.modal .modal-controls select:disabled,
-[data-theme="light"] dialog.modal .modal-advanced input:disabled,
-[data-theme="light"] dialog.modal .modal-advanced select:disabled {
+[data-theme="light"] dialog.modal .modal-advanced input:disabled {
     background: #eee;
 }
 
@@ -407,6 +414,11 @@ dialog.modal .modal-advanced input[type="checkbox"] {
     color: #333;
 }
 
+[data-theme="light"] dialog.modal .modal-controls select:disabled,
+[data-theme="light"] dialog.modal .modal-advanced select:disabled {
+    background: #eee;
+}
+
 /* ── Settings buttons ── */
 dialog.modal .modal-settings {
     display: flex;
@@ -427,13 +439,13 @@ dialog.modal .modal-settings button {
     white-space: nowrap;
 }
 
-dialog.modal .modal-settings button:hover:not(:disabled) {
-    background: var(--device-list-hover-color, hsl(218, 17%, 18%));
-}
-
 dialog.modal .modal-settings button:disabled {
     opacity: 0.4;
     cursor: not-allowed;
+}
+
+dialog.modal .modal-settings button:hover:not(:disabled) {
+    background: var(--device-list-hover-color, hsl(218, 17%, 18%));
 }
 
 /* Shared confirm-dialog button (ConfirmModal, AdminConfirmModal,
@@ -484,13 +496,13 @@ dialog.modal .connect-btn {
     white-space: nowrap;
 }
 
-dialog.modal .connect-btn:hover:not(:disabled) {
-    background: var(--device-list-hover-color, hsl(218, 17%, 18%));
-}
-
 dialog.modal .connect-btn:disabled {
     opacity: 0.4;
     cursor: not-allowed;
+}
+
+dialog.modal .connect-btn:hover:not(:disabled) {
+    background: var(--device-list-hover-color, hsl(218, 17%, 18%));
 }
 
 /* ── Shell modal overrides ── */
@@ -585,6 +597,7 @@ dialog.stream-dialog {
 }
 
 /* Bulma draws its own × for this class name and pins it to the corner. */
+/* biome-ignore lint/style/noDescendingSpecificity: the earlier hover rule sets the color only, this one no color -- disjoint properties */
 dialog.stream-dialog .modal-close {
     position: static;
     width: auto;

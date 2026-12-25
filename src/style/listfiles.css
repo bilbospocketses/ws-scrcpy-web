@@ -313,13 +313,13 @@
     font-size: 12px;
 }
 
-.list-files-footer-btn:hover:not(:disabled) {
-    background: rgba(var(--accent-rgb), 0.1);
-}
-
 .list-files-footer-btn:disabled {
     opacity: 0.3;
     cursor: not-allowed;
+}
+
+.list-files-footer-btn:hover:not(:disabled) {
+    background: rgba(var(--accent-rgb), 0.1);
 }
 
 .list-files-footer-btn.delete {

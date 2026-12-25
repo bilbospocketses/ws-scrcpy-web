@@ -66,13 +66,13 @@
     transition: background-color 0.15s;
 }
 
-.dep-btn:hover:not(:disabled) {
-    background-color: var(--device-list-hover-color);
-}
-
 .dep-btn:disabled {
     opacity: 0.45;
     cursor: not-allowed;
+}
+
+.dep-btn:hover:not(:disabled) {
+    background-color: var(--device-list-hover-color);
 }
 
 /* "Check for updates" — semantic match with the "turn on" / success

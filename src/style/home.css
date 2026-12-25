@@ -193,8 +193,7 @@
     padding: 6px 10px;
 }
 
-.discovery-name-input:focus,
-.discovery-manual-form input[type="text"]:focus {
+.discovery-name-input:focus {
     outline: none;
     border-color: var(--accent-color);
 }
@@ -376,6 +375,7 @@
     padding: 6px 10px;
 }
 
+.discovery-manual-form input[type="text"]:focus,
 .discovery-pairing-code input[type="text"]:focus {
     outline: none;
     border-color: var(--accent-color);
@@ -555,15 +555,15 @@
     white-space: nowrap;
 }
 
+.update-button-container .update-button-retry {
+    margin-left: 4px;
+    text-decoration: underline;
+}
+
 .update-button-container .update-button-action:disabled,
 .update-button-container .update-button-retry:disabled {
     opacity: 0.5;
     cursor: not-allowed;
-}
-
-.update-button-container .update-button-retry {
-    margin-left: 4px;
-    text-decoration: underline;
 }
 
 /* Spinner — pure CSS (no SVG). */

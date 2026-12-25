@@ -184,13 +184,13 @@ body.list #device_list_menu {
     text-align: center;
 }
 
-#devices .device-list .disconnect-btn:hover:not(:disabled) {
-    background: var(--danger-hover-bg);
-}
-
 #devices .device-list .disconnect-btn:disabled {
     opacity: 0.5;
     cursor: not-allowed;
+}
+
+#devices .device-list .disconnect-btn:hover:not(:disabled) {
+    background: var(--danger-hover-bg);
 }
 
 /* Sleep/wake button */
@@ -342,10 +342,6 @@ body.list #device_list_menu {
     color: var(--link-color-light);
 }
 
-#devices .device-list .device.not-active a:visited {
-    color: var(--link-color-visited-light);
-}
-
 /* Action buttons and links styled as buttons. Blue border moved here
    from .desc-block so the parent .desc-block can act as a grid cell
    (with gray cell borders) without an outer blue border around it. */
@@ -368,6 +364,12 @@ body.list #device_list_menu {
 #devices .device-list div.desc-block .action-button:hover,
 #devices .device-list div.desc-block a:hover {
     background-color: var(--device-list-hover-color);
+}
+
+/* Inactive device styling, visited links: down here because it outranks the
+   link rules above. */
+#devices .device-list .device.not-active a:visited {
+    color: var(--link-color-visited-light);
 }
 
 /* Tracker block — inherits grid layout so device cards flow correctly.
