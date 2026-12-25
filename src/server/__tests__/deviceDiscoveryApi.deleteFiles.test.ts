@@ -154,7 +154,23 @@ describe('a delete that the device does not confirm', () => {
         ['a folder it cannot enter', '/system/bin/sh: cd: /x/y: Permission denied', 'Permission denied'],
         ['a folder that is gone', '/system/bin/sh: cd: /x/y: No such file or directory', 'No such file or directory'],
         ['a file it cannot remove', 'rm: ./a.txt: Read-only file system', 'Read-only file system'],
-        ['a file inside that it cannot remove', 'rm: inner: Permission denied', 'rm: inner: Permission denied'],
+        // Android's `rm` names a file inside by its bare name, and the item itself as it was given: with `./`.
+        [
+            'a file inside that it cannot remove',
+            'rm: inner: Permission denied',
+            'rm: inner: Permission denied; the rest of it may be deleted',
+        ],
+        [
+            'a file inside that is called the same as its folder',
+            'rm: a.txt: Permission denied',
+            'rm: a.txt: Permission denied; the rest of it may be deleted',
+        ],
+        ['the folder itself, whatever is in it', 'rm: ./a.txt: Directory not empty', 'Directory not empty'],
+        [
+            'a file inside a folder, where rm goes on with the rest',
+            'rm: ./a.txt/locked: Permission denied',
+            'rm: ./a.txt/locked: Permission denied; the rest of it may be deleted',
+        ],
         ['a word that only looks like yes', 'rm: ./a.txt: deleted', 'deleted'],
         [
             'a protected folder whose name ends like a yes',

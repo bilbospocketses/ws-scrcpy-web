@@ -71,5 +71,6 @@ export function deleteFailure(path: string, answer: string): string | undefined 
         const at = answer.indexOf(before);
         if (at >= 0) return answer.slice(at + before.length).split('\n')[0]!;
     }
-    return lines[0]!;
+    // About something inside a folder: `rm` goes on with the rest after it.
+    return lines[0]!.startsWith('rm: ') ? `${lines[0]}; the rest of it may be deleted` : lines[0]!;
 }
