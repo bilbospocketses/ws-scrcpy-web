@@ -110,11 +110,21 @@ async function browserSupportsCodec(codec: string): Promise<boolean> {
     return (await probeDecodeSupport(codec)) ?? false;
 }
 
-/** A choice made for the user, by a caller or a saved setting, or h264 when this browser cannot decode it. */
+/** The codec a caller names, or h264 when this browser cannot decode it. */
 async function decodableOrH264(choice: CodecChoice): Promise<CodecChoice> {
     if (await browserSupportsCodec(choice.videoCodec)) return choice;
     console.warn(TAG, `Requested codec "${choice.videoCodec}" is not supported by this browser, falling back to h264`);
     return { videoCodec: 'h264' };
+}
+
+/**
+ * Whether what is saved for the device can be used here. It may have been saved
+ * in another browser; one that cannot decode it picks for itself.
+ */
+async function decodableSaved(saved: CodecChoice | undefined): Promise<CodecChoice | undefined> {
+    if (!saved || (await browserSupportsCodec(saved.videoCodec))) return saved;
+    console.warn(TAG, `Saved codec "${saved.videoCodec}" is not supported by this browser, picking another`);
+    return undefined;
 }
 
 async function detectBestCodecAndEncoder(
@@ -135,18 +145,19 @@ async function detectBestCodecAndEncoder(
         console.log(TAG, `Probe returned encoders: ${videoEncoders.join(', ')}`);
     } catch (err) {
         const message = (err as Error).message;
-        const saved = resolveSavedChoice(savedVideo, undefined);
+        const saved = await decodableSaved(resolveSavedChoice(savedVideo, undefined));
         if (saved) {
             console.warn(TAG, 'Device probe failed, using the saved codec without an encoder name:', message);
-            return decodableOrH264(saved);
+            return saved;
         }
         console.warn(TAG, 'Device probe failed, falling back to browser-only detection:', message);
         return chooseCodecWithoutProbe(browserSupportsCodec, (message) => console.log(TAG, message));
     }
 
-    // 2. What is saved for the device comes first, as far as the device still has it.
-    const saved = resolveSavedChoice(savedVideo, videoEncoders);
-    if (saved) return decodableOrH264(saved);
+    // 2. What is saved for the device comes first, as far as the device still
+    //    has it and this browser can decode it.
+    const saved = await decodableSaved(resolveSavedChoice(savedVideo, videoEncoders));
+    if (saved) return saved;
 
     // 3. Walk the preference order for a codec the device can encode and the
     //    browser can decode, and pick the best encoder for it.

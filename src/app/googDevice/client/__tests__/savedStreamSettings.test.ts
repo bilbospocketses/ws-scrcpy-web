@@ -108,6 +108,7 @@ const AVC = 'c2.android.avc.encoder';
 const HEVC = 'c2.android.hevc.encoder';
 const VP8 = 'c2.android.vp8.encoder';
 const HW_HEVC = 'OMX.Exynos.HEVC.Encoder';
+const AV1 = 'c2.android.av1.encoder';
 
 const PROBE: ProbeResult = {
     width: 1920,
@@ -402,6 +403,16 @@ describe('the encoder the dialog picks by itself', () => {
         choose('videoCodec', 'h264');
         choose('videoCodec', 'h265');
         expect(encoder()).toBe(HW_HEVC);
+    });
+
+    it('is not used over the software one 0.5.13 saved, until it is chosen in the list and saved', async () => {
+        rows[SERIAL] = { video: videoRow(undefined, HEVC) };
+        const dialog = await openDialog();
+        expect([videoCodec(), encoder()]).toEqual(['h265', HEVC]);
+        choose('encoderName', HW_HEVC);
+        settingsButton('save').click();
+        await closeDialog(dialog);
+        expect(await connectFromCard()).toMatchObject({ videoCodec: 'h265', encoderName: HW_HEVC });
     });
 
     it('is the hardware one when the saved encoder is gone from the device', async () => {
@@ -932,6 +943,23 @@ describe('the card connect button (DeviceTracker.openConnectModal)', () => {
         expect(await connectFromCard()).toMatchObject({ videoCodec: 'h265', encoderName: HW_HEVC });
     });
 
+    // The server streams without sound when it is asked for playback below Android 13.
+    it.each([
+        ['11', '30', 'output'],
+        ['12', '31', 'output'],
+        ['12L', '32', 'output'],
+        ['13', '33', 'playback'],
+    ])('asks a device on Android %s with playback saved for a source it has', async (_android, sdk, audioSource) => {
+        const audio = { enabled: true, source: 'playback', codec: 'aac' };
+        rows[SERIAL] = { audio };
+        expect(await connectFromCard(withSdk(sdk))).toMatchObject({
+            audioEnabled: true,
+            audioSource,
+            audioCodec: 'aac',
+        });
+        expect(rows[SERIAL]).toEqual({ audio });
+    });
+
     it('drops a saved codec the device has no encoder for, and picks one from the same probe', async () => {
         rows[SERIAL] = { video: videoRow('av1', 'c2.gone.av1.encoder') };
         expect(await connectFromCard()).toMatchObject({ videoCodec: 'h265', encoderName: HEVC });
@@ -950,10 +978,27 @@ describe('the card connect button (DeviceTracker.openConnectModal)', () => {
         expect(probeMock).toHaveBeenCalledOnce();
     });
 
-    it('falls back to h264 with no encoder name for a saved codec this browser cannot decode', async () => {
+    it('picks by itself, from the same probe, for a saved codec this browser cannot decode', async () => {
         undecodable.add('vp8');
         rows[SERIAL] = { video: videoRow('vp8', VP8) };
-        expect(await connectFromCard()).toMatchObject({ videoCodec: 'h264', encoderName: null });
+        expect(await connectFromCard()).toMatchObject({ videoCodec: 'h265', encoderName: HEVC });
+        expect(probeMock).toHaveBeenCalledOnce();
+    });
+
+    // A browser without H.264: the saved row may come from another one, since the server keeps it.
+    it.each([
+        ['vp8', 'an answered', VP8, { videoCodec: 'av1', encoderName: AV1 }],
+        ['h264', 'an answered', AVC, { videoCodec: 'av1', encoderName: AV1 }],
+        ['vp8', 'a failed', VP8, { videoCodec: 'av1', encoderName: null }],
+        ['h264', 'a failed', AVC, { videoCodec: 'av1', encoderName: null }],
+    ])('never streams h264 the browser cannot decode: saved %s, %s probe', async (codec, answer, name, expected) => {
+        for (const no of ['vp8', 'h264', 'h265']) undecodable.add(no);
+        if (answer === 'a failed') probeMock.mockRejectedValue(new Error('down'));
+        else probeMock.mockResolvedValue({ ...PROBE, videoEncoders: [AVC, HEVC, VP8, AV1] });
+        rows[SERIAL] = { video: videoRow(codec, name) };
+        expect(await connectFromCard()).toMatchObject(expected);
+        expect(probeMock).toHaveBeenCalledOnce();
+        expect(rows[SERIAL]).toEqual({ video: videoRow(codec, name) });
     });
 
     it('picks by itself, after one probe, when nothing is saved', async () => {

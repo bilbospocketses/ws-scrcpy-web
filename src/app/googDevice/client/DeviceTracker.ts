@@ -2,6 +2,7 @@ import '../../../style/devicelist.css';
 import { ACTION } from '../../../common/Action';
 import {
     audioCaptureSupported,
+    audioDupSupported,
     audioEnabledDefault,
     defaultAudioSourceForSdk,
     knownSdk,
@@ -482,7 +483,10 @@ export class DeviceTracker extends BaseDeviceTracker<GoogDeviceDescriptor, never
         const saved = AudioSettingsStore.load(device.udid);
         if (saved) {
             params.audioEnabled = saved.enabled;
-            params.audioSource = saved.source;
+            // `playback` can have been saved before the version was known. The
+            // server streams without sound when an older device is asked for it.
+            const hasSource = saved.source !== 'playback' || sdkInt === undefined || audioDupSupported(sdkInt);
+            params.audioSource = hasSource ? saved.source : defaultAudioSourceForSdk(sdkInt);
             params.audioCodec = saved.codec;
         } else {
             params.audioEnabled =
