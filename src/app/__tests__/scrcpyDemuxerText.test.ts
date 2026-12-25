@@ -86,6 +86,17 @@ describe('ScrcpyDemuxer text channel', () => {
         await expect(typed).rejects.toThrow('the device refused it');
     });
 
+    it('asks the server to cancel, and does not wait for it to say so', async () => {
+        const demuxer = new ScrcpyDemuxer('ws://localhost/stream');
+        const typed = demuxer.typeText('x');
+        demuxer.cancelText();
+        await expect(typed).rejects.toThrow('stopped');
+        expect(requests().at(-1)).toEqual({ cancel: true });
+        socket.readyState = FakeWebSocket.CLOSED;
+        expect(() => demuxer.cancelText()).not.toThrow();
+        expect(socket.sent).toHaveLength(2);
+    });
+
     it.each([
         ['the connection ends', () => socket.onclose?.({ code: 1006 } as CloseEvent)],
         ['it is closed from here', (demuxer: ScrcpyDemuxer) => demuxer.close()],

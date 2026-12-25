@@ -24,6 +24,10 @@ const h = vi.hoisted(() => ({
     },
     /** The device typing a piece: resolves with the milliseconds it took, once it is through. */
     device: async (_text: string): Promise<number> => 1000,
+    /** What the server says in its metadata about long texts; undefined for a server that says nothing. */
+    typesLongText: true as boolean | undefined,
+    /** A request to end what is being typed. */
+    CancelText: class {},
 }));
 
 // SVG imports need a bundler; the button title is what we query.
@@ -67,6 +71,9 @@ vi.mock('../../../ScrcpyDemuxer', () => {
                 h.device(text).then(resolve, reject);
             });
         }
+        cancelText(): void {
+            this.sent.push(new h.CancelText());
+        }
         private lose(): void {
             this.isLost = true;
             for (const reject of this.unanswered) reject(new Error('the connection was lost'));
@@ -80,7 +87,8 @@ vi.mock('../../../ScrcpyDemuxer', () => {
         /** What the server sends once the device takes control messages. */
         metadata(): void {
             this.isReady = true;
-            this.metadataCb?.({ deviceName: 'phone', videoCodec: 'h264', audioCodec: 'disabled' });
+            const { typesLongText } = h;
+            this.metadataCb?.({ deviceName: 'phone', videoCodec: 'h264', audioCodec: 'disabled', typesLongText });
         }
         /** What the browser's `ws.onclose` would deliver. */
         fireClose(code: number, reason = ''): void {
@@ -108,6 +116,7 @@ import type { ParamsStreamScrcpy } from '../../../../types/ParamsStreamScrcpy';
 import { settingsService } from '../../../client/SettingsService';
 import type { ControlMessage } from '../../../controlMessage/ControlMessage';
 import { KeyCodeControlMessage } from '../../../controlMessage/KeyCodeControlMessage';
+import { TextControlMessage } from '../../../controlMessage/TextControlMessage';
 import { UhidCreateMessage } from '../../../controlMessage/UhidCreateMessage';
 import { UhidDestroyMessage } from '../../../controlMessage/UhidDestroyMessage';
 import { UhidInputMessage } from '../../../controlMessage/UhidInputMessage';
@@ -125,6 +134,7 @@ beforeEach(() => {
     h.demuxers.length = 0;
     h.probe = async () => true;
     h.device = async () => 1000;
+    h.typesLongText = true;
     vi.spyOn(settingsService, 'hydrateDevice').mockResolvedValue();
     // As a browser does: opening moves focus into the dialog, closing gives it back.
     let previous: Element | null = null;
@@ -233,8 +243,12 @@ function focused(): Element {
     return document.activeElement ?? document.body;
 }
 
+/** Every text sent, a short one through scrcpy or a piece of a long one through the server. */
 function texts(sent: unknown[]): string[] {
-    return sent.flatMap((m) => (m instanceof h.TypedText ? [m.text] : []));
+    return sent.flatMap((m) => {
+        if (m instanceof TextControlMessage) return [m.getText()];
+        return m instanceof h.TypedText ? [m.text] : [];
+    });
 }
 
 /** The dialog closes once the device is through with all of the text. */
@@ -243,7 +257,7 @@ async function closed(): Promise<void> {
 }
 
 describe('GoogToolBox send-text button', () => {
-    it('opens a text box and sends its contents as one piece of text', async () => {
+    it('opens a text box and sends its contents as one inject-text message', async () => {
         const { holder, sent } = await build();
         const { textarea, send } = openDialog(holder);
         textarea.value = 'Hello from a paste box';
@@ -252,8 +266,54 @@ describe('GoogToolBox send-text button', () => {
 
         await closed();
         expect(sent).toHaveLength(1);
-        expect(sent[0]).toBeInstanceOf(h.TypedText);
-        expect(texts(sent)).toEqual(['Hello from a paste box']);
+        expect(sent[0]).toBeInstanceOf(TextControlMessage);
+        expect((sent[0] as TextControlMessage).getText()).toBe('Hello from a paste box');
+    });
+
+    describe('a 20-character password never goes to the server to type, where a process list or a log could show it', () => {
+        // Capitals and signs only, so that it is as many key events as 20 characters without accents can be.
+        const PASSWORD = 'QX!R#K$W%Z&N(H)M+T?B';
+        const typed = (sent: unknown[]) => sent.filter((m) => m instanceof h.TypedText);
+
+        it.each(['alone', 'to a server that types no long texts'])('%s', async (how) => {
+            if (how !== 'alone') h.typesLongText = undefined;
+            const { holder, sent } = await build();
+            const { textarea, send } = openDialog(holder);
+            type(textarea, PASSWORD);
+            send.click();
+            await closed();
+            expect(PASSWORD).toHaveLength(20);
+            expect(texts(sent)).toEqual([PASSWORD]);
+            expect(typed(sent)).toEqual([]);
+        });
+
+        it('right after a long text, and after another password', async () => {
+            const { holder, sent } = await build();
+            for (const text of ['a'.repeat(300), PASSWORD, PASSWORD]) {
+                const { textarea, send } = openDialog(holder);
+                type(textarea, text);
+                send.click();
+                await closed();
+            }
+            expect(texts(typed(sent)).join('')).toBe('a'.repeat(300));
+            expect(texts(sent).slice(-2)).toEqual([PASSWORD, PASSWORD]);
+        });
+
+        it('typed into the box of a long text that was stopped', async () => {
+            const { holder, sent } = await build();
+            const { dialog, textarea, send } = openDialog(holder);
+            h.device = () => new Promise(() => undefined);
+            type(textarea, 'a'.repeat(300));
+            send.click();
+            dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
+            await waitFor(() => expect(send.disabled).toBe(false));
+            const before = typed(sent).length;
+            type(textarea, PASSWORD);
+            send.click();
+            await closed();
+            expect(typed(sent)).toHaveLength(before);
+            expect(texts(sent).at(-1)).toBe(PASSWORD);
+        });
     });
 
     it('does not send empty text', async () => {
@@ -998,28 +1058,35 @@ describe('while the text is being typed', () => {
         ['escape', ({ dialog }) => pressEscape(dialog)],
         ['the × button', ({ dialog }) => [...dialog.querySelectorAll<HTMLElement>('.modal-close')].at(-1)!.click()],
     ];
-    it.each(stops)('%s stops it after the piece on its way, and leaves the rest to go on with', async (_name, stop) => {
+    it.each(stops)('%s stops it at once, tells the server, and names what is unsure', async (_name, stop) => {
         const dialog = await typing();
+        const soFar = texts(dialog.sent)[0]!;
         await dialog.next();
-        const { sent, status, textarea, send, next } = dialog;
+        const { sent, status, textarea, send } = dialog;
+        const onItsWay = texts(sent)[1]!;
         expect(texts(sent)).toHaveLength(2);
 
+        // The device never answers for the second piece.
         stop(dialog);
-        expect(status.textContent).toMatch(/^stopping… /);
-        expect(findDialog()).toBe(dialog.dialog);
-        const soFar = await next();
+        expect(sent.at(-1)).toBeInstanceOf(h.CancelText);
+        await waitFor(() => expect(status.textContent).toMatch(/^stopped/));
 
+        expect(findDialog()).toBe(dialog.dialog);
         expect(texts(sent), 'no third piece').toHaveLength(2);
-        expect(status.textContent).toBe(`stopped. ${count(soFar.length)} sent. the rest is in the box.`);
+        expect(status.textContent).toBe(
+            `stopped. ${count(soFar.length)} sent. the rest is in the box, ` +
+                `but its first ${onItsWay.length} may be on the device already.`,
+        );
         expect(textarea.value).toBe(LONG.slice(soFar.length));
         expect(textarea.readOnly).toBe(false);
         expect(send.disabled).toBe(false);
         expect(dialog.button('cancel'), 'the button closes the dialog again').toBeTruthy();
 
         h.device = async () => 1000;
+        sent.length = 0;
         send.click();
         await closed();
-        expect(texts(sent).join(''), 'each character once').toBe(LONG);
+        expect(texts(sent).join(''), 'what is in the box').toBe(LONG.slice(soFar.length));
     });
 
     it('closes on a second escape, also one the page is not asked about, and can be opened again', async () => {
@@ -1030,6 +1097,7 @@ describe('while the text is being typed', () => {
         dialog.dispatchEvent(new Event('close'));
         await next();
         expect(texts(sent)).toHaveLength(1);
+        expect(sent.filter((m: unknown) => m instanceof h.CancelText)).toHaveLength(1);
         const again = openDialog(holder);
         expect(again.dialog).not.toBe(dialog);
         expect(again.textarea.value).toBe('');
@@ -1054,9 +1122,11 @@ describe('while the text is being typed', () => {
     });
 
     it('ends when the stream is stopped', async () => {
-        const { stop, sent, next } = await typing();
+        const { stop, socket, sent, next } = await typing();
         stop();
         expect(findDialog()).toBeNull();
+        expect(sent.at(-1)).toBeInstanceOf(h.CancelText);
+        expect(socket.sentBeforeClose, 'before the socket was closed').toBe(sent.length);
         await next();
         expect(texts(sent)).toHaveLength(1);
     });
@@ -1107,18 +1177,18 @@ describe('while the text is being typed', () => {
     it('stops and gives the reason when the device refuses the text', async () => {
         const { holder } = await build();
         h.device = async () => {
-            throw new Error('the device did not take it (Error: no)');
+            throw new Error('the device did not take it (exit code 1)');
         };
         const { dialog, textarea, send } = openDialog(holder);
-        type(textarea, 'hello');
+        type(textarea, LONG);
         send.click();
         const status = dialog.querySelector<HTMLElement>('.send-text-status')!;
         await waitFor(() => expect(status.textContent).toMatch(/^stopped/));
         expect(status.textContent).toBe(
-            'stopped: the device did not take it (Error: no). 0 of 5 characters sent. the rest is in the box, ' +
-                'but its first 5 may be on the device already.',
+            `stopped: the device did not take it (exit code 1). ${count(0)} sent. the rest is in the box, ` +
+                'but its first 25 may be on the device already.',
         );
-        expect(textarea.value).toBe('hello');
+        expect(textarea.value).toBe(LONG);
     });
 
     it.each(['captured keyboard', 'UHID keyboard'])(
@@ -1141,6 +1211,28 @@ describe('while the text is being typed', () => {
 });
 
 describe('a text the dialog does not take', () => {
+    it.each([undefined, false])('is a long one, when the server does not say that it types them: %s', async (says) => {
+        h.typesLongText = says;
+        const { holder, sent } = await build();
+        const { dialog, textarea, send } = openDialog(holder);
+        const long = 'a'.repeat(101);
+        type(textarea, long);
+        send.click();
+        const status = dialog.querySelector<HTMLElement>('.send-text-status')!;
+        await waitFor(() => expect(status.textContent).toMatch(/^stopped/));
+        expect(status.textContent).toBe(
+            'stopped: only short texts can be typed over this connection, up to about 50 characters. ' +
+                '0 of 101 characters sent. the rest is in the box.',
+        );
+        expect(textarea.value).toBe(long);
+        expect(sent).toEqual([]);
+
+        type(textarea, 'a'.repeat(100));
+        send.click();
+        await closed();
+        expect(texts(sent)).toEqual(['a'.repeat(100)]);
+    });
+
     it('is one longer than the limit, and it says so', async () => {
         const { holder, sent } = await build();
         const { dialog, textarea, send } = openDialog(holder);

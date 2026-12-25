@@ -17,6 +17,8 @@ export interface SessionMetadata {
     screenHeight: number;
     audioCodec: string;
     videoEncoder?: string;
+    /** The server types long texts on this device (`typeText`). A server that does not know how says nothing. */
+    typesLongText?: boolean;
 }
 
 export type VideoFrameCallback = (data: Uint8Array, pts: bigint, isConfig: boolean, isKeyframe: boolean) => void;
@@ -67,7 +69,7 @@ export class ScrcpyDemuxer {
         this.ws.onmessage = this.onMessage;
         this.ws.onopen = () => this.flushPending();
         this.ws.onclose = (ev) => {
-            this.rejectPendingText();
+            this.rejectPendingText(CONNECTION_LOST);
             this.disconnectCallback?.(ev);
         };
         this.ws.onerror = () => {};
@@ -121,22 +123,32 @@ export class ScrcpyDemuxer {
             }
             const id = this.nextTextId++;
             this.pendingText.set(id, { resolve, reject });
-            const payload = new TextEncoder().encode(JSON.stringify({ id, text }));
-            const msg = new Uint8Array(1 + payload.length);
-            msg[0] = ChannelId.TEXT;
-            msg.set(payload, 1);
-            this.ws.send(msg);
+            this.sendText({ id, text });
         });
     }
 
-    private rejectPendingText(): void {
-        for (const { reject } of this.pendingText.values()) reject(new Error(CONNECTION_LOST));
+    /** Have the server end what it is typing for this stream. The promises of `typeText` reject at once. */
+    cancelText(): void {
+        this.rejectPendingText('stopped');
+        if (this.ws.readyState === WebSocket.OPEN) this.sendText({ cancel: true });
+    }
+
+    private sendText(message: { id: number; text: string } | { cancel: true }): void {
+        const payload = new TextEncoder().encode(JSON.stringify(message));
+        const msg = new Uint8Array(1 + payload.length);
+        msg[0] = ChannelId.TEXT;
+        msg.set(payload, 1);
+        this.ws.send(msg);
+    }
+
+    private rejectPendingText(reason: string): void {
+        for (const { reject } of this.pendingText.values()) reject(new Error(reason));
         this.pendingText.clear();
     }
 
     close(): void {
         // No answer is read once this side has closed; the close event may take its time.
-        this.rejectPendingText();
+        this.rejectPendingText(CONNECTION_LOST);
         if (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) {
             this.ws.close();
         }

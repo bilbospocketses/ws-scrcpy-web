@@ -11,7 +11,7 @@ import { chooseAudioCodec, parseAudioEncodersFromDumpsys } from './audioCodecFal
 import { Config } from './Config';
 import { ensureScrcpyServerPushed } from './ensureScrcpyServerPushed';
 import { FrameReader } from './FrameReader';
-import { DeviceTyper } from './goog-device/DeviceTyper';
+import { DeviceTyper, HOLD_MS, TYPES_LONG_TEXT } from './goog-device/DeviceTyper';
 import { ControlCenter } from './goog-device/services/ControlCenter';
 import { Logger } from './Logger';
 import { liveStreams, SHUTDOWN_CLOSE_CODE, SHUTDOWN_CLOSE_REASON } from './liveStreams';
@@ -61,6 +61,8 @@ interface SessionMetadata {
     screenHeight: number;
     audioCodec: string;
     videoEncoder?: string;
+    /** The server answers on the TEXT channel for this device. A page sends long texts only when it is told so. */
+    typesLongText?: boolean;
 }
 
 export class ScrcpyConnection extends Mw {
@@ -79,6 +81,8 @@ export class ScrcpyConnection extends Mw {
     private sdkInt = 0;
     /** Types the text the browser sends on the TEXT channel. */
     private readonly typer: DeviceTyper;
+    /** A short text that waits for the device to be free, and the control messages after it. */
+    private heldControl?: Buffer[] | undefined;
     /** #703 frame-path instrumentation. Pure counter; this class owns the timer. */
     private readonly diagnostics = new StreamDiagnostics();
     private stallTimer?: NodeJS.Timeout | undefined;
@@ -116,7 +120,7 @@ export class ScrcpyConnection extends Mw {
         private readonly queryParams: URLSearchParams,
     ) {
         super(ws);
-        this.typer = new DeviceTyper(serial, (command) => this.adbClient.shellSpawn(serial, command));
+        this.typer = new DeviceTyper(serial, (command, stdin) => this.adbClient.shellSpawn(serial, command, stdin));
         // Release is keyed on the websocket's 'close', and ws can leave a socket
         // CLOSING with no time limit (a peer FIN without a close frame while our
         // send buffer cannot drain). This session then held its device for ~4
@@ -260,6 +264,8 @@ export class ScrcpyConnection extends Mw {
         // #703: the codec and the chosen encoder were never logged, so "the
         // device negotiated something we cannot decode" could not be checked.
         log.info(this.diagnostics.noteMetadata(metadata));
+
+        metadata.typesLongText = TYPES_LONG_TEXT && this.sdkInt > 0;
 
         // 4. Send metadata to browser
         this.sendChannel(ChannelId.METADATA, Buffer.from(JSON.stringify(metadata)));
@@ -696,6 +702,8 @@ export class ScrcpyConnection extends Mw {
      * it carries no payload.
      */
     private static readonly CONTROL_MSG_RESET_VIDEO = 17;
+    /** scrcpy's `SC_CONTROL_MSG_TYPE_INJECT_TEXT`, the browser's `ControlMessage.TYPE_TEXT`. */
+    private static readonly CONTROL_MSG_INJECT_TEXT = 1;
 
     /** How many times to ask for a keyframe before accepting the device will not send one. */
     private static readonly KEYFRAME_REQUEST_ATTEMPTS = 3;
@@ -828,7 +836,7 @@ export class ScrcpyConnection extends Mw {
             const channel = data[0];
             const payload = data.subarray(1);
             if (channel === ChannelId.CONTROL && this.controlSocket && !this.controlSocket.destroyed) {
-                this.controlSocket.write(payload);
+                this.forwardControl(payload);
             } else if (channel === ChannelId.TEXT) {
                 void this.typeText(payload);
             }
@@ -836,16 +844,47 @@ export class ScrcpyConnection extends Mw {
     }
 
     /**
+     * Pass a control message on. A short text waits while a piece of a long one
+     * is being typed, by whichever viewer, so that it does not land between an
+     * accent and its letter, or in the rest of a piece that was cut off. What this
+     * viewer does after it waits too: enter must not overtake a password. Not for
+     * longer than ten seconds, though: another viewer's piece may never end.
+     */
+    private forwardControl(payload: Buffer): void {
+        if (this.heldControl) {
+            this.heldControl.push(payload);
+            return;
+        }
+        if (payload[0] !== ScrcpyConnection.CONTROL_MSG_INJECT_TEXT || !this.typer.isBusy()) {
+            this.controlSocket?.write(payload);
+            return;
+        }
+        this.heldControl = [payload];
+        const letGo = (): void => {
+            const held = this.heldControl ?? [];
+            this.heldControl = undefined;
+            if (this.released || this.controlSocket?.destroyed) return;
+            for (const message of held) this.controlSocket?.write(message);
+        };
+        this.typer.whenIdle(letGo);
+        setTimeout(letGo, HOLD_MS).unref();
+    }
+
+    /**
      * Type a piece of text, and answer once the device is through with it. It
      * keeps to the rule for control messages: nothing before the control socket
-     * is up, or after it is gone. The text itself is never logged; it may be a
-     * password.
+     * is up, or after it is gone. `{cancel: true}` ends what this viewer has
+     * typed for it. The server never logs the text; it may be a password.
      */
     private async typeText(payload: Buffer): Promise<void> {
-        let request: { id?: unknown; text?: unknown } | null;
+        let request: { id?: unknown; text?: unknown; cancel?: unknown } | null;
         try {
             request = JSON.parse(payload.toString('utf8'));
         } catch {
+            return;
+        }
+        if (request?.cancel === true) {
+            this.typer.cancel();
             return;
         }
         const id = request?.id;

@@ -303,11 +303,15 @@ export class AdbClient {
      * Device exists, which means `adbClient.devices()` already ran and
      * coordinated the daemon. If we ever add a code path that hits shellSpawn
      * pre-enumeration, this comment is the trip-wire to revisit the API.
+     *
+     * What must not show in this machine's process list goes to the command's
+     * standard input, with `stdin` set to `pipe`; the caller then handles that
+     * stream's errors, which otherwise end the server.
      */
-    shellSpawn(serial: string, command: string): ChildProcess {
+    shellSpawn(serial: string, command: string, stdin: 'ignore' | 'pipe' = 'ignore'): ChildProcess {
         assertSerial(serial);
         return spawn(this.adbPath, ['-s', serial, 'shell', command], {
-            stdio: ['ignore', 'pipe', 'pipe'],
+            stdio: [stdin, 'pipe', 'pipe'],
             cwd: this.cwd,
         });
     }

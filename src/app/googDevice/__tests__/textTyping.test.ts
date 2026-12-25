@@ -1,6 +1,6 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { keyEvents } from '../injectText';
-import { STALE_AFTER_MS, typeText } from '../textTyping';
+import { isShortText, SHORT_TEXT_KEY_EVENTS, ShortTexts, STALE_AFTER_MS, typeText } from '../textTyping';
 
 /** Android drops a key event whose turn comes this long after it was made (`STALE_EVENT_TIMEOUT`). */
 const DROPPED_AFTER_MS = 10_000;
@@ -139,31 +139,40 @@ describe('typeText', () => {
         expect(sent.join('')).toBe('a'.repeat(100));
     });
 
-    it('sends nothing more after a stop, and counts the piece that was on its way', async () => {
+    it('stops at once, although the device never answers, and names the piece on its way', async () => {
         const abort = new AbortController();
+        const cancel = vi.fn();
         const sent: string[] = [];
-        const result = await typeText(LONG, {
+        const run = typeText(LONG, {
             signal: abort.signal,
-            send: async (piece) => {
+            cancel,
+            send: (piece) => {
                 sent.push(piece);
-                if (sent.length === 2) abort.abort();
-                return 1000;
+                return sent.length === 1 ? Promise.resolve(1000) : new Promise(() => undefined);
             },
         });
+        await turn();
         expect(sent).toHaveLength(2);
-        expect(result).toEqual({ end: 'stopped', sent: sent.join('').length });
+        expect(cancel).not.toHaveBeenCalled();
+
+        abort.abort();
+
+        expect(cancel, 'before anything else can close the connection').toHaveBeenCalledTimes(1);
+        expect(await run).toEqual({
+            end: 'stopped',
+            sent: sent[0]!.length,
+            unsure: sent[1]!.length,
+        });
+        expect(sent).toHaveLength(2);
     });
 
-    it('is done, not stopped, when the stop comes during the last piece', async () => {
-        const abort = new AbortController();
-        const send = async () => {
-            abort.abort();
-            return 10;
-        };
-        expect(await typeText('hi', { signal: abort.signal, send })).toEqual({
-            end: 'done',
-            sent: 2,
-        });
+    it('sends nothing at all when it was stopped before', async () => {
+        const send = vi.fn();
+        const cancel = vi.fn();
+        const signal = AbortSignal.abort();
+        expect(await typeText('hi', { signal, send, cancel })).toEqual({ end: 'stopped', sent: 0, unsure: 0 });
+        expect(send).not.toHaveBeenCalled();
+        expect(cancel).not.toHaveBeenCalled();
     });
 
     it('does not count a piece whose answer never came, and names it', async () => {
@@ -180,6 +189,95 @@ describe('typeText', () => {
             sent: sent[0]!.length,
             unsure: sent[1]!.length,
             reason: 'the connection was lost',
+        });
+    });
+});
+
+describe('a short text', () => {
+    it('is one of at most 200 key events, however many characters that is', () => {
+        expect(SHORT_TEXT_KEY_EVENTS).toBe(200);
+        expect(isShortText('a'.repeat(100))).toBe(true);
+        expect(isShortText('a'.repeat(101))).toBe(false);
+        // Shift goes down and up for each of these.
+        expect(isShortText('A'.repeat(50))).toBe(true);
+        expect(isShortText('A'.repeat(51))).toBe(false);
+        expect(isShortText('é'.repeat(25))).toBe(true);
+        expect(isShortText('é'.repeat(26))).toBe(false);
+    });
+
+    describe('sent through scrcpy, which does not wait', () => {
+        let clock = 0;
+        const pass = async (ms: number) => {
+            clock += ms;
+            await vi.advanceTimersByTimeAsync(ms);
+        };
+        beforeEach(() => {
+            vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        });
+        afterEach(() => {
+            vi.useRealTimers();
+        });
+
+        function texts() {
+            const injected: string[] = [];
+            return {
+                injected,
+                short: new ShortTexts(
+                    (text) => injected.push(text),
+                    () => clock,
+                ),
+            };
+        }
+
+        it('goes out at once, and so does another right after it', async () => {
+            const { injected, short } = texts();
+            expect(await short.send('first', {})).toEqual({ end: 'done', sent: 5 });
+            expect(await short.send('second', {})).toEqual({ end: 'done', sent: 6 });
+            expect(injected).toEqual(['first', 'second']);
+        });
+
+        it('waits when the ones before it may still fill the queue of the device', async () => {
+            const { injected, short } = texts();
+            const one = 'A'.repeat(40);
+            await short.send(one, {});
+            await pass(4000);
+            let result: unknown;
+            void short.send(one, {}).then((value) => {
+                result = value;
+            });
+            await pass(5999);
+            expect(injected).toHaveLength(1);
+            // Ten seconds after the first, Android has handled it or dropped it.
+            await pass(1);
+            expect(injected).toEqual([one, one]);
+            expect(result).toEqual({ end: 'done', sent: 40 });
+        });
+
+        it('can be stopped while it waits, and then nothing of it is on the device', async () => {
+            const { injected, short } = texts();
+            await short.send('A'.repeat(50), {});
+            const abort = new AbortController();
+            const waiting = short.send('secret', { signal: abort.signal });
+            await pass(100);
+            abort.abort();
+            expect(await waiting).toEqual({ end: 'stopped', sent: 0, unsure: 0 });
+            await pass(20_000);
+            expect(injected).toHaveLength(1);
+        });
+
+        it('fails with the reason when there is no connection to send it on', async () => {
+            const short = new ShortTexts(
+                () => {
+                    throw new Error('the connection was lost');
+                },
+                () => clock,
+            );
+            expect(await short.send('secret', {})).toEqual({
+                end: 'failed',
+                sent: 0,
+                unsure: 0,
+                reason: 'the connection was lost',
+            });
         });
     });
 });

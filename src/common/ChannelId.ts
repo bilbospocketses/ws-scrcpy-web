@@ -15,9 +15,11 @@ export enum ChannelId {
      */
     SESSION = 5,
     /**
-     * Text to type on the device, a JSON message each way: `{id, text}` from the
-     * browser, `{id, elapsedMs}` or `{id, error}` back once the device is through
-     * with it. Not a control message, because scrcpy cannot say when it is.
+     * Long text to type on the device, a piece at a time, in JSON: `{id, text}`
+     * from the browser, `{id, elapsedMs}` or `{id, error}` back once the device is
+     * through with it, and `{cancel: true}` from the browser to end it. Not a
+     * control message, because scrcpy cannot say when it is. The metadata says
+     * whether the server answers here (`typesLongText`).
      */
     TEXT = 6,
 }

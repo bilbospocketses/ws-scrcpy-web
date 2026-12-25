@@ -11,6 +11,7 @@ import { settingsService } from '../../client/SettingsService';
 import { CommandControlMessage } from '../../controlMessage/CommandControlMessage';
 import { ControlMessage } from '../../controlMessage/ControlMessage';
 import type { KeyCodeControlMessage } from '../../controlMessage/KeyCodeControlMessage';
+import { TextControlMessage } from '../../controlMessage/TextControlMessage';
 import type { DisplayInfo } from '../../DisplayInfo';
 import {
     FeaturedInteractionHandler,
@@ -25,8 +26,16 @@ import Util from '../../Util';
 import { html } from '../../ui/HtmlTag';
 import VideoSettings from '../../VideoSettings';
 import DeviceMessage from '../DeviceMessage';
+import { keyEvents } from '../injectText';
 import { type KeyEventListener, KeyInputHandler } from '../KeyInputHandler';
-import { typeText } from '../textTyping';
+import {
+    isShortText,
+    SHORT_TEXT_KEY_EVENTS,
+    ShortTexts,
+    type TypeTextOptions,
+    type TypeTextResult,
+    typeText,
+} from '../textTyping';
 import { GoogToolBox } from '../toolbox/GoogToolBox';
 import { UhidKeyboardHandler } from '../UhidKeyboardHandler';
 import { UhidManager } from '../UhidManager';
@@ -173,6 +182,12 @@ export class StreamClientScrcpy
      * sends after that, seconds after the WebSocket opened.
      */
     private takesControl = false;
+    /** Whether the server on the connection of the moment types long texts. */
+    private typesLongText = false;
+    private readonly shortTexts = new ShortTexts((text) => {
+        if (!this.takesControl) throw new Error('the connection was lost');
+        this.sendMessage(new TextControlMessage(text));
+    });
 
     /** Public hook — fires after session metadata is parsed. Used by the public startStream API. */
     public onMetadataReceived?: ((info: { codec: string; encoder: string; resolution: string }) => void) | undefined;
@@ -338,6 +353,7 @@ export class StreamClientScrcpy
     };
 
     public onMetadata = (meta: SessionMetadata): void => {
+        this.typesLongText = meta.typesLongText === true;
         if (!this.isStopping) this.setTakesControl(true);
         this.deviceName = meta.deviceName;
         console.log(
@@ -621,16 +637,31 @@ export class StreamClientScrcpy
         const heldKeys = [...KeyInputHandler.releaseAll(), ...UhidKeyboardHandler.releaseAll()];
         this.sendTextModal = new SendTextModal({
             heldKeys,
-            onSend: (text, options) => typeText(text, { ...options, send: (piece) => this.typePiece(piece) }),
+            onSend: (text, options) => this.sendText(text, options),
             onClose: () => {
                 this.sendTextModal = undefined;
             },
         });
     }
 
-    /** Always on the connection of the moment, so that text can go on after a refresh. */
-    private typePiece(piece: string): Promise<number> {
-        return this.demuxer?.typeText(piece) ?? Promise.reject(new Error('not connected'));
+    /**
+     * Type `text` on the device: a short one through scrcpy, a long one piece by
+     * piece through the server. Always on the connection of the moment, so that a
+     * text can go on after a refresh.
+     */
+    private async sendText(text: string, options: Omit<TypeTextOptions, 'send'>): Promise<TypeTextResult> {
+        if (isShortText(text)) return this.shortTexts.send(text, options);
+        if (!this.typesLongText) {
+            // Never the short way instead: that is how a long text loses characters.
+            const characters = SHORT_TEXT_KEY_EVENTS / keyEvents('A');
+            const reason = `only short texts can be typed over this connection, up to about ${characters} characters`;
+            return { end: 'failed', sent: 0, unsure: 0, reason };
+        }
+        return typeText(text, {
+            ...options,
+            send: (piece) => this.demuxer?.typeText(piece) ?? Promise.reject(new Error('not connected')),
+            cancel: () => this.demuxer?.cancelText(),
+        });
     }
 
     /**

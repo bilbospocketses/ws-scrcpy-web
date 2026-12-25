@@ -4,7 +4,7 @@ import type { TypeTextOptions, TypeTextResult } from '../textTyping';
 
 export interface SendTextModalOptions {
     /** Types a text that is not empty and has a key for every character. Never called again before it has ended. */
-    onSend: (text: string, options: Omit<TypeTextOptions, 'send'>) => Promise<TypeTextResult>;
+    onSend: (text: string, options: Omit<TypeTextOptions, 'send' | 'cancel'>) => Promise<TypeTextResult>;
     onClose?: (() => void) | undefined;
     /**
      * Keys already down when the dialog opens, by `KeyboardEvent.code`. The
@@ -22,8 +22,8 @@ const MAX_NAMED_CHARACTERS = 20;
  * It is typed with the key events for each character, so this reaches whatever
  * text field has focus on the phone, and neither clipboard is touched. A long
  * text takes a while: the dialog stays up, counts what has been sent and can
- * stop it. It says "sent" and not more, because the device tells when the app
- * has handled the keys, but not what the app made of them.
+ * stop it. It says "sent" and not more: the device says when it is through with
+ * the keys, but not whether a window was there to take them.
  *
  * `StreamClientScrcpy` opens and owns this dialog, and closes it with the stream.
  */
@@ -83,7 +83,8 @@ export class SendTextModal extends Modal {
         hint.className = 'send-text-hint';
         hint.textContent =
             'paste or type text. each character is sent to the device as a key press; new lines and tabs are sent as enter and tab. ' +
-            'a long text takes a while. leave the device alone until it is sent: a tap or a key lands in the middle of it.';
+            'a long text takes a while. leave the device alone until it is sent: a tap or a key lands in the middle of it, ' +
+            'and if the window there closes, the rest is lost.';
         container.appendChild(hint);
 
         const textarea = document.createElement('textarea');
@@ -152,15 +153,10 @@ export class SendTextModal extends Modal {
         swallowUntilReleased(this.heldKeys);
     }
 
-    /** While text is being typed, stop and stay, to tell how far it got. Asked again before that is known, close. */
+    /** While text is being typed, stop and stay, to tell how far it got; asked again, close. */
     private stopOrClose(): void {
-        if (!this.typing || this.typing.signal.aborted) {
-            this.close(false);
-            return;
-        }
-        this.typing.abort();
-        this.cancelButton.textContent = 'close';
-        this.setStatus((this.status.textContent ?? '').replace('typing…', 'stopping…'));
+        if (!this.typing || this.typing.signal.aborted) this.close(false);
+        else this.typing.abort();
     }
 
     private onKeyDown(event: KeyboardEvent): void {
@@ -233,8 +229,6 @@ export class SendTextModal extends Modal {
      */
     public setTakesControl(takesControl: boolean): void {
         this.takesControl = takesControl;
-        // The connection it is typed over is gone, and with it the picture of what it does.
-        if (!takesControl) this.typing?.abort();
         this.updateSendButton();
         this.waiting.hidden = takesControl;
         this.waiting.textContent = takesControl ? '' : 'not connected. copy your text if you want to keep it.';
@@ -255,8 +249,7 @@ export class SendTextModal extends Modal {
         const typing = new AbortController();
         this.typing = typing;
         const progress = (sent: number): string => `${count(sent)} of ${count(text.length)} characters sent`;
-        const showProgress = (sent: number): void =>
-            this.setStatus(`${typing.signal.aborted ? 'stopping…' : 'typing…'} ${progress(sent)}`);
+        const showProgress = (sent: number): void => this.setStatus(`typing… ${progress(sent)}`);
         this.textarea.readOnly = true;
         this.cancelButton.textContent = 'stop';
         this.updateSendButton();
@@ -294,7 +287,8 @@ function howItEnded(result: TypeTextResult): string {
 
 function aboutTheRest(result: TypeTextResult, text: string): string {
     if (result.sent === text.length) return '';
-    if (result.end !== 'failed') return ' the rest is in the box.';
+    const isUnsure = (result.end === 'failed' || result.end === 'stopped') && result.unsure > 0;
+    if (!isUnsure) return ' the rest is in the box.';
     return ` the rest is in the box, but its first ${count(result.unsure)} may be on the device already.`;
 }
 

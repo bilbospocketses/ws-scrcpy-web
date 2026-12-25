@@ -1,14 +1,25 @@
 import { keyEvents, nextPiece } from './injectText';
 
 /**
- * Typing a long text without losing characters.
+ * Typing a text without losing characters.
  *
  * Android gives the focused app one key event at a time and drops every one
  * whose turn comes more than ten seconds after it was made, without telling
  * anyone. So nothing may pile up in the device's queue: the text goes out in
  * pieces, and the next one only when the device is through with the last. The
  * size follows the speed of the field, which only the device knows.
+ *
+ * A short text cannot pile up, so it goes as one message to scrcpy, which does
+ * not wait. Nearly every password is short, and that way it is never part of a
+ * command the server runs, or written to the log of an old Android.
  */
+
+/**
+ * The most key events a text sent through scrcpy may take: 100 small letters, 50
+ * capitals or signs. The one place to change it. About 2.3 seconds in the slowest
+ * field measured, and lost only in one that takes less than 20 a second.
+ */
+export const SHORT_TEXT_KEY_EVENTS = 200;
 
 /**
  * A piece the device was through with in less than this has lost nothing to
@@ -16,6 +27,17 @@ import { keyEvents, nextPiece } from './injectText';
  * limit (`STALE_EVENT_TIMEOUT` in `InputDispatcher.cpp`, the same from Android 5 to 16).
  */
 export const STALE_AFTER_MS = 10_000;
+
+function countKeyEvents(text: string): number {
+    let events = 0;
+    for (const character of text) events += keyEvents(character);
+    return events;
+}
+
+/** Whether `text` goes through scrcpy, at once and without an answer. */
+export function isShortText(text: string): boolean {
+    return countKeyEvents(text) <= SHORT_TEXT_KEY_EVENTS;
+}
 
 /** What one piece should take. Far below the limit above, so that a field may get three times slower at once. */
 const TARGET_MS = 3000;
@@ -31,27 +53,49 @@ export interface TypeTextOptions {
     send: (piece: string) => Promise<number>;
     /** Called with the number of characters sent so far, after each piece. */
     onProgress?: ((sent: number) => void) | undefined;
-    /** Ends it after the piece that is on its way. */
+    /** Ends it at once; the piece that is on its way may still arrive, in part or whole. */
     signal?: AbortSignal | undefined;
+    /** Called when it is ended that way, to have the device stop too. */
+    cancel?: (() => void) | undefined;
 }
 
 /** How it ended, after `sent` characters. */
 export type TypeTextResult =
-    | { end: 'done' | 'stopped'; sent: number }
+    | { end: 'done'; sent: number }
+    /** The user stopped it; `unsure` characters after `sent` were on their way. */
+    | { end: 'stopped'; sent: number; unsure: number }
     /** The last piece took so long that some of its `unsure` characters may have been dropped. */
     | { end: 'slow'; sent: number; unsure: number }
     /** The piece after `sent`, of `unsure` characters, was not confirmed; it may have been typed all the same. */
     | { end: 'failed'; sent: number; unsure: number; reason: string };
 
-export async function typeText(text: string, { send, onProgress, signal }: TypeTextOptions): Promise<TypeTextResult> {
+/** Resolves when `signal` aborts, after `act`, which runs in the same turn. */
+function whenAborted(signal: AbortSignal | undefined, act?: () => void): Promise<'aborted'> {
+    return new Promise((resolve) => {
+        const onAbort = (): void => {
+            act?.();
+            resolve('aborted');
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+    });
+}
+
+export async function typeText(
+    text: string,
+    { send, onProgress, signal, cancel }: TypeTextOptions,
+): Promise<TypeTextResult> {
+    if (signal?.aborted) return { end: 'stopped', sent: 0, unsure: 0 };
+    // An answer may never come, so a stop does not wait for one.
+    const aborted = whenAborted(signal, cancel);
     let sent = 0;
     let budget = FIRST_KEY_EVENTS;
     while (sent < text.length) {
-        if (signal?.aborted) return { end: 'stopped', sent };
         const piece = nextPiece(text.slice(sent), budget);
         let elapsedMs: number;
         try {
-            elapsedMs = await send(piece);
+            const answer = await Promise.race([aborted, send(piece)]);
+            if (answer === 'aborted') return { end: 'stopped', sent, unsure: piece.length };
+            elapsedMs = answer;
         } catch (error) {
             const reason = error instanceof Error ? error.message : String(error);
             return { end: 'failed', sent, unsure: piece.length, reason };
@@ -59,8 +103,55 @@ export async function typeText(text: string, { send, onProgress, signal }: TypeT
         sent += piece.length;
         if (elapsedMs >= STALE_AFTER_MS) return { end: 'slow', sent, unsure: piece.length };
         onProgress?.(sent);
-        const events = [...piece].reduce((sum, character) => sum + keyEvents(character), 0);
-        budget = events * Math.min(MAX_GROWTH, TARGET_MS / Math.max(1, elapsedMs));
+        budget = countKeyEvents(piece) * Math.min(MAX_GROWTH, TARGET_MS / Math.max(1, elapsedMs));
     }
     return { end: 'done', sent };
+}
+
+/**
+ * Sends short texts through scrcpy, on one stream. Several in a row share the
+ * queue of the device, so together they are held to what one may be: the next
+ * waits until those before it are ten seconds old, and handled or dropped.
+ */
+export class ShortTexts {
+    private recent: Array<{ at: number; events: number }> = [];
+
+    /** `inject` gives scrcpy one message; it throws, with a reason for the user, when it cannot. */
+    constructor(
+        private readonly inject: (text: string) => void,
+        private readonly now: () => number = () => performance.now(),
+    ) {}
+
+    public async send(text: string, { signal }: Pick<TypeTextOptions, 'signal'>): Promise<TypeTextResult> {
+        const events = countKeyEvents(text);
+        for (;;) {
+            if (signal?.aborted) return { end: 'stopped', sent: 0, unsure: 0 };
+            this.recent = this.recent.filter(({ at }) => this.now() - at < STALE_AFTER_MS);
+            const oldest = this.recent[0];
+            const waiting = this.recent.reduce((sum, earlier) => sum + earlier.events, 0);
+            if (!oldest || waiting + events <= SHORT_TEXT_KEY_EVENTS) break;
+            await this.until(oldest.at + STALE_AFTER_MS, signal);
+        }
+        try {
+            // One message, unless the limit above is ever raised: scrcpy cuts off what is over 300 bytes.
+            for (let rest = text; rest; ) {
+                const piece = nextPiece(rest, Number.POSITIVE_INFINITY);
+                this.inject(piece);
+                rest = rest.slice(piece.length);
+            }
+        } catch (error) {
+            return { end: 'failed', sent: 0, unsure: 0, reason: (error as Error).message };
+        }
+        this.recent.push({ at: this.now(), events });
+        return { end: 'done', sent: text.length };
+    }
+
+    private async until(time: number, signal: AbortSignal | undefined): Promise<void> {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const isTime = new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, time - this.now());
+        });
+        await Promise.race([isTime, whenAborted(signal)]);
+        clearTimeout(timer);
+    }
 }
