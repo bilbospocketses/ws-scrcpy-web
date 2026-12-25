@@ -41,6 +41,8 @@ export class SendTextModal extends Modal {
     private readonly onSend: SendTextModalOptions['onSend'];
     /** Keys that are down and whose release is not the device's, by `KeyboardEvent.code`. */
     private readonly heldKeys = new Set<string>();
+    /** What each key went down on in this dialog, by `KeyboardEvent.code`; null for the press that sent the text. */
+    private readonly pressedOn = new Map<string, EventTarget | null>();
     private isClosing = false;
     /** Ends the typing that is going on. */
     private typing?: AbortController | undefined;
@@ -173,9 +175,21 @@ export class SendTextModal extends Modal {
     private onKeyDown(event: KeyboardEvent): void {
         event.stopPropagation();
         if (event.code) this.heldKeys.add(event.code);
+        const isEnter = event.key === 'Enter';
         // On a button, Enter presses that button, with or without a modifier.
         const onButton = event.target instanceof HTMLButtonElement;
-        if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !onButton) {
+        if (event.repeat) {
+            // A key that stays down does once what it was pressed for. Escape or a
+            // button would stop the typing and then close the dialog, with the
+            // rest of the text; enter would go on in the box, where the focus
+            // went when it sent the text. Only new lines go on, where they began.
+            const isElsewhere = this.pressedOn.get(event.code) !== event.target;
+            if (event.key === 'Escape' || (isEnter && (onButton || isElsewhere))) event.preventDefault();
+            return;
+        }
+        const isSend = isEnter && (event.ctrlKey || event.metaKey) && !onButton;
+        this.pressedOn.set(event.code, isSend ? null : event.target);
+        if (isSend) {
             event.preventDefault();
             this.send();
         }

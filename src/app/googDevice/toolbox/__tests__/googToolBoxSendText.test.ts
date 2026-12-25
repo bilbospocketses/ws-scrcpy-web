@@ -649,6 +649,34 @@ describe('a key held down while the dialog opens is released on the phone', () =
             }
         });
 
+        it('once, and the connection of a refresh under the dialog is told nothing of it', async () => {
+            const { client, holder, socket, sent } = await start();
+            key('keydown', document.body, 'KeyA');
+            sent.length = 0;
+            const { dialog, textarea } = openDialog(holder);
+            client.refreshStream();
+            expect(events(sent.slice(0, 1))).toEqual(released);
+            socket.fireClose(1000);
+            h.demuxers[1]!.metadata();
+            const later = h.demuxers[1]!.sent as ControlMessage[];
+            // The virtual devices of the new connection.
+            expect(later).toHaveLength(mode === 'UHID keyboard' ? 2 : 0);
+            later.length = 0;
+
+            // Still held: in the dialog, then on the page once it has closed.
+            key('keydown', textarea, 'KeyA', { repeat: true });
+            dialog.dispatchEvent(new Event('cancel', { cancelable: true }));
+            expect(findDialog()).toBeNull();
+            key('keydown', focused(), 'KeyA', { repeat: true });
+            key('keyup', focused(), 'KeyA');
+            expect(events(later)).toEqual([]);
+
+            // Control: the next press is the phone's, on the new connection.
+            key('keydown', focused(), 'KeyA');
+            key('keyup', focused(), 'KeyA');
+            expect(later).toHaveLength(2);
+        });
+
         it('and nothing is sent when none is held', async () => {
             const { holder, sent } = await start();
             key('keydown', document.body, 'KeyA');
@@ -1152,6 +1180,41 @@ describe('while the text is being typed', () => {
             }
         });
 
+        it.each([
+            ['stop', ({ button }: Typing) => button('stop')!],
+            ['×', ({ dialog }: Typing) => [...dialog.querySelectorAll<HTMLElement>('.modal-close')].at(-1)!],
+        ])('does not close the dialog while enter is held down on %s', async (_name, find) => {
+            const typed = await typing();
+            const { dialog, status, textarea, sent } = typed;
+            const target = find(typed);
+            target.focus();
+            /** Enter going down on the button, and the click a browser makes of it unless that is prevented. */
+            const enter = (repeat: boolean) => {
+                const down = key('keydown', target, 'Enter', { repeat });
+                if (!down.defaultPrevented) click(target, 0);
+                return down.defaultPrevented;
+            };
+            expect(enter(false), 'a fresh press works').toBe(false);
+            await waitFor(() => expect(status.textContent).toMatch(/^stopped/));
+            const before = sent.length;
+
+            for (let i = 0; i < 3; i++) enter(true);
+            expect(findDialog()).toBe(dialog);
+            expect(textarea.value).toBe(LONG);
+
+            // The one click of space comes when it is let go; its repeats make none and are left alone.
+            expect(key('keydown', target, 'Space', { repeat: true }).defaultPrevented).toBe(false);
+            key('keyup', target, 'Space');
+
+            key('keyup', target, 'Enter');
+            expect(enter(false), 'and so does the next one').toBe(false);
+            expect(findDialog()).toBeNull();
+            // Still held, now over the toolbar: nothing of it is for the phone, as before.
+            key('keydown', focused(), 'Enter', { repeat: true });
+            key('keyup', focused(), 'Enter');
+            expect(sent).toHaveLength(before);
+        });
+
         it('leaves escape as it was: twice closes', async () => {
             const { dialog } = await typing();
             pressEscape(dialog);
@@ -1280,6 +1343,143 @@ describe('while the text is being typed', () => {
             expect(sent.every((m: unknown) => m instanceof h.TypedText)).toBe(true);
         },
     );
+});
+
+describe('a key held down in the dialog', () => {
+    // Let go, or the dialog that closes would swallow the repeats of the next test.
+    afterEach(() => {
+        for (const code of ['Enter', 'Escape']) key('keyup', focused(), code);
+    });
+
+    /** What a browser does with a key going down where the focus is, unless that is prevented. */
+    function press(code: 'Enter' | 'Escape', init: KeyboardEventInit = {}): void {
+        const target = focused();
+        if (key('keydown', target, code, init).defaultPrevented) return;
+        if (code === 'Escape') {
+            findDialog()?.dispatchEvent(new Event('cancel', { cancelable: true }));
+        } else if (target instanceof HTMLButtonElement) {
+            target.click();
+        } else if (target instanceof HTMLTextAreaElement && !target.readOnly) {
+            type(target, `${target.value}\n`);
+        }
+    }
+    /** The repeats of a key that stays down. */
+    const hold = (code: 'Enter' | 'Escape', init: KeyboardEventInit = {}) => {
+        for (let i = 0; i < 3; i++) press(code, { ...init, repeat: true });
+    };
+    const statusOf = (dialog: HTMLElement) => dialog.querySelector<HTMLElement>('.send-text-status')!;
+    const REFUSED = 'not sent: a longer text is still being typed on the device. try again in a few seconds.';
+
+    /** A dialog with a text in it, on a device that is busy with another one. */
+    async function busy() {
+        h.isBusy = true;
+        const built = await build();
+        const opened = openDialog(built.holder);
+        type(opened.textarea, 'pass word€');
+        const refused = () => waitFor(() => expect(statusOf(opened.dialog).textContent).toBe(REFUSED));
+        const isUntouched = () => {
+            expect(opened.textarea.value).toBe('pass word€');
+            expect(statusOf(opened.dialog).textContent).toBe(REFUSED);
+        };
+        return { ...built, ...opened, refused, isUntouched };
+    }
+
+    it('escape stops the typing once and does not close; pressed anew, it closes', async () => {
+        h.device = () => new Promise(() => undefined);
+        const { holder, sent } = await build();
+        const { dialog, textarea, send } = openDialog(holder);
+        const long = 'a'.repeat(300);
+        type(textarea, long);
+        send.click();
+
+        press('Escape');
+        await waitFor(() => expect(statusOf(dialog).textContent).toMatch(/^stopped/));
+        hold('Escape');
+
+        expect(findDialog()).toBe(dialog);
+        expect(textarea.value).toBe(long);
+        expect(sent.filter((m: unknown) => m instanceof h.CancelText)).toHaveLength(1);
+
+        key('keyup', focused(), 'Escape');
+        press('Escape');
+        expect(findDialog()).toBeNull();
+    });
+
+    it('enter on send leaves the text and the reason as they are when the text is refused', async () => {
+        const { send, sent, textarea, refused, isUntouched } = await busy();
+        send.focus();
+        press('Enter');
+        expect(focused(), 'control: the repeats land in the box').toBe(textarea);
+        await refused();
+        hold('Enter');
+        isUntouched();
+
+        // The next send types the text and nothing else.
+        key('keyup', focused(), 'Enter');
+        h.isBusy = false;
+        send.focus();
+        press('Enter');
+        await closed();
+        expect(texts(sent)).toEqual(['pass word']);
+    });
+
+    it('enter in the box makes new lines, also after it was used on a button', async () => {
+        const { textarea, send, refused } = await busy();
+        textarea.focus();
+        press('Enter');
+        hold('Enter');
+        expect(textarea.value).toBe('pass word€\n\n\n\n');
+        key('keyup', textarea, 'Enter');
+
+        send.focus();
+        press('Enter');
+        await refused();
+        key('keyup', textarea, 'Enter');
+        press('Enter');
+        hold('Enter');
+        expect(textarea.value).toBe('pass word€\n\n\n\n\n\n\n\n');
+    });
+
+    it('ctrl+enter sends once, and adds no line when ctrl is let go first', async () => {
+        const { textarea, sent, refused, isUntouched } = await busy();
+        textarea.focus();
+        press('Enter', { ctrlKey: true });
+        await refused();
+        h.isBusy = false;
+        hold('Enter', { ctrlKey: true });
+        hold('Enter');
+        await new Promise((resolve) => setImmediate(resolve));
+
+        isUntouched();
+        expect(h.asked).toBe(1);
+        expect(texts(sent)).toEqual([]);
+    });
+
+    it('ctrl+enter does not send the rest of a long text that failed', async () => {
+        h.device = async () => {
+            throw new Error('the device did not take it (exit code 1)');
+        };
+        const { holder, sent } = await build();
+        const { dialog, textarea } = openDialog(holder);
+        type(textarea, 'a'.repeat(300));
+        press('Enter', { ctrlKey: true });
+        await waitFor(() => expect(statusOf(dialog).textContent).toMatch(/^stopped: the device/));
+        hold('Enter', { ctrlKey: true });
+        expect(texts(sent)).toHaveLength(1);
+    });
+
+    it('enter that was down before the dialog opened adds no line to the box', async () => {
+        const { holder } = await build();
+        const { textarea } = openDialog(holder);
+        expect(focused()).toBe(textarea);
+        // Only its repeats get here: with the keyboard not captured, it may be what pressed the toolbar's button.
+        hold('Enter');
+        expect(textarea.value).toBe('');
+
+        key('keyup', textarea, 'Enter');
+        press('Enter');
+        expect(textarea.value, 'a new press works').toBe('\n');
+    });
 });
 
 describe('a text the dialog does not take', () => {
