@@ -63,8 +63,36 @@ describe('describeDeleteResponse', () => {
     });
 
     it('falls back to the HTTP status when a non-OK body is not parsable', () => {
-        const out = describeDeleteResponse(502, false, undefined);
-        expect(out).toEqual({ message: 'delete failed: HTTP 502', details: ['HTTP 502'] });
+        const out = describeDeleteResponse(500, false, undefined);
+        expect(out).toEqual({ message: 'delete failed: HTTP 500', details: ['HTTP 500'] });
+    });
+
+    it.each([
+        [502, undefined],
+        [504, undefined],
+        [504, { error: 'upstream timed out' }],
+    ])('does not call it failed when a proxy gave up on the server (%i)', (status, body) => {
+        expect(describeDeleteResponse(status, false, body)).toEqual({
+            message: 'no answer from the server; the device may still be deleting',
+            details: [`HTTP ${status}`],
+        });
+    });
+
+    it('does not call it failed when the device did not say how it ended, and names that one first', () => {
+        const unsure = { path: '/x/b', error: 'the device gave no answer; part of it may be deleted', unsure: true };
+        const one = describeDeleteResponse(207, true, { success: false, errors: [unsure] });
+        expect(one?.message).toBe('delete not confirmed: /x/b: the device gave no answer; part of it may be deleted');
+        const both = describeDeleteResponse(207, true, {
+            success: false,
+            errors: [{ path: '/x/a', error: 'Permission denied' }, unsure],
+        });
+        expect(both?.message).toBe(
+            'delete not confirmed: /x/b: the device gave no answer; part of it may be deleted (+1 more)',
+        );
+        expect(both?.details).toEqual([
+            '/x/b: the device gave no answer; part of it may be deleted',
+            '/x/a: Permission denied',
+        ]);
     });
 
     it('falls back to the HTTP status when a non-OK body carries no error text', () => {

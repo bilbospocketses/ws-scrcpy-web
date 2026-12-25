@@ -478,7 +478,7 @@ describe('the footer and the select-all box say what is true', () => {
             vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('network')));
             await modal['deleteFiles']([`${A}/a.txt`]);
             device.list(A);
-            expect(footer()).toBe('delete request failed');
+            expect(footer()).toBe('no answer from the server; the device may still be deleting');
         });
 
         it('gives a second reason its own 10 seconds, whatever is left of the first', async () => {
@@ -569,10 +569,68 @@ describe('a delete that takes its time', () => {
         expect(rowPaths()).toEqual([`${B}/b1.txt`]);
     });
 
+    it('is still said to be running beside a message, and after it', async () => {
+        const RUNNING = 'deleting 2 items on the device...';
+        modal.onError('no space', 'x.bin');
+        expect(footer()).toBe(`upload failed: x.bin: no space \u00b7 ${RUNNING}`);
+        openFolder(B);
+        expect(footer()).toBe(`upload failed: x.bin: no space \u00b7 ${RUNNING}`);
+        await answer(200, { success: true });
+        expect(footer()).toBe('upload failed: x.bin: no space');
+        device.list(B);
+        vi.advanceTimersByTime(10_000);
+        expect(footer()).toBe('2 items');
+    });
+
     it('has its folder read again if that is the one still open, also when it failed', async () => {
         await answer(207, { success: false, errors: [{ path: `${A}/a.txt`, error: 'no' }] });
         expect(device.asked()).toEqual([`STAT ${A}`]);
         device.list(A);
         expect(footer()).toBe(`delete failed: ${A}/a.txt: no`);
+    });
+});
+
+describe('a folder opened inside one that is being deleted', () => {
+    const DEEP = `${B}/deep`;
+    const NEXT = `${A}/bc`; // not in b, though its name begins like it
+    let done: () => Promise<void>;
+
+    beforeEach(() => {
+        device.folders[DEEP] = [['d.txt', FILE]];
+        device.folders[NEXT] = [['n.txt', FILE]];
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(
+                () =>
+                    new Promise((resolve) => {
+                        done = async () => {
+                            resolve({ ok: true, status: 200, json: async () => ({ success: true }) });
+                            for (let i = 0; i < 10; i++) await Promise.resolve();
+                        };
+                    }),
+            ),
+        );
+        rowCheck(B).click();
+        deleteButton().click();
+    });
+
+    it.each([
+        ['that folder itself', B],
+        ['one further down', DEEP],
+    ])('is read again when the delete ends: %s', async (_which, open) => {
+        modal['loadDirectory'](open);
+        device.list(open);
+        await done();
+        expect(device.asked()).toEqual([`STAT ${open}`]);
+        expect(rowPaths()).toEqual([]);
+    });
+
+    it('is not taken for one that only begins with the same letters', async () => {
+        modal['loadDirectory'](NEXT);
+        device.list(NEXT);
+        rowCheck(`${NEXT}/n.txt`).click();
+        await done();
+        expect(device.asked()).toEqual([]);
+        expect(footer()).toBe('1 selected / 1 items');
     });
 });

@@ -1,10 +1,10 @@
 import type { IncomingMessage, ServerResponse } from 'http';
-import { AdbClient, parseSerialFromMdnsName } from '../AdbClient';
-import { adbFailureReason } from '../adbFailure';
+import { AdbClient, AdbExecError, parseSerialFromMdnsName } from '../AdbClient';
+import { adbErrorLines, adbFailureReason } from '../adbFailure';
 import { resolveUserId } from '../auth/currentUser';
 import { Config } from '../Config';
 import { parseScreenState, SCREEN_STATE_COMMAND } from '../deviceScreenState';
-import { deleteCommand, deleteFailure } from '../goog-device/deleteOnDevice';
+import { deleteCommand, deleteFailure, NO_ANSWER } from '../goog-device/deleteOnDevice';
 import { Logger } from '../Logger';
 import { lookupIpv4 } from '../network/lookupIpv4';
 import { resolveMac } from '../network/MacResolver';
@@ -17,6 +17,21 @@ import { applyPendingLabels, forgetPendingLabels, rememberPendingLabel, serialRe
 import { BodyTooLargeError, InvalidJsonError, readJsonBodyStrict, sendInternalError } from './utils';
 
 const log = Logger.for('DeviceDiscoveryApi');
+
+/**
+ * Whether a delete was cut off once it had begun. The command itself always exits
+ * with 0; another end and not a word is how adb goes when the device goes away under
+ * it, or when it is killed. Before the command begins adb gives a reason, and what
+ * comes from starting its server is about no `shell`.
+ */
+function isCutOff(err: unknown): boolean {
+    return (
+        err instanceof AdbExecError &&
+        (err.kind === 'exit' || err.kind === 'unknown') &&
+        err.args.includes('shell') &&
+        adbErrorLines(err).length === 0
+    );
+}
 
 export type DisconnectOutcome = { status: number; success: boolean; message: string };
 
@@ -322,7 +337,8 @@ export class DeviceDiscoveryApi {
                     res.end(JSON.stringify({ error: (e as Error).message }));
                     return true;
                 }
-                const errors: { path: string; error: string }[] = [];
+                // `unsure`: how it ended is not known, and it may even go on.
+                const errors: { path: string; error: string; unsure?: true }[] = [];
                 for (const filePath of safePaths) {
                     try {
                         // No time limit, as for a push: a folder with many files takes the
@@ -331,10 +347,17 @@ export class DeviceDiscoveryApi {
                         const failure = deleteFailure(filePath, answer);
                         if (failure === undefined) continue;
                         log.error(`delete failed: ${filePath}: ${answer}`);
-                        errors.push({ path: filePath, error: failure });
+                        errors.push({
+                            path: filePath,
+                            error: failure,
+                            ...(failure === NO_ANSWER && { unsure: true }),
+                        });
                     } catch (err) {
                         log.error(`delete failed: ${(err as Error).message}`);
-                        errors.push({ path: filePath, error: adbFailureReason(err) });
+                        errors.push({
+                            path: filePath,
+                            ...(isCutOff(err) ? { error: NO_ANSWER, unsure: true } : { error: adbFailureReason(err) }),
+                        });
                     }
                 }
                 const success = errors.length === 0;

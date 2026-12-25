@@ -11,7 +11,7 @@ import { Entry } from '../Entry';
 import { AdbkitFilePushStream } from '../filePush/AdbkitFilePushStream';
 import FilePushHandler, { type DragAndPushListener, type PushUpdateParams } from '../filePush/FilePushHandler';
 import { parseDataChunk, parseDentReply, parseFailReply, parseStatReply, readSyncReplyCode } from './adbSyncReply';
-import { describeDeleteResponse } from './deleteResult';
+import { describeDeleteResponse, NO_ANSWER } from './deleteResult';
 import { createFileIconForEntry } from './FileIconUtils';
 import { attachFsChannelKeepAlive } from './fsChannelKeepAlive';
 import { buildFslsInitData, buildMultiplexUrl } from './multiplexConnection';
@@ -96,8 +96,11 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
     private loadingPath?: string | undefined;
     /** Running while a message has the footer; the item count waits for it. */
     private footerNoteTimer?: number | undefined;
-    /** What the message is made of: the transfers that failed since it came up, and a failed delete. */
+    /** The transfers that failed, for the message: kept while others run, so that later ones are named with them. */
     private failedTransfers: TransferFailure[] = [];
+    /** Running when the last transfer has ended with no message up; the failures before it go then. */
+    private forgetTimer?: number | undefined;
+    /** What the message says of a delete. */
     private deleteNote = '';
     /** How many items the device has been asked to delete, and has not answered for. */
     private deleting = 0;
@@ -247,9 +250,10 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
 
     protected override onBeforeClose(): void {
         this.gone = true;
-        clearTimeout(this.footerNoteTimer);
-        clearTimeout(this.reloadTimeout);
         this.releaseConnection();
+        clearTimeout(this.footerNoteTimer);
+        clearTimeout(this.forgetTimer);
+        clearTimeout(this.reloadTimeout);
     }
 
     /**
@@ -276,6 +280,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         this.uploads.clear();
         this.activeDownloads = 0;
         this.activeUploads = 0;
+        this.forgetFailedTransfers();
 
         // Detach the keep-alive 'empty' handler before closing the FSLS channel
         // so the listener (and its hold on the channel) is released. (#38)
@@ -922,6 +927,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         if (!download) return;
         this.downloads.delete(channel);
         this.activeDownloads--;
+        this.forgetFailedTransfers();
 
         // Clean progress bar
         const progressEl = this.rowProgress(download.path);
@@ -1299,19 +1305,22 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
 
     private updateFooterInfo(): void {
         const info = this.getFooterInfo();
-        if (!info || this.footerNoteTimer !== undefined) return;
+        if (!info) return;
         const parts: string[] = [];
-        // Nothing to count while there is no list.
-        if (!this.placeholder && this.rowsContainer?.isConnected) {
+        if (this.footerNoteTimer !== undefined) {
+            // The message has the place of the count for its time.
+            parts.push(describeTransferFailures(this.failedTransfers), this.deleteNote);
+        } else if (!this.placeholder && this.rowsContainer?.isConnected) {
+            // Nothing to count while there is no list.
             const selectedCount = this.shownSelection().length;
             const totalCount = this.filteredEntries.length;
             parts.push(selectedCount > 0 ? `${selectedCount} selected / ${totalCount} items` : `${totalCount} items`);
         }
-        // For as long as it takes: a large folder can take the device minutes.
+        // Beside either, for as long as it takes: a large folder can take the device minutes.
         if (this.deleting > 0) {
             parts.push(`deleting ${this.deleting} item${this.deleting > 1 ? 's' : ''} on the device...`);
         }
-        info.textContent = parts.join(' \u00b7 ');
+        info.textContent = parts.filter(Boolean).join(' \u00b7 ');
     }
 
     private transferFailed(kind: TransferFailure['kind'], name: string, reason: string): void {
@@ -1320,7 +1329,20 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         this.showFooterNote();
     }
 
-    private deleteFailed(note: string): void {
+    /**
+     * Forget the transfers that failed, a while after the last one has ended: a list
+     * that is kept for the next failure must not be there for one of another day. A
+     * message that is up does it when its own time is over.
+     */
+    private forgetFailedTransfers(): void {
+        clearTimeout(this.forgetTimer);
+        if (this.failedTransfers.length === 0 || this.hasActiveTransfers()) return;
+        this.forgetTimer = window.setTimeout(() => {
+            if (this.footerNoteTimer === undefined && !this.hasActiveTransfers()) this.failedTransfers = [];
+        }, FOOTER_NOTE_TIMEOUT);
+    }
+
+    private showDeleteNote(note: string): void {
         this.deleteNote = note;
         this.showFooterNote();
     }
@@ -1330,18 +1352,14 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
      * failure; a listing that comes in meanwhile does not take it back.
      */
     private showFooterNote(): void {
-        const info = this.getFooterInfo();
-        if (!info) return;
-        info.textContent = [describeTransferFailures(this.failedTransfers), this.deleteNote]
-            .filter(Boolean)
-            .join(' \u00b7 ');
         clearTimeout(this.footerNoteTimer);
         this.footerNoteTimer = window.setTimeout(() => {
             this.footerNoteTimer = undefined;
-            this.failedTransfers = [];
             this.deleteNote = '';
+            if (!this.hasActiveTransfers()) this.failedTransfers = [];
             this.updateFooterInfo();
         }, FOOTER_NOTE_TIMEOUT);
+        this.updateFooterInfo();
     }
 
     // ── Download ──
@@ -1467,6 +1485,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         if (finished && !error) {
             this.uploads.delete(number);
             this.activeUploads--;
+            this.forgetFailedTransfers();
             // The one of another folder may be waiting to be read again: leave that.
             if (folder !== this.getPath()) return;
             // Debounce reload — multiple files finishing rapidly should trigger one reload
@@ -1503,7 +1522,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
                 body: JSON.stringify({ udid: this.udid, paths }),
             });
             // A non-OK answer may carry no parsable body; a 2xx that does
-            // not parse still falls through to "delete request failed" below.
+            // not parse still counts as no answer, below.
             let body: unknown;
             try {
                 body = await resp.json();
@@ -1514,15 +1533,19 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
             const failure = describeDeleteResponse(resp.status, resp.ok, body);
             if (failure) {
                 console.error(TAG, `delete errors:\n${failure.details.join('\n')}`);
-                this.deleteFailed(failure.message);
+                this.showDeleteNote(failure.message);
             }
         } catch (err) {
-            console.error(TAG, 'delete request failed:', err);
-            this.deleteFailed('delete request failed');
+            // The browser gave up on the request, or lost it. The server has not.
+            console.error(TAG, `${NO_ANSWER}:`, err);
+            this.showDeleteNote(NO_ANSWER);
         }
         this.deleting -= paths.length;
         this.updateFooterInfo();
-        // The list of another folder has not changed: its ticks and its filter stay.
-        if (folder === this.getPath()) this.reloadDirectory();
+        // The folder the items were in has changed, and so has one inside a deleted
+        // folder, opened meanwhile. Any other has not: its ticks and its filter stay.
+        const open = this.getPath();
+        const isDeleted = paths.some((path) => open === path || open.startsWith(`${path}/`));
+        if (open === folder || isDeleted) this.reloadDirectory();
     }
 }

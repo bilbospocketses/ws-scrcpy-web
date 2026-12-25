@@ -24,8 +24,8 @@ function makeModal(): { modal: any; info: HTMLElement; loadDirectory: ReturnType
         udid: 'serial-1',
         currentPath: '/system',
         loadDirectory,
-        updateFooterInfo: vi.fn(),
         failedTransfers: [],
+        deleting: 0,
     });
     return { modal, info, loadDirectory };
 }
@@ -85,7 +85,7 @@ describe('ListFilesModal.deleteFiles footer text (9.11)', () => {
             'fetch',
             vi.fn().mockResolvedValue({
                 ok: false,
-                status: 502,
+                status: 500,
                 json: async () => {
                     throw new SyntaxError('Unexpected token < in JSON');
                 },
@@ -95,6 +95,16 @@ describe('ListFilesModal.deleteFiles footer text (9.11)', () => {
 
         await modal.deleteFiles(['/sdcard/Download/a.txt']);
 
-        expect(info.textContent).toBe('delete failed: HTTP 502');
+        expect(info.textContent).toBe('delete failed: HTTP 500');
+    });
+
+    it('calls a request that was lost on the way neither failed nor done, in the console too', async () => {
+        vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('NetworkError when attempting to fetch')));
+        const { modal, info } = makeModal();
+
+        await modal.deleteFiles(['/sdcard/DCIM']);
+
+        expect(info.textContent).toBe('no answer from the server; the device may still be deleting');
+        expect(errorSpy.mock.calls.flat().join(' ')).not.toContain('failed');
     });
 });

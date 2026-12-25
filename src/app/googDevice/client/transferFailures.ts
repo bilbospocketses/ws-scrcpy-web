@@ -20,9 +20,9 @@ function describeKind(kind: TransferFailure['kind'], failures: TransferFailure[]
 }
 
 /**
- * The file browser's footer text for the transfers that failed while it is up. All of
- * them count and are named: one name alone would read as if the others had worked, and
- * who believes that deletes files that were never saved.
+ * The file browser's footer text for the transfers that failed, since the last time
+ * that none was running. All of them count and are named: one name alone would read as
+ * if the others had worked, and who believes that deletes files that were never saved.
  */
 export function describeTransferFailures(failures: TransferFailure[]): string {
     return (['download', 'upload'] as const)

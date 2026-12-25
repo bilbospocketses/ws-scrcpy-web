@@ -108,6 +108,8 @@ export const PROTECTED_ROOTS: ReadonlySet<string> = new Set([
     '/mnt/installer',
     '/mnt/androidwritable',
     ...STORAGE_MOUNTS.flatMap((mount) => [mount, `${mount}/emulated`, `${mount}/emulated/0`]),
+    // A link, and `/sdcard` leads over it.
+    '/storage/self/primary',
     '/proc',
     '/dev',
 ]);

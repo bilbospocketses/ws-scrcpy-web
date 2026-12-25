@@ -297,6 +297,13 @@ describe('deviceInput', () => {
             });
         });
 
+        it('refuses the link that `/sdcard` leads over', () => {
+            expect(() => assertDeletablePaths(['/storage/self/primary'])).toThrow(
+                'refusing to delete a protected root: /storage/self/primary',
+            );
+            expect(assertDeletablePaths(['/storage/self/primary/a.txt'])).toEqual(['/storage/self/primary/a.txt']);
+        });
+
         it('allows entries beneath a protected root', () => {
             expect(assertDeletablePaths(['/sdcard/Download'])).toEqual(['/sdcard/Download']);
         });
