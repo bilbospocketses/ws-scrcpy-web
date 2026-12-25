@@ -113,6 +113,7 @@ vi.mock('child_process', async (importOriginal) => {
     return { ...actual, default: { ...actual, execFile, spawn }, execFile, spawn };
 });
 
+import { SHELL_FAILED } from '../../common/ShellCloseCode';
 import { waitFor } from '../../testSupport/waitFor';
 import { AdbClient } from '../AdbClient';
 import { AdbDaemonManager } from '../AdbDaemonManager';
@@ -642,7 +643,13 @@ describe('adb stays stopped after a graceful shutdown', () => {
         const shell = new RemoteShell(ws as never);
         expect(() => shell.createTerminal({ udid: 'PHONE1' } as never)).toThrow(/adb is stopped/);
         expect(spawn).not.toHaveBeenCalled();
-        expect(ws.close).toHaveBeenCalledWith(4500, expect.stringContaining('adb stopped'));
+        // The window shows the reason as it is, so it holds neither the command nor a path of this server.
+        expect(ws.close.mock.calls).toEqual([
+            [
+                SHELL_FAILED,
+                'the shell cannot start: adb is stopped while the server shuts down or an update replaces files',
+            ],
+        ]);
     });
 
     it('a start still waiting for the adb binary ends with the stop', async () => {

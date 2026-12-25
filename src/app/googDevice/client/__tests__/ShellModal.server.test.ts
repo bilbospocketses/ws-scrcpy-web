@@ -45,6 +45,7 @@ vi.mock('../../../../server/NodePtyResolver', () => ({
 
 import { ChannelCode } from '../../../../common/ChannelCode';
 import { Multiplexer } from '../../../../packages/multiplexer/Multiplexer';
+import { AdbDaemonManager } from '../../../../server/AdbDaemonManager';
 import { RemoteShell } from '../../../../server/goog-device/mw/RemoteShell';
 import { ShellModal } from '../ShellModal';
 
@@ -124,14 +125,26 @@ beforeEach(async () => {
     });
     fake.sockets.set('ws://shell.test/', Multiplexer.wrap(browser as unknown as WebSocket));
 
+    await openWindow();
+    await waitFor(() => expect(fake.spawn).toHaveBeenCalledTimes(1));
+});
+
+/** Open a shell window and give it a size, which makes it ask for its shell. */
+async function openWindow(): Promise<void> {
+    fake.resizeCallbacks.length = 0;
     modal = new ShellModal('serial-1', 'Pixel', {});
     await waitFor(() => expect(fake.resizeCallbacks).toHaveLength(1));
-    const container = document.querySelector('dialog.shell-modal .terminal-container') as HTMLElement;
+    // The last one: a window that has closed stays in the page while it fades out.
+    const container = [...document.querySelectorAll<HTMLElement>('dialog.shell-modal .terminal-container')].at(-1)!;
     Object.defineProperty(container, 'clientWidth', { value: 800 });
     Object.defineProperty(container, 'clientHeight', { value: 600 });
     fake.resizeCallbacks[0]!();
-    await waitFor(() => expect(fake.spawn).toHaveBeenCalledTimes(1));
-});
+}
+
+/** What the window says in the place of its terminal. */
+function messages(): Array<string | null> {
+    return Array.from(document.querySelectorAll('dialog.shell-modal .shell-modal-error'), (el) => el.textContent);
+}
 
 /** Let everything on its way arrive, and the answers to it: each hop takes one turn of the timers. */
 async function settle(): Promise<void> {
@@ -145,6 +158,41 @@ afterEach(() => {
     vi.restoreAllMocks();
     fake.sockets.clear();
     document.body.replaceChildren();
+});
+
+describe('the shell window, once the server has closed its shell', () => {
+    /** The window logs the end of its shell, and deals with it in the same turn. */
+    async function shellClosed(): Promise<void> {
+        const end = expect.stringContaining('Connection closed');
+        await waitFor(() => expect(console.log).toHaveBeenCalledWith('[ShellModal]', end));
+    }
+
+    it('says why when the shell was refused before it started, as while adb is stopped', async () => {
+        modal.close();
+        fake.spawn.mockClear();
+        vi.mocked(console.log).mockClear();
+        const allowAdb = AdbDaemonManager.keepStopped();
+        try {
+            await openWindow();
+            await shellClosed();
+        } finally {
+            allowAdb();
+        }
+
+        expect(fake.spawn).not.toHaveBeenCalled();
+        expect(messages()).toEqual([
+            'the shell cannot start: adb is stopped while the server shuts down or an update replaces files',
+        ]);
+    });
+
+    // A shell ends with the code of its last command, so an ordinary `exit` can bring any code.
+    it.each([0, 1, 127])('says nothing when the shell ended by itself with code %i', async (exitCode) => {
+        for (const listener of exitListeners) listener({ exitCode });
+        await shellClosed();
+
+        expect(messages()).toEqual([]);
+        expect(document.querySelectorAll('dialog.shell-modal')).toHaveLength(1);
+    });
 });
 
 describe('closing the shell window', () => {

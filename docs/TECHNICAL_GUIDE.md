@@ -941,7 +941,10 @@ the server starts it: each holds `AdbDaemonManager.keepStopped()`, taken after t
 `kill-server`. A shutdown never gives it back; an app update does when the apply fails, an adb update when the files are
 replaced or that has failed. Meanwhile every adb call is refused at once with `AdbExecError('stopped')`, the clients that run
 the binary themselves included (`shellSpawn`, a terminal, a file download), because an adb client that finds no server
-starts one. (`adb --version`, which the Dependencies panel reads, is not refused: it never contacts the server.) On Windows
+starts one. A terminal refused this way is closed with code 4501, like one that fails, and its window shows `the shell cannot
+start: ` and the reason from `adbFailureReason`. Code 4500 is a terminal process that ended with a non-zero exit code. That
+can be an ordinary `exit` after a command that failed, or a lost device, so the window shows nothing for it.
+(`adb --version`, which the Dependencies panel reads, is not refused: it never contacts the server.) On Windows
 this also keeps `adb.exe` free during the file swap. A client that was just starting at that moment could still start a
 server, so `AdbDaemonManager.stopServer()` waits up to 1 s for the clients already running to end, terminals included, kills
 those that have not, waits for their exit, and then runs `kill-server` a second time. A client that does not end within a

@@ -1139,7 +1139,7 @@ describe('RemoteShell that cannot start', () => {
         allowAdb();
 
         await waitFor(() => expect(closed).toHaveBeenCalled());
-        expect(closed.mock.calls).toEqual([[4500]]);
+        expect(closed.mock.calls).toEqual([[SHELL_FAILED]]);
         expect(pty.spawn).not.toHaveBeenCalled();
         expectLogged('the shell cannot start: AdbExecError stopped');
     });
