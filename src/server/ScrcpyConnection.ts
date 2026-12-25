@@ -849,7 +849,6 @@ export class ScrcpyConnection extends Mw {
         this.controlSocket!.on('data', (data: Buffer) => {
             this.sendChannel(ChannelId.DEVICE_MSG, data);
         });
-        this.controlSocket!.resume();
     }
 
     /**

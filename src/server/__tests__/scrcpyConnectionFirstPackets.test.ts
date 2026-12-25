@@ -387,6 +387,30 @@ describe('ScrcpyConnection: the device goes away while the session starts', () =
         expect(ws.send).not.toHaveBeenCalled();
     });
 
+    // The wait for the sound hears no end: scrcpy-server's own end, or the viewer's, is what finishes it.
+    it.each<[string, () => void, unknown[]]>([
+        ['scrcpy-server exits', () => phone.child.emit('exit', 1, null), [exited]],
+        ['the viewer leaves', () => ws.browserLeaves(), []],
+    ])(
+        'its sockets end while the sound is awaited and the video is paused: the session waits until %s',
+        async (_who, end, closes) => {
+            await open();
+            await send('video', HEAD, ...FIRST_PICTURE);
+            expect(ours('video')!.isPaused()).toBe(true);
+            for (const channel of ['video', 'audio', 'control'] as const) phone[channel]!.end();
+            // The sound's socket is the one being read, so its end is heard.
+            await waitFor(() => expect(ours('audio')!.closed).toBe(true), { interval: 5 });
+            expect(internals().released).toBe(false);
+            expect(ws.close).not.toHaveBeenCalled();
+
+            end();
+            expect(internals().released).toBe(true);
+            expect(ws.close.mock.calls.filter(([code]) => code !== undefined)).toEqual(closes);
+            await expectNothingLeft();
+            expect(hasMetadata()).toBe(false);
+        },
+    );
+
     it('its video socket ends before the sound answers: the picture it had sent arrives, then the session fails', async () => {
         await open();
         await send('video', HEAD, ...FIRST_PICTURE);
