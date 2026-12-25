@@ -209,7 +209,10 @@ export class DeviceTyper {
         return lines.has(this.serial);
     }
 
-    /** End the piece that is being typed for this viewer, and drop those that wait. Their promises reject at once. */
+    /**
+     * End our side of the piece that is being typed for this viewer, and drop those that wait. Their
+     * promises reject at once; `input` on the device still finishes the piece it has (`HOLD_MS`).
+     */
     public cancel(): void {
         const line = lines.get(this.serial);
         if (!line) return;

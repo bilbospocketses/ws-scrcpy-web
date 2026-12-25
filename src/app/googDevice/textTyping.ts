@@ -60,7 +60,7 @@ export interface TypeTextOptions {
     onProgress?: ((sent: number) => void) | undefined;
     /** Ends it at once; the piece that is on its way may still arrive, in part or whole. */
     signal?: AbortSignal | undefined;
-    /** Called when it is ended that way, to have the device stop too. */
+    /** Called when it is ended that way, to have the server stop too. The device still types the piece it has. */
     cancel?: (() => void) | undefined;
 }
 
