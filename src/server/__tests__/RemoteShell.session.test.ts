@@ -1130,7 +1130,7 @@ describe('RemoteShell that cannot start', () => {
 
         await waitFor(() => expect(logError).toHaveBeenCalled());
         expectLogged('TypeError');
-        expect(closed).not.toHaveBeenCalled();
+        expect(closed.mock.calls).toEqual([[SHELL_FAILED]]);
     });
 
     it('logs the kind alone when adb is stopped, whose error quotes the arguments, and starts nothing', async () => {

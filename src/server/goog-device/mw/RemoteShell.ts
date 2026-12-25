@@ -29,6 +29,10 @@ const MAX_TERMINAL_SIDE = 1000;
 /** The shell window shows this to the user. */
 const TERMINAL_FAILED_REASON = "the shell's terminal has failed; close this window and open the shell again";
 
+const CANNOT_START = 'the shell cannot start';
+/** For an error whose text is not for the user: it can quote the message, or hold a path. */
+const SEE_LOG = `${CANNOT_START}; the server's log says more`;
+
 /** How long, and how much of, what the user types is held for the device's first text. */
 const INPUT_HOLD_MS = 5_000;
 const INPUT_HOLD_LENGTH = 64 * 1024;
@@ -420,8 +424,12 @@ export class RemoteShell extends Mw {
             } catch (error) {
                 // The message was fine: only this shell fails, not the connection it shares.
                 // Its text is ours when node-pty is missing; any other can quote the message.
-                const text = error instanceof NodePtyMissing ? error.message : describeError(error);
-                RemoteShell.log.error(`the shell cannot start: ${text}`);
+                const isMissing = error instanceof NodePtyMissing;
+                RemoteShell.log.error(`the shell cannot start: ${isMissing ? error.message : describeError(error)}`);
+                // Its window shows this. A channel left open would take the next key for a message it
+                // cannot read, and that ends the whole connection. (Refused by a stopped adb, it is
+                // closed already, and this does nothing.)
+                this.ws.close(SHELL_FAILED, closeReason(isMissing ? `${CANNOT_START}: ${error.message}` : SEE_LOG));
                 return;
             }
             this.initialized = true;

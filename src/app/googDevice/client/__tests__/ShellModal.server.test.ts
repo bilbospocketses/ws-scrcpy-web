@@ -13,6 +13,8 @@ const fake = vi.hoisted(() => ({
     sockets: new Map<string, unknown>(),
     resizeCallbacks: [] as Array<() => void>,
     spawn: vi.fn(),
+    /** Why the server has no node-pty, when it has none. */
+    missing: undefined as string | undefined,
 }));
 
 vi.mock('@xterm/xterm', () => ({
@@ -40,7 +42,8 @@ vi.mock('../../../../server/Logger', () => {
 });
 vi.mock('../../../../server/Config', () => ({ Config: { getInstance: () => ({ adbPath: 'adb' }) } }));
 vi.mock('../../../../server/NodePtyResolver', () => ({
-    getNodePty: () => ({ available: true, pty: { spawn: fake.spawn } }),
+    getNodePty: () =>
+        fake.missing ? { available: false, reason: fake.missing } : { available: true, pty: { spawn: fake.spawn } },
 }));
 
 import { ChannelCode } from '../../../../common/ChannelCode';
@@ -157,6 +160,7 @@ afterEach(() => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
     fake.sockets.clear();
+    fake.missing = undefined;
     document.body.replaceChildren();
 });
 
@@ -181,6 +185,32 @@ describe('the shell window, once the server has closed its shell', () => {
 
         expect(fake.spawn).not.toHaveBeenCalled();
         expect(messages()).toEqual(['adb is stopped while the server shuts down or an update replaces files']);
+    });
+
+    it.each<[string, () => void, string]>([
+        [
+            'node-pty is missing',
+            () => {
+                fake.missing = 'no-seed-package';
+            },
+            'the shell cannot start: node-pty not available: no-seed-package',
+        ],
+        [
+            'the terminal cannot be created, without quoting the error',
+            () =>
+                fake.spawn.mockImplementation(() => {
+                    throw new Error('cannot run serial-1');
+                }),
+            "the shell cannot start; the server's log says more",
+        ],
+    ])('says why when %s', async (_what, breakIt, message) => {
+        modal.close();
+        vi.mocked(console.log).mockClear();
+        breakIt();
+        await openWindow();
+        await shellClosed();
+
+        expect(messages()).toEqual([message]);
     });
 
     // A shell ends with the code of its last command, so an ordinary `exit` can bring any code.

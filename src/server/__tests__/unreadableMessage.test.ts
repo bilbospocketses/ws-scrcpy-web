@@ -43,6 +43,7 @@ vi.mock('../goog-device/services/ControlCenter', () => {
 
 import { ACTION } from '../../common/Action';
 import { ChannelCode } from '../../common/ChannelCode';
+import { SHELL_FAILED } from '../../common/ShellCloseCode';
 import { Message } from '../../packages/multiplexer/Message';
 import { MessageType } from '../../packages/multiplexer/MessageType';
 import { Multiplexer } from '../../packages/multiplexer/Multiplexer';
@@ -286,6 +287,29 @@ describe('what stays as it was', () => {
         expect(client.closed).toBeUndefined();
         expect(lines().join()).toContain('node-pty not available');
         expect(lines().join()).toMatch(/a command of \d+ bytes failed/);
+    });
+
+    it('a shell that cannot start ends alone, although a key is typed into it', async () => {
+        const client = await connect();
+        const other = await client.channel('TEST');
+        const shell = await client.channel(ChannelCode.SHEL);
+        const ends: Array<[number, string]> = [];
+        shell.addEventListener('close', ({ code, reason }) => ends.push([code, reason]));
+        shell.send(JSON.stringify({ id: 1, type: 'shell', data: { type: 'start', udid: CONTENT } }));
+        // Typed before the window can know: the key is on its way already.
+        shell.send('a');
+
+        let answer = '';
+        other.addEventListener('message', ({ data }) => {
+            answer = data;
+        });
+        other.send('echo after');
+        await waitFor(() => expect([answer, client.closed]).not.toEqual(['', undefined]));
+
+        expect(client.closed).toBeUndefined();
+        expect(answer).toBe('echo after');
+        expect(ends).toEqual([[SHELL_FAILED, 'the shell cannot start: node-pty not available: not here']]);
+        expect(lines()).toEqual([expect.stringContaining('node-pty not available: not here')]);
     });
 
     it('an error outside a message is not caught here', () => {
