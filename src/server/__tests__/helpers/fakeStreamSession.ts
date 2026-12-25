@@ -30,13 +30,17 @@ export class FakeWs extends EventEmitter {
     }
 }
 
-/** A device socket. Bytes fed before anyone listens wait for the first 'data' listener. */
+/**
+ * A device socket. Bytes fed before anyone listens wait for the first 'data'
+ * listener, and bytes fed while it is paused for resume(), as on a real one.
+ */
 export class FakeDeviceSocket extends EventEmitter {
     public destroyed = false;
     /** Every control message the server wrote, by type byte. */
     public readonly writes: number[] = [];
     public onWrite?: () => void;
     private waiting: Buffer[] = [];
+    private paused = false;
 
     constructor() {
         super();
@@ -51,9 +55,18 @@ export class FakeDeviceSocket extends EventEmitter {
     }
 
     private flush(): void {
-        while (this.waiting.length > 0 && this.listenerCount('data') > 0) {
+        while (!this.paused && this.waiting.length > 0 && this.listenerCount('data') > 0) {
             this.emit('data', this.waiting.shift()!);
         }
+    }
+
+    pause(): void {
+        this.paused = true;
+    }
+
+    resume(): void {
+        this.paused = false;
+        queueMicrotask(() => this.flush());
     }
 
     unshift(bytes: Buffer): void {

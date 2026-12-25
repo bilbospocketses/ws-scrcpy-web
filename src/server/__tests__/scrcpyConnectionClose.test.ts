@@ -76,6 +76,8 @@ class FakeWs extends EventEmitter {
 
 class FakeSocket extends EventEmitter {
     public destroyed = false;
+    /** These sockets carry no bytes of their own; the rows emit 'data' themselves. */
+    resume(): void {}
     destroy(): void {
         this.destroyed = true;
     }

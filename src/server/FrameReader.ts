@@ -43,6 +43,9 @@ export class FrameReader {
         socket.on('data', this.onData);
         socket.on('end', () => this.endCallback?.());
         socket.on('error', () => this.endCallback?.());
+        // The socket arrives paused (ScrcpyConnection.readExact). Resuming is
+        // never synchronous, so the callbacks set right after this are in time.
+        socket.resume();
     }
 
     onFrame(callback: (frame: ScrcpyFrame) => void): void {

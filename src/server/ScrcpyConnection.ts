@@ -322,8 +322,9 @@ export class ScrcpyConnection extends Mw {
      *
      * Measured 2026-09-23 on redroid 13: 5 of 8 sessions produced media frames
      * and never a single SPS/PPS or IDR. A client NAL scan agreed with the
-     * server's own counter, which is what established the packets were never
-     * sent rather than lost in forwarding.
+     * server's own counter, so they were not lost between the two. Whether the
+     * device had sent them is open: up to 0.5.13 this server could drop what
+     * arrived before the counter was in place (`readExact`).
      *
      * BOUNDED, and deliberately so. A device that will not produce config after
      * a few asks is not going to produce it on the hundredth, and an unbounded
@@ -534,6 +535,8 @@ export class ScrcpyConnection extends Mw {
                 buffer = Buffer.concat([buffer, chunk]);
                 if (buffer.length >= size) {
                     clearTimeout(timer);
+                    // As in readExact.
+                    socket.pause();
                     socket.removeListener('data', onData);
                     socket.removeListener('error', onError);
                     if (buffer.length > size) socket.unshift(buffer.subarray(size));
@@ -685,12 +688,22 @@ export class ScrcpyConnection extends Mw {
         };
     }
 
+    /**
+     * The next `size` bytes of a device socket.
+     *
+     * It leaves the socket PAUSED, and whoever reads on resumes it once its own
+     * listener is there: the next readExact, or FrameReader. Taking the listener
+     * away alone left the socket flowing, and node drops what a flowing socket
+     * receives while nobody listens, the bytes put back here included. That was
+     * how a stream lost the packets it begins with.
+     */
     private readExact(socket: net.Socket, size: number): Promise<Buffer> {
         return new Promise((resolve, reject) => {
             let buffer = Buffer.alloc(0);
             const onData = (chunk: Buffer) => {
                 buffer = Buffer.concat([buffer, chunk]);
                 if (buffer.length >= size) {
+                    socket.pause();
                     socket.removeListener('data', onData);
                     socket.removeListener('error', onError);
                     // Put back any extra bytes
@@ -706,6 +719,7 @@ export class ScrcpyConnection extends Mw {
             };
             socket.on('data', onData);
             socket.once('error', onError);
+            socket.resume();
         });
     }
 
@@ -780,9 +794,9 @@ export class ScrcpyConnection extends Mw {
             // first paint, and per-frame logging would bury them.
             const line = this.diagnostics.noteFrame(frame.type, frame.data.length);
             if (line) log.info(line);
-            // Some encoders (the SM-A515F's Exynos ones, #1019) start with
-            // media frames and never send the config packet until asked. The
-            // first non-config frame says so at once: ask for a keyframe right
+            // Some sessions (on the SM-A515F, #1019) had media frames first and
+            // no config packet until one was asked for. The first non-config
+            // frame says so at once: ask for a keyframe right
             // away (the reset brings config with it). A healthy device, whose
             // first packet IS config, never triggers this however slow it is
             // to start, which is why it is not a timer: a reset restarts the
@@ -835,6 +849,7 @@ export class ScrcpyConnection extends Mw {
         this.controlSocket!.on('data', (data: Buffer) => {
             this.sendChannel(ChannelId.DEVICE_MSG, data);
         });
+        this.controlSocket!.resume();
     }
 
     /**
