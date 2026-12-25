@@ -110,6 +110,9 @@ async function currentHttpExposure(): Promise<'open' | 'httpsOnly' | 'redirect' 
     // Non-null: only ever called after the describe-level test.skip(!LAN_ORIGIN, ...) has run.
     const api = await request.newContext({ baseURL: LAN_ORIGIN!, ignoreHTTPSErrors: true });
     try {
+        // The route answers only a caller with the token that a page load hands
+        // out; without it the 403 read as "unknown", and the test skipped itself.
+        await mintToken(api);
         const res = await api.get('/api/tls/state');
         if (!res.ok()) return null;
         const data = (await res.json().catch(() => null)) as { httpExposure?: string } | null;
