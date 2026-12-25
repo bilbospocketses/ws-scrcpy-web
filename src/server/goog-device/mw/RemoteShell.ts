@@ -194,6 +194,8 @@ export class RemoteShell extends Mw {
             env,
             encoding: null,
         });
+        // Before track(): endTerminal ends only the terminal that is set here.
+        this.term = term;
         // Through endTerminal, so that the stop of adb, a release and the exit end it once
         // between them: on Windows a second kill can close the same console twice.
         AdbDaemonManager.track(
@@ -336,7 +338,7 @@ export class RemoteShell extends Mw {
                 return;
             }
             try {
-                this.term = this.createTerminal(data);
+                this.createTerminal(data);
             } catch (error) {
                 // The message was fine: only this shell fails, not the connection it shares.
                 RemoteShell.log.error((error as Error).message);

@@ -333,6 +333,23 @@ describe.each(PLATFORMS)('RemoteShell ends its terminal exactly once on %s', (pl
 
         expect(terminal.kill).toHaveBeenCalledTimes(1);
     });
+
+    it('when adb is stopped at the moment it learns of the terminal', async () => {
+        const adb = managers.get(platform)!;
+        const track = adb.track.bind(adb);
+        const known = vi.spyOn(adb, 'track').mockImplementation((client, ended) => {
+            track(client, ended);
+            client.kill();
+        });
+        const terminal = start();
+        known.mockRestore();
+        await terminal.consoleReady;
+        expect(terminal.kill).toHaveBeenCalledTimes(1);
+
+        terminal.exit(1);
+        channel.close();
+        expect(terminal.kill).toHaveBeenCalledTimes(1);
+    });
 });
 
 // The exit comes first here. On Windows one kill() has to follow it, or node-pty
