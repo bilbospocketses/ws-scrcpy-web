@@ -78,7 +78,10 @@ function utf8Length(character: string): number {
 /**
  * The beginning of `text` to send next: at most `PIECE_MAX_BYTES` and at most
  * `maxKeyEvents`, but always one character. It ends on a whole character:
- * iterating a string yields code points, so a surrogate pair is never cut.
+ * iterating a string yields code points, so a surrogate pair is never cut. It
+ * also ends between `%` and `s`: the server types these with two commands, and
+ * where a command starts slowly, a row of them would make one piece take so long
+ * that the field looked slow.
  */
 export function nextPiece(text: string, maxKeyEvents: number): string {
     let piece = '';
@@ -87,7 +90,8 @@ export function nextPiece(text: string, maxKeyEvents: number): string {
     for (const character of text) {
         size += utf8Length(character);
         events += keyEvents(character);
-        if (piece && (size > PIECE_MAX_BYTES || events > maxKeyEvents)) break;
+        const isFull = size > PIECE_MAX_BYTES || events > maxKeyEvents;
+        if (piece && (isFull || (character === 's' && piece.endsWith('%')))) break;
         piece += character;
     }
     return piece;

@@ -52,6 +52,12 @@ describe('nextPiece', () => {
         expect(pieces('éééé', 16)).toEqual(['éé', 'éé']);
     });
 
+    it('ends between % and s, which the device types with a command of its own each', () => {
+        expect(pieces('100%sure')).toEqual(['100%', 'sure']);
+        expect(pieces('%s%s')).toEqual(['%', 's%', 's']);
+        expect(pieces('%%s % s %S')).toEqual(['%%', 's % s %S']);
+    });
+
     it('takes one character where even that is too much, so that it always gets on', () => {
         expect(pieces('éA', 1)).toEqual(['é', 'A']);
     });

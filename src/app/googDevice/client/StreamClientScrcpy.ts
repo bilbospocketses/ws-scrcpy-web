@@ -663,8 +663,8 @@ export class StreamClientScrcpy
             // Never the short way instead: that is how a long text loses characters.
             const characters = SHORT_TEXT_KEY_EVENTS / keyEvents('A');
             const reason =
-                `only short texts can be typed here, up to about ${characters} characters. for a longer one, copy it, ` +
-                'use the toolbar\'s "push host clipboard to device" button and paste on the device.';
+                `only short texts can be typed here, up to about ${characters} characters, fewer with accents. for a ` +
+                'longer one, copy it, use the toolbar\'s "push host clipboard to device" button and paste on the device.';
             return { end: 'refused', sent: 0, reason };
         }
         return typeText(text, {

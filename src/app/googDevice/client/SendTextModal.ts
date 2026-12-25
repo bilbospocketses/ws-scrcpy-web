@@ -128,7 +128,10 @@ export class SendTextModal extends Modal {
         cancel.type = 'button';
         cancel.className = 'modal-button send-text-cancel';
         cancel.textContent = 'cancel';
-        cancel.addEventListener('click', () => this.stopOrClose());
+        cancel.addEventListener('click', (event) => {
+            // The second click of a double click on stop would close the dialog, and the rest of the text with it.
+            if (event.detail <= 1) this.stopOrClose();
+        });
         footer.appendChild(cancel);
 
         const send = document.createElement('button');

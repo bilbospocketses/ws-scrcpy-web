@@ -8,24 +8,30 @@ const DROPPED_AFTER_MS = 10_000;
 /**
  * A device whose text field handles one key event per `msPerEvent`, on a clock
  * of its own. As `input text` does, a piece makes all its key events at once and
- * hands them over one by one; the answer comes when the last is through.
+ * hands them over one by one; the answer comes when the last is through. A piece
+ * with `%s` in it takes a command more for each, and each of them has to start.
  */
 function device(msPerEvent: number, startMs = 100) {
     const field = {
+        msPerEvent,
         text: '',
         elapsed: [] as number[],
         pieces: [] as string[],
         send: async (piece: string): Promise<number> => {
             field.pieces.push(piece);
-            let age = 0;
-            for (const character of piece) {
-                // A letter arrives if none of its key events was dropped.
-                const isWhole = age + (keyEvents(character) - 1) * msPerEvent < DROPPED_AFTER_MS;
-                age += keyEvents(character) * msPerEvent;
-                if (isWhole) field.text += character;
+            let took = 0;
+            for (const command of piece.split(/(?<=%)(?=s)/)) {
+                let age = 0;
+                for (const character of command) {
+                    // A letter arrives if none of its key events was dropped.
+                    const isWhole = age + (keyEvents(character) - 1) * field.msPerEvent < DROPPED_AFTER_MS;
+                    age += keyEvents(character) * field.msPerEvent;
+                    if (isWhole) field.text += character;
+                }
+                took += startMs + age;
             }
-            field.elapsed.push(startMs + age);
-            return startMs + age;
+            field.elapsed.push(took);
+            return took;
         },
     };
     return field;
@@ -59,6 +65,56 @@ describe('typeText', () => {
             expect(result).toEqual({ end: 'done', sent: text.length });
             expect(Math.max(...field.elapsed), 'far from the ten seconds').toBeLessThan(DROPPED_AFTER_MS / 2);
         });
+    });
+
+    it('types a row of %s whole where `input` starts slowly, and does not call the field slow', async () => {
+        const text = `INSERT INTO people VALUES (${'%s'.repeat(8)}) -- ${'a note '.repeat(20)}`;
+        const field = device(1000 / 174, 1500);
+
+        const result = await typeText(text, { send: field.send });
+
+        expect(result).toEqual({ end: 'done', sent: text.length });
+        expect(field.text).toBe(text);
+        expect(field.pieces.join('')).toBe(text);
+    });
+
+    it.each([3000, 4000, 6000])(
+        'keeps the size of the first piece where `input` takes %i ms to start',
+        async (startMs) => {
+            const field = device(1000 / 174, startMs);
+
+            const result = await typeText(LONG, { send: field.send });
+
+            expect(result).toEqual({ end: 'done', sent: LONG.length });
+            expect(field.text).toBe(LONG);
+            // 50 key events, 25 of these characters; only the last piece may be shorter.
+            expect(Math.min(...field.pieces.slice(0, -1).map((piece) => piece.length))).toBeGreaterThanOrEqual(25);
+        },
+    );
+
+    describe('a field that takes fewer than 5 key events a second', () => {
+        it.each([
+            ['from the start, 4.8 a second', 208, 208],
+            ['from the start, 2 a second', 500, 500],
+            ['after a fast beginning', 6, 210],
+            ['after a slow beginning', 150, 210],
+        ])(
+            '%s: ends as slow, never as done, and only the last piece may lack something',
+            async (_name, first, then) => {
+                const field = device(first);
+                const result = await typeText(LONG, {
+                    send: async (piece) => {
+                        if (field.pieces.length === 3) field.msPerEvent = then;
+                        return field.send(piece);
+                    },
+                });
+                const last = field.pieces.at(-1)!;
+                const sent = field.pieces.join('');
+                expect(result).toEqual({ end: 'slow', sent: sent.length, unsure: last.length });
+                expect(sent.length).toBeLessThan(LONG.length);
+                expect(field.text.startsWith(sent.slice(0, -last.length)), 'all before it is there').toBe(true);
+            },
+        );
     });
 
     it('would lose characters if it were sent at once (control)', async () => {

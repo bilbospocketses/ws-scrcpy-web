@@ -1104,6 +1104,63 @@ describe('while the text is being typed', () => {
         expect(texts(sent).join(''), 'what is in the box').toBe(LONG.slice(soFar.length));
     });
 
+    describe('the stop button', () => {
+        /** A click as the mouse makes it: `detail` counts the clicks made in quick succession. */
+        const click = (button: HTMLElement, detail: number) =>
+            button.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail }));
+
+        it('does not close the dialog on the second click of a double click', async () => {
+            const { dialog, sent, status, textarea, button } = await typing();
+            const stop = button('stop')!;
+            const onItsWay = texts(sent)[0]!;
+            click(stop, 1);
+            click(stop, 2);
+            await waitFor(() => expect(status.textContent).toMatch(/^stopped/));
+            // Slower, when the button already says something else.
+            click(stop, 2);
+            click(stop, 3);
+
+            expect(findDialog()).toBe(dialog);
+            expect(textarea.value).toBe(LONG);
+            expect(status.textContent).toContain(`its first ${onItsWay.length} may be on the device already`);
+        });
+
+        it('stops on one click, and closes on another', async () => {
+            const { dialog, status, button } = await typing();
+            click(button('stop')!, 1);
+            await waitFor(() => expect(status.textContent).toMatch(/^stopped/));
+            expect(findDialog()).toBe(dialog);
+            click(button('cancel')!, 1);
+            expect(findDialog()).toBeNull();
+        });
+
+        it.each(['Enter', 'Space'])('works with %s, once to stop and once to close', async (code) => {
+            const { dialog, status, button } = await typing();
+            for (const [name, isLast] of [
+                ['stop', false],
+                ['cancel', true],
+            ] as const) {
+                const target = button(name)!;
+                target.focus();
+                const down = key('keydown', target, code);
+                const up = key('keyup', target, code);
+                expect(down.defaultPrevented || up.defaultPrevented, 'the key should press the button').toBe(false);
+                // What the browser makes of it: a click that counts none.
+                click(target, 0);
+                if (!isLast) await waitFor(() => expect(status.textContent).toMatch(/^stopped/));
+                expect(findDialog()).toBe(isLast ? null : dialog);
+            }
+        });
+
+        it('leaves escape as it was: twice closes', async () => {
+            const { dialog } = await typing();
+            pressEscape(dialog);
+            expect(findDialog()).toBe(dialog);
+            pressEscape(dialog);
+            expect(findDialog()).toBeNull();
+        });
+    });
+
     it('closes on a second escape, also one the page is not asked about, and can be opened again', async () => {
         const { dialog, holder, sent, next } = await typing();
         pressEscape(dialog);
@@ -1238,8 +1295,8 @@ describe('a text the dialog does not take', () => {
         await waitFor(() => expect(status.textContent).toMatch(/^not sent/));
         const clipboardButton = holder.querySelector<HTMLButtonElement>('button[title^="push host clipboard"]')!;
         expect(status.textContent).toBe(
-            'not sent: only short texts can be typed here, up to about 50 characters. for a longer one, copy it, use the ' +
-                `toolbar's "${clipboardButton.title}" button and paste on the device.`,
+            'not sent: only short texts can be typed here, up to about 50 characters, fewer with accents. for a longer ' +
+                `one, copy it, use the toolbar's "${clipboardButton.title}" button and paste on the device.`,
         );
         expect(status.hidden).toBe(false);
         expect(textarea.value).toBe(long);

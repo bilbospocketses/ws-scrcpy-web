@@ -42,7 +42,12 @@ export function isShortText(text: string): boolean {
 /** What one piece should take. Far below the limit above, so that a field may get three times slower at once. */
 const TARGET_MS = 3000;
 
-/** The first piece, sent before the speed is known: safe in a field of 3 characters per second. */
+/**
+ * The first piece, sent before the speed is known, and the smallest one later:
+ * whole in a field of 6 key events a second, and a slower one is told of. Most
+ * of the time of a small piece may be the start of the command, so a yet smaller
+ * one would not be quicker.
+ */
 const FIRST_KEY_EVENTS = 50;
 
 /** One quick piece says little about the next, so the size grows at most this much at a time. */
@@ -108,7 +113,8 @@ export async function typeText(
         sent += piece.length;
         if (elapsedMs >= STALE_AFTER_MS) return { end: 'slow', sent, unsure: piece.length };
         onProgress?.(sent);
-        budget = countKeyEvents(piece) * Math.min(MAX_GROWTH, TARGET_MS / Math.max(1, elapsedMs));
+        const growth = Math.min(MAX_GROWTH, TARGET_MS / Math.max(1, elapsedMs));
+        budget = Math.max(FIRST_KEY_EVENTS, countKeyEvents(piece) * growth);
     }
     return { end: 'done', sent };
 }
