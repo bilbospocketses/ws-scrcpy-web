@@ -109,11 +109,60 @@ describe('a delete that takes longer than other commands may', () => {
     });
 });
 
+describe('a delete whose device goes away', () => {
+    const lost = (stderr: string): AdbExecError =>
+        new AdbExecError('exit', 'adb', ['shell'], Object.assign(new Error('Command failed: adb'), { stderr }));
+
+    it.each<[string, () => Promise<string>, object]>([
+        [
+            'without a word, before Android 7',
+            async () => '',
+            { error: 'the device gave no answer; part of it may be deleted', unsure: true },
+        ],
+        [
+            'without a word, from Android 7 on',
+            async () => {
+                throw lost('');
+            },
+            { error: 'the device gave no answer; part of it may be deleted', unsure: true },
+        ],
+        [
+            'because its adb was killed',
+            async () => {
+                const cause = Object.assign(new Error('Command failed: adb'), { stderr: '', signal: 'SIGABRT' });
+                throw new AdbExecError('unknown', 'adb', ['shell'], cause);
+            },
+            { error: 'the device gave no answer; part of it may be deleted', unsure: true },
+        ],
+        [
+            'though it was never asked, because adb did not start',
+            async () => {
+                throw new AdbExecError('exit', 'adb', ['start-server'], new Error('port 5037 is taken'));
+            },
+            { error: 'port 5037 is taken' },
+        ],
+        [
+            'before the delete began',
+            async () => {
+                throw lost("adb: device 'serial-1' not found\n");
+            },
+            { error: "adb: device 'serial-1' not found" },
+        ],
+    ])('says what is known: %s', async (_when, answer, expected) => {
+        setup();
+        vi.spyOn(AdbClient.prototype, 'shell').mockImplementation(answer);
+        const r = makeReqRes('POST', '/api/devices/files/delete', { udid: 'serial-1', paths: ['/x/y/many'] });
+        await new DeviceDiscoveryApi().handle(r.req, r.res);
+        expect(r.getStatus()).toBe(207);
+        expect(r.getJson()).toEqual({ success: false, errors: [{ path: '/x/y/many', ...expected }] });
+    });
+});
+
 describe('a delete that the device does not confirm', () => {
     const UNKNOWN = 'refused: the device did not say where this folder really is';
 
     it.each<[string, string, string]>([
-        ['no answer', '', UNKNOWN],
+        ['no answer', '', 'the device gave no answer; part of it may be deleted'],
         ['an answer that is not one', 'hello', 'hello'],
         ['a folder it cannot place', 'unknown', UNKNOWN],
         ['a protected folder', 'protected /data', 'refusing to delete a protected root: /data'],
@@ -125,8 +174,34 @@ describe('a delete that the device does not confirm', () => {
         ['a folder it cannot enter', '/system/bin/sh: cd: /x/y: Permission denied', 'Permission denied'],
         ['a folder that is gone', '/system/bin/sh: cd: /x/y: No such file or directory', 'No such file or directory'],
         ['a file it cannot remove', 'rm: ./a.txt: Read-only file system', 'Read-only file system'],
-        ['a file inside that it cannot remove', 'rm: inner: Permission denied', 'rm: inner: Permission denied'],
+        // Android's `rm` names a file inside by its bare name, and the item itself as it was given: with `./`.
+        [
+            'a file inside that it cannot remove',
+            'rm: inner: Permission denied',
+            'rm: inner: Permission denied; the rest of it may be deleted',
+        ],
+        [
+            'a file inside that is called the same as its folder',
+            'rm: a.txt: Permission denied',
+            'rm: a.txt: Permission denied; the rest of it may be deleted',
+        ],
+        ['the folder itself, whatever is in it', 'rm: ./a.txt: Directory not empty', 'Directory not empty'],
+        [
+            'a file inside a folder, where rm goes on with the rest',
+            'rm: ./a.txt/locked: Permission denied',
+            'rm: ./a.txt/locked: Permission denied; the rest of it may be deleted',
+        ],
         ['a word that only looks like yes', 'rm: ./a.txt: deleted', 'deleted'],
+        [
+            'a protected folder whose name ends like a yes',
+            'protected /data/x\ndeleted',
+            'refusing to delete a protected root: /data/x\ndeleted',
+        ],
+        [
+            'a whole card whose name ends like a yes',
+            'volume /storage/x\ndeleted',
+            "refusing to delete a whole SD card, USB drive or other storage: /storage/x\ndeleted. Select what is on it instead, or format it in the phone's settings",
+        ],
     ])('is reported as failed: %s', async (_what, answer, error) => {
         setup();
         vi.spyOn(AdbClient.prototype, 'shell').mockResolvedValue(answer);
@@ -206,6 +281,8 @@ describe.runIf(process.platform === 'linux')('where a delete reaches on the devi
         ['/mnt/user/0/emulated', '10', true],
         ['/mnt/user/12345/emulated', '11', true],
         ['/mnt/user/10', 'emulated', true],
+        ['/storage/self', 'primary', true],
+        ['/storage/self', 'other', false],
         ['/data/media', '100000', false],
         ['/data/media', '1 0', false],
         ['/data/media/10', 'x', false],
@@ -229,6 +306,7 @@ describe.runIf(process.platform === 'linux')('where a delete reaches on the devi
         ['/storage', 'public:179,1', true],
         ['/storage', 'sdcard0', true],
         ['/storage', 'a\nb', true],
+        ['/storage', 'x\ndeleted', true],
         ['/storage', '*', true],
         ['/mnt', 'external_sd', true],
         ['/mnt/media_rw', '1234-ABCD', true],

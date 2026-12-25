@@ -4,6 +4,8 @@ const DELETED = 'deleted';
 const PROTECTED = 'protected ';
 const VOLUME = 'volume ';
 const UNKNOWN = 'unknown';
+/** The connection ended before the command did, which always says something. */
+export const NO_ANSWER = 'the device gave no answer; part of it may be deleted';
 /** The number of a user of the phone, one to five digits, as patterns of the shell's `case`. */
 const USER = [1, 2, 3, 4, 5].map((digits) => '[0-9]'.repeat(digits)).join('|');
 
@@ -26,8 +28,8 @@ const USER = [1, 2, 3, 4, 5].map((digits) => '[0-9]'.repeat(digits)).join('|');
  * would make it longer than the 4096 bytes that an Android before 7 takes.
  *
  * What it says comes on one stream and with exit code 0, because an Android before 7
- * has neither a second stream nor an exit code to tell: the last line is `deleted`,
- * or `deleteFailure` tells why not.
+ * has neither a second stream nor an exit code to tell: a refusal, or `deleted` as the
+ * last line, or `deleteFailure` tells why not.
  */
 export function deleteCommand(path: string): string {
     const slash = path.lastIndexOf('/');
@@ -54,11 +56,13 @@ export function deleteCommand(path: string): string {
 
 /** Why `deleteCommand` did not delete the path, from what it said; nothing if it did. Anything but its yes is a no. */
 export function deleteFailure(path: string, answer: string): string | undefined {
-    const lines = answer.split('\n').map((line) => line.replace(/\r+$/, ''));
-    if (lines.at(-1) === DELETED) return undefined;
+    // Before the yes: the name in a refusal can have a line `deleted` of its own.
     if (answer.startsWith(PROTECTED)) return refuseRoot(answer.slice(PROTECTED.length));
     if (answer.startsWith(VOLUME)) return refuseVolume(answer.slice(VOLUME.length));
-    if (answer === '' || lines[0] === UNKNOWN) {
+    const lines = answer.split('\n').map((line) => line.replace(/\r+$/, ''));
+    if (lines.at(-1) === DELETED) return undefined;
+    if (answer === '') return NO_ANSWER;
+    if (lines[0] === UNKNOWN) {
         return 'refused: the device did not say where this folder really is';
     }
     // The path is shown beside the reason, so only the reason: not the shell, the command and the name again.
@@ -67,5 +71,6 @@ export function deleteFailure(path: string, answer: string): string | undefined 
         const at = answer.indexOf(before);
         if (at >= 0) return answer.slice(at + before.length).split('\n')[0]!;
     }
-    return lines[0]!;
+    // About something inside a folder: `rm` goes on with the rest after it.
+    return lines[0]!.startsWith('rm: ') ? `${lines[0]}; the rest of it may be deleted` : lines[0]!;
 }

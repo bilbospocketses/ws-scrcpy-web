@@ -29,6 +29,8 @@ const h = vi.hoisted(() => ({
     exitTakesMs: 0,
     /** When set, a file download waits for it before it reaches the server. */
     holdDownload: undefined as Promise<void> | undefined,
+    /** When set, a delete on the device goes on until it. */
+    holdDelete: undefined as Promise<void> | undefined,
     /** Every adb process, as `run`, `kill` and `exit`, in the order it happened. */
     timeline: [] as string[],
     devices: '',
@@ -53,6 +55,7 @@ vi.mock('child_process', async (importOriginal) => {
         }
         if (command === 'start-server') await Promise.race([h.holdStart, killed]);
         if (args[2] === 'exec-out') await Promise.race([h.holdDownload, killed]);
+        if (args[2] === 'shell' && args[3]?.includes('rm -rf')) await Promise.race([h.holdDelete, killed]);
         if (command === 'devices') {
             await Promise.race([h.holdDevices, killed]);
             if (h.failDevices) throw Object.assign(new Error('adb: protocol fault'), { code: 1 });
@@ -117,6 +120,7 @@ import { SHELL_FAILED } from '../../common/ShellCloseCode';
 import { waitFor } from '../../testSupport/waitFor';
 import { AdbClient } from '../AdbClient';
 import { AdbDaemonManager } from '../AdbDaemonManager';
+import { DeviceDiscoveryApi } from '../api/DeviceDiscoveryApi';
 import { _resetPendingLabelsForTest } from '../api/pendingLabels';
 import { Config } from '../Config';
 import { EnvName } from '../EnvName';
@@ -126,6 +130,7 @@ import { Logger } from '../Logger';
 import { liveStreams } from '../liveStreams';
 import * as NodePtyResolver from '../NodePtyResolver';
 import { runGracefulShutdown } from '../shutdownHelpers';
+import { makeReqRes } from './helpers/httpMock';
 
 const env = { CONFIG: process.env[EnvName.CONFIG_PATH], DEPS: process.env['DEPS_PATH'] };
 let dir: string;
@@ -168,6 +173,7 @@ beforeEach(() => {
     h.unkillable = false;
     h.exitTakesMs = 0;
     h.holdDownload = undefined;
+    h.holdDelete = undefined;
     h.timeline.length = 0;
     h.devices = '';
     h.failDevices = false;
@@ -627,6 +633,33 @@ describe('adb stays stopped after a graceful shutdown', () => {
         expect(sent.join('')).toContain('adb is stopped');
         expect(channel.close).toHaveBeenCalled();
         expect(afterKill()).toEqual([]);
+    });
+
+    it('a delete it cuts off is not confirmed, and one it does not let start says why', async () => {
+        await center.init();
+        h.holdDelete = new Promise(() => {});
+        const { req, res, getStatus, getJson } = makeReqRes('POST', '/api/devices/files/delete', {
+            udid: 'PHONE1',
+            paths: ['/sdcard/many', '/sdcard/next'],
+        });
+        const answered = new DeviceDiscoveryApi().handle(req, res);
+        await waitFor(() => expect(h.timeline).toContain('run shell'));
+
+        await throughTheWait(shutDown);
+        await answered;
+
+        expect(h.kills).toEqual([expect.stringContaining('many')]);
+        expect(getStatus()).toBe(207);
+        expect(getJson()).toEqual({
+            success: false,
+            errors: [
+                { path: '/sdcard/many', error: 'the device gave no answer; part of it may be deleted', unsure: true },
+                {
+                    path: '/sdcard/next',
+                    error: 'adb is stopped while the server shuts down or an update replaces files',
+                },
+            ],
+        });
     });
 
     it('a terminal, which runs adb by itself, is refused too, and its window is told', async () => {

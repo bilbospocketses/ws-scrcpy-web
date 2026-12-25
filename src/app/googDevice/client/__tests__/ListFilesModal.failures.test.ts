@@ -305,11 +305,53 @@ describe('several transfers that fail', () => {
         }
     });
 
-    it('start anew once the message is gone', () => {
+    const succeed = (name: string): void => {
+        const command = device.take('RECV', `${TMP}/${name}`);
+        command.data('x');
+        command.done();
+        command.close();
+    };
+    /** One more, by its button. */
+    const start = (name: string): void => el(`[data-path="${TMP}/${name}"] .list-files-action-download`).click();
+
+    it('are named together for as long as others are running, however far apart they fail', () => {
         fail('v1.mp4', BIG);
         vi.advanceTimersByTime(10_000);
+        expect(count()).not.toContain('failed');
+        vi.advanceTimersByTime(60 * 60_000);
         fail('v2.mp4', BIG);
-        expect(count()).toBe(`download failed: v2.mp4: ${BIG}`);
+        expect(count()).toBe(`2 downloads failed: v1.mp4, v2.mp4: ${BIG}`);
+    });
+
+    it.each([
+        ['fails too', (): void => fail('v4.mp4', BIG)],
+        ['is saved', (): void => succeed('v4.mp4')],
+    ])('are forgotten 10 seconds after the last one %s', (_how, endLast) => {
+        vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+        vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: () => 'blob:x', revokeObjectURL: () => {} }));
+        fail('v1.mp4', BIG);
+        succeed('v2.mp4');
+        succeed('v3.mp4');
+        vi.advanceTimersByTime(30_000);
+        endLast();
+        vi.advanceTimersByTime(9_999);
+        expect(modal['failedTransfers']).not.toEqual([]);
+        vi.advanceTimersByTime(1);
+        expect(modal['failedTransfers']).toEqual([]);
+        start('v2.mp4');
+        fail('v2.mp4', 'Permission denied');
+        expect(count()).toBe('download failed: v2.mp4: Permission denied');
+    });
+
+    it('are kept when another has begun within those 10 seconds', () => {
+        for (const name of ['v1.mp4', 'v2.mp4', 'v3.mp4', 'v4.mp4']) fail(name, BIG);
+        vi.advanceTimersByTime(5_000);
+        start('v1.mp4');
+        vi.advanceTimersByTime(60_000);
+        fail('v1.mp4', 'Permission denied');
+        expect(count()).toContain('5 downloads failed: ');
+        vi.advanceTimersByTime(10_000);
+        expect(modal['failedTransfers']).toEqual([]);
     });
 
     it('are not taken off the screen by a delete that fails too', async () => {
