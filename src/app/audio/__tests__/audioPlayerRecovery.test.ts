@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AudioPlayer, MAX_DECODER_ERRORS_IN_A_ROW } from '../AudioPlayer';
+import { documentListeners, own, stopOwnedPlayers } from './ownedPlayers';
 
 /**
  * One rejected packet must not end the sound.
@@ -146,7 +147,7 @@ async function push(player: AudioPlayer, ...firstBytes: number[]): Promise<void>
 }
 
 async function started(codec: string): Promise<AudioPlayer> {
-    const player = new AudioPlayer(codec);
+    const player = own(new AudioPlayer(codec));
     await player.start();
     return player;
 }
@@ -180,6 +181,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+    stopOwnedPlayers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
 });
@@ -390,7 +392,7 @@ describe.each(['aac', 'flac'])('AudioPlayer config packets (%s)', (codec) => {
 
 describe.each(['before', 'after'])('AudioPlayer with an empty first config packet, %s start()', (when) => {
     async function startedWithEmptyConfig(codec: string): Promise<AudioPlayer> {
-        const player = new AudioPlayer(codec);
+        const player = own(new AudioPlayer(codec));
         if (when === 'before') player.pushFrame(new Uint8Array(0), 0n, true);
         await player.start();
         if (when === 'after') player.pushFrame(new Uint8Array(0), 0n, true);
@@ -435,7 +437,7 @@ describe('AudioPlayer.stop() while start() is loading the worklet', () => {
     });
 
     it('start() ends quietly and leaves no decoder or open context', async () => {
-        const player = new AudioPlayer('opus');
+        const player = own(new AudioPlayer('opus'));
         const starting = player.start();
         player.stop();
         FakeAudioContext.created[0]!.finishModule();
@@ -446,7 +448,7 @@ describe('AudioPlayer.stop() while start() is loading the worklet', () => {
     });
 
     it('start() ends quietly when the closed context fails the load', async () => {
-        const player = new AudioPlayer('opus');
+        const player = own(new AudioPlayer('opus'));
         const starting = player.start();
         player.stop();
         FakeAudioContext.created[0]!.failModule(new Error('context closed'));
@@ -456,14 +458,14 @@ describe('AudioPlayer.stop() while start() is loading the worklet', () => {
     });
 
     it('a load that fails on a running player still rejects', async () => {
-        const starting = new AudioPlayer('opus').start();
+        const starting = own(new AudioPlayer('opus')).start();
         FakeAudioContext.created[0]!.failModule(new Error('no worklet'));
 
         await expect(starting).rejects.toThrow('no worklet');
     });
 
     it('a restart gets the only decoder', async () => {
-        const player = new AudioPlayer('opus');
+        const player = own(new AudioPlayer('opus'));
         const first = player.start();
         player.stop();
         const second = player.start();
@@ -475,4 +477,15 @@ describe('AudioPlayer.stop() while start() is loading the worklet', () => {
         expect(decoders()[0]!.state).toBe('closed');
         expect(FakeAudioContext.created.map((c) => c.state)).toEqual(['closed', 'closed']);
     });
+});
+
+// Last on purpose: it starts by looking at what the rows above have left behind.
+it('no row leaves a listener on the document', async () => {
+    expect(documentListeners()).toEqual([]);
+
+    const player = own(new AudioPlayer('raw'));
+    await player.start();
+    expect(documentListeners()).toHaveLength(4);
+    player.stop();
+    expect(documentListeners()).toEqual([]);
 });

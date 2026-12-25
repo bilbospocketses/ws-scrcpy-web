@@ -292,6 +292,7 @@ describe('sound the browser has paused comes back with a click or a key', () => 
         expect(context.state).toBe('running');
 
         const player = new AudioPlayer('raw');
+        stops.push(() => player.stop());
         await player.start();
         FakeAudioContext.created.at(-1)!.refuses = true;
         await expect(player.resume()).resolves.toBeUndefined();
@@ -359,6 +360,7 @@ describe('no listener is left on the document', () => {
         const before = [...listening].sort();
         FakeAudioContext.loadFails = true;
         const player = new AudioPlayer('raw');
+        stops.push(() => player.stop());
 
         await expect(player.start()).rejects.toThrow('no worklet');
 

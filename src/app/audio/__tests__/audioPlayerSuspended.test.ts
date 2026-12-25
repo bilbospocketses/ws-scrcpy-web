@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AudioPlayer } from '../AudioPlayer';
 import { createPcmProcessor, type PcmProcessor } from './createPcmProcessor';
+import { documentListeners, own, stopOwnedPlayers } from './ownedPlayers';
 
 /**
  * A browser suspends an AudioContext: before the first click in the page, and
@@ -99,6 +100,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+    stopOwnedPlayers();
     vi.unstubAllGlobals();
 });
 
@@ -108,7 +110,7 @@ describe.each(['raw', 'opus'])('AudioPlayer while the AudioContext is suspended 
 
     beforeEach(async () => {
         sent = 0;
-        player = new AudioPlayer(codec);
+        player = own(new AudioPlayer(codec));
         await player.start();
     });
 
@@ -275,4 +277,15 @@ describe.each(['raw', 'opus'])('AudioPlayer while the AudioContext is suspended 
 
         expect(hear(1)).toEqual(blocks(before + 1, sent));
     });
+});
+
+// Last on purpose: it starts by looking at what the rows above have left behind.
+it('no row leaves a listener on the document', async () => {
+    expect(documentListeners()).toEqual([]);
+
+    const player = own(new AudioPlayer('raw'));
+    await player.start();
+    expect(documentListeners()).toHaveLength(4);
+    player.stop();
+    expect(documentListeners()).toEqual([]);
 });
