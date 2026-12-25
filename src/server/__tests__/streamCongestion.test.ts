@@ -182,6 +182,21 @@ describe('StreamCongestion', () => {
         expect(c.video('frame', LOW).send).toBe(true);
     });
 
+    it('a gap the keyframe has closed does not count for a later backlog of sound only', () => {
+        const c = make();
+        c.video('frame', HIGH + 1);
+        c.video('frame', LOW);
+        c.video('keyframe', 0); // the picture is whole again
+        c.audio('frame', HIGH + 1);
+
+        const drained = c.audio('frame', LOW);
+
+        expect(drained.requestKeyframe).toBe(false);
+        expect(drained.events).toMatchObject([{ type: 'drained', videoShed: 0, awaitingKeyframe: false }]);
+        expect(c.state).toBe('flowing');
+        expect(c.video('frame', 0).send).toBe(true);
+    });
+
     it('a gap left from the backlog before still counts, even if the second one shed only audio', () => {
         const c = make();
         c.video('frame', HIGH + 1);
