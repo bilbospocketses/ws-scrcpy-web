@@ -611,6 +611,29 @@ describe('the connect window', () => {
             });
         });
 
+        for (const [what, body, answer] of [
+            ['a refused withdraw is logged and answered like any other name', { label: '' }, { nameSaved: false }],
+            ['a connect that sends no name stays silent, also when the store refuses to take one back', {}, {}],
+        ] as const) {
+            it(what, async () => {
+                setup();
+                saveName(OTHER, 'old');
+                await connectFails({ address: A, serial: OTHER, label: 'typed' });
+                plug(A, SERIAL);
+                const logged = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+                const store = Config.getInstance().db.devices;
+                const refused = vi.spyOn(store, 'setLabel').mockImplementation(() => {
+                    throw new Error('attempt to write a readonly database');
+                });
+                expect(await send('POST', '/api/devices/connect', { address: A, ...body })).toEqual({
+                    status: 200,
+                    json: { success: true, message: `connected to ${A}`, ...answer },
+                });
+                expect(refused).toHaveBeenCalledWith(IMPLICIT_ADMIN_ID, OTHER, 'old');
+                expect(JSON.stringify(logged.mock.calls).includes('the name was not saved')).toBe('label' in body);
+            });
+        }
+
         it('a connect without a name, or with one that is saved, answers as before', async () => {
             setup();
             plug(C, SERIAL);

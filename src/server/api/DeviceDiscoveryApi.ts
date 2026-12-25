@@ -194,13 +194,15 @@ export class DeviceDiscoveryApi {
                 // it does not.
                 const typed = nextOrder();
                 // A name the store refuses does not stop the connect: it is
-                // logged, and the answer says so (`nameSaved`).
+                // logged, and the answer says so (`nameSaved`). That goes for an
+                // empty one too, which withdraws; only a connect that sent no
+                // name at all has nothing to say.
                 let nameRefused = false;
                 const saving = <T>(save: () => T): T | undefined => {
                     try {
                         return save();
                     } catch (err) {
-                        if (label && !nameRefused) {
+                        if (typeof label === 'string' && !nameRefused) {
                             nameRefused = true;
                             log.error(`connect ${address}: the name was not saved: ${(err as Error)?.message ?? err}`);
                         }
