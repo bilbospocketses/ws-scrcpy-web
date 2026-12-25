@@ -39,10 +39,15 @@ export const AudioSettingsStore = {
      * or (c) the cached value fails the StoredAudioSettings shape check.
      * Callers must ensure settingsService.hydrateDevice(udid) has resolved
      * before calling load to get a meaningful result.
+     *
+     * An empty codec reads as opus, the default: up to 0.5.13 the config-stream
+     * dialog could save before its probe had filled the codec list, and
+     * rejecting that row lost the enable and source choices with it.
      */
     load(udid: string): StoredAudioSettings | null {
         const raw = settingsService.getDeviceAudio(udid);
-        return isValidStored(raw) ? raw : null;
+        const value = raw?.['codec'] === '' ? { ...raw, codec: 'opus' } : raw;
+        return isValidStored(value) ? value : null;
     },
 
     /**

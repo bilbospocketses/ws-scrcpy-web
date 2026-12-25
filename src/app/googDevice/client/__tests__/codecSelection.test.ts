@@ -6,6 +6,8 @@ import {
     encoderMatchesCodec,
     isSoftwareEncoder,
     pickEncoderForCodec,
+    resolveSavedChoice,
+    savedCodecOf,
 } from '../codecSelection';
 
 /**
@@ -179,5 +181,78 @@ describe('pickEncoderForCodec', () => {
 
     it('returns undefined when the device has no encoder for the codec', () => {
         expect(pickEncoderForCodec([SW_AVC], 'vp9')).toBeUndefined();
+    });
+});
+
+/** Vendors put the codec in different places in the name, the last one included. */
+describe('encoderMatchesCodec matches a whole dot-separated part of the name', () => {
+    it.each([
+        ['OMX.qcom.video.encoder.avc', 'h264'],
+        ['OMX.qcom.video.encoder.hevc', 'h265'],
+        ['OMX.qcom.video.encoder.vp8', 'vp8'],
+        ['OMX.MTK.VIDEO.ENCODER.AVC', 'h264'],
+        ['c2.mtk.hevc.encoder', 'h265'],
+        ['OMX.google.h264.encoder', 'h264'],
+        ['OMX.Exynos.HEVC.Encoder', 'h265'],
+    ])('%s is an encoder for %s and for nothing else', (name, codec) => {
+        expect(CODEC_PREFERENCE.filter((c) => encoderMatchesCodec(name, c))).toEqual([codec]);
+    });
+
+    it('does not match a codec that is only part of a longer word', () => {
+        expect(encoderMatchesCodec('OMX.vendor.avcx.encoder', 'h264')).toBe(false);
+        expect(encoderMatchesCodec('OMX.vendor.xvp9.encoder', 'vp9')).toBe(false);
+    });
+});
+
+describe('savedCodecOf', () => {
+    it('is the saved codec, whatever the encoder says', () => {
+        expect(savedCodecOf({ codec: 'vp8', settings: { encoderName: SW_AVC } })).toBe('vp8');
+    });
+
+    it('is the codec of the saved encoder when no codec was stored (0.5.13)', () => {
+        expect(savedCodecOf({ settings: { encoderName: SW_AVC } })).toBe('h264');
+        expect(savedCodecOf({ settings: { encoderName: 'OMX.qcom.video.encoder.hevc' } })).toBe('h265');
+    });
+
+    it('is undefined when nothing in the row names a codec', () => {
+        expect(savedCodecOf(undefined)).toBeUndefined();
+        expect(savedCodecOf({ settings: {} })).toBeUndefined();
+        expect(savedCodecOf({ settings: { encoderName: 'OMX.vendor.mystery' } })).toBeUndefined();
+    });
+});
+
+describe('resolveSavedChoice', () => {
+    const saved = { codec: 'h264', settings: { encoderName: SW_AVC } };
+
+    it('keeps a saved codec and encoder the device still has', () => {
+        expect(resolveSavedChoice(saved, [HW_AVC, SW_AVC])).toEqual({ videoCodec: 'h264', encoderName: SW_AVC });
+    });
+
+    it('replaces an encoder that is gone, or belongs to another codec, with the best one for the codec', () => {
+        expect(
+            resolveSavedChoice({ codec: 'h264', settings: { encoderName: 'OMX.Gone.AVC' } }, [SW_AVC, HW_AVC]),
+        ).toEqual({ videoCodec: 'h264', encoderName: HW_AVC });
+        expect(resolveSavedChoice({ codec: 'h264', settings: { encoderName: HW_HEVC } }, [HW_HEVC, SW_AVC])).toEqual({
+            videoCodec: 'h264',
+            encoderName: SW_AVC,
+        });
+    });
+
+    it('keeps a blank encoder blank', () => {
+        expect(resolveSavedChoice({ codec: 'h264', settings: {} }, [HW_AVC])).toEqual({ videoCodec: 'h264' });
+    });
+
+    it('drops a codec the device has no encoder for', () => {
+        expect(resolveSavedChoice(saved, [HW_HEVC])).toBeUndefined();
+    });
+
+    it('sends the codec alone when the device encoders are unknown', () => {
+        expect(resolveSavedChoice(saved, undefined)).toEqual({ videoCodec: 'h264' });
+        // A probe that lists nothing has not said the device has nothing.
+        expect(resolveSavedChoice(saved, [])).toEqual({ videoCodec: 'h264' });
+    });
+
+    it('is undefined when no codec was saved', () => {
+        expect(resolveSavedChoice(undefined, [SW_AVC])).toBeUndefined();
     });
 });

@@ -2,10 +2,11 @@
 // Uses a fetch stub injected via vi.stubGlobal to avoid real network calls.
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { StoredVideo } from '../SettingsService';
 // We import the class (not the singleton) so each test can instantiate fresh.
 // The singleton export is tested separately in the singleton test below.
-import { DEVICE_SETTINGS_ATTEMPTS, SettingsService } from '../SettingsService';
+import { waitFor } from '../../../testSupport/waitFor';
+import type { StoredVideo } from '../SettingsService';
+import { DEVICE_SETTINGS_ATTEMPTS, HYDRATE_ATTEMPTS, SettingsService } from '../SettingsService';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -236,6 +237,51 @@ describe('SettingsService.setDeviceVideo()', () => {
         expect(consoleSpy).toHaveBeenCalled();
         consoleSpy.mockRestore();
     });
+
+    it('keeps a previously saved codec when BasePlayer writes settings + fit', async () => {
+        const svc = new SettingsService();
+        const patchBodies: string[] = [];
+        vi.stubGlobal(
+            'fetch',
+            vi.fn((_url: string, init?: RequestInit) => {
+                if (init?.method === 'PATCH') patchBodies.push(init.body as string);
+                return Promise.resolve(
+                    makeOkResponse({ video: { codec: 'vp9', settings: { bitrate: 1 }, fit: true } }),
+                );
+            }),
+        );
+
+        await svc.hydrateDevice('udid-codec');
+
+        // What BasePlayer.putVideoSettingsToStorage sends: no codec field.
+        svc.setDeviceVideo('udid-codec', { settings: { bitrate: 2 }, fit: false });
+
+        expect(svc.getDeviceVideo('udid-codec')).toEqual({
+            codec: 'vp9',
+            settings: { bitrate: 2 },
+            fit: false,
+        });
+        await new Promise((r) => setTimeout(r, 0));
+        const body = JSON.parse(patchBodies[0]!) as Record<string, unknown>;
+        expect(body).toMatchObject({ video: { codec: 'vp9', settings: { bitrate: 2 }, fit: false } });
+    });
+
+    it('a codec-only write keeps the stored settings and fit', async () => {
+        const svc = new SettingsService();
+        vi.stubGlobal(
+            'fetch',
+            makeFetchStub(() => makeOkResponse({ video: { settings: { bitrate: 7 }, fit: true } })),
+        );
+
+        await svc.hydrateDevice('udid-codec-2');
+        svc.setDeviceVideo('udid-codec-2', { codec: 'h265' });
+
+        expect(svc.getDeviceVideo('udid-codec-2')).toEqual({
+            settings: { bitrate: 7 },
+            fit: true,
+            codec: 'h265',
+        });
+    });
 });
 
 describe('SettingsService.setDeviceAudio()', () => {
@@ -365,6 +411,267 @@ describe('SettingsService.bindSerial()', () => {
             `/api/settings/device?udid=${encodeURIComponent(WIFI)}`,
             `/api/settings/device?udid=${encodeURIComponent(WIFI)}`,
         ]);
+    });
+});
+
+// ---------------------------------------------------------------------------
+// The binding moves, or the user writes, while a hydration request is out
+// ---------------------------------------------------------------------------
+
+describe('SettingsService.hydrateDevice() while things change', () => {
+    const WIFI = '10.0.0.5:5555';
+    const SERIAL = 'R5CN30ABCDE';
+    const OTHER = 'ZY22OTHER01';
+    const keyOf = (url: string) => new URL(url, 'http://x').searchParams.get('udid') as string;
+
+    /** Every request waits until the test answers it, in any order. */
+    function heldFetch() {
+        const requests: Array<{
+            key: string;
+            method: string;
+            body: string;
+            answer(body: unknown): void;
+            fail(): void;
+        }> = [];
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(
+                (url: string, init?: RequestInit) =>
+                    new Promise<Response>((resolve, reject) => {
+                        requests.push({
+                            key: keyOf(url),
+                            method: init?.method ?? 'GET',
+                            body: (init?.body as string | undefined) ?? '',
+                            answer: (body) => resolve(makeOkResponse(body)),
+                            fail: () => reject(new Error('gone')),
+                        });
+                    }),
+            ),
+        );
+        const asked = () => requests.map((r) => `${r.method} ${r.key}`);
+        const nth = async (n: number) => {
+            await waitFor(() => expect(requests.length).toBeGreaterThan(n));
+            return requests[n]!;
+        };
+        return { asked, nth };
+    }
+
+    it('has the serial’s settings ready when the serial is bound during the request', async () => {
+        const svc = new SettingsService();
+        const { asked, nth } = heldFetch();
+        const row = { video: { codec: 'vp8', fit: true }, audio: { enabled: false, source: 'mic', codec: 'aac' } };
+        const hydrated = svc.hydrateDevice(WIFI);
+        const first = await nth(0);
+        svc.bindSerial(WIFI, SERIAL);
+        first.answer(row);
+        (await nth(1)).answer(row);
+        await hydrated;
+
+        expect(asked()).toEqual([`GET ${WIFI}`, `GET ${SERIAL}`]);
+        expect(svc.getDeviceVideo(WIFI)).toEqual(row.video);
+        expect(svc.getDeviceAudio(WIFI)).toEqual(row.audio);
+    });
+
+    it('takes nothing over from the address when it is bound to another device', async () => {
+        const svc = new SettingsService();
+        const { nth } = heldFetch();
+        svc.bindSerial(WIFI, SERIAL);
+        const hydrated = svc.hydrateDevice(WIFI);
+        const first = await nth(0);
+        svc.bindSerial(WIFI, OTHER);
+        first.answer({ video: { codec: 'vp8' }, audio: { enabled: false } });
+        (await nth(1)).answer({ video: { fit: true } });
+        await hydrated;
+
+        expect(svc.getDeviceVideo(WIFI)).toEqual({ fit: true });
+        expect(svc.getDeviceAudio(WIFI)).toBeUndefined();
+    });
+
+    it('asks again for an address that lost its device, instead of reusing what it answered before', async () => {
+        const svc = new SettingsService();
+        const { asked, nth } = heldFetch();
+        const before = svc.hydrateDevice(WIFI);
+        (await nth(0)).answer({ video: { codec: 'vp8' } });
+        await before;
+        svc.bindSerial(WIFI, SERIAL);
+        svc.bindSerial(WIFI, '');
+        expect(svc.getDeviceVideo(WIFI)).toBeUndefined();
+
+        const after = svc.hydrateDevice(WIFI);
+        (await nth(1)).answer({ video: { fit: true } });
+        await after;
+        expect(asked()).toEqual([`GET ${WIFI}`, `GET ${WIFI}`]);
+        expect(svc.getDeviceVideo(WIFI)).toEqual({ fit: true });
+    });
+
+    it('drops an answer for an address that was bound and unbound while it was out', async () => {
+        const svc = new SettingsService();
+        const { nth } = heldFetch();
+        const hydrated = svc.hydrateDevice(WIFI);
+        const first = await nth(0);
+        svc.bindSerial(WIFI, SERIAL);
+        svc.bindSerial(WIFI, '');
+        first.answer({ video: { codec: 'vp8' } });
+        (await nth(1)).answer({ video: { fit: true } });
+        await hydrated;
+        expect(svc.getDeviceVideo(WIFI)).toEqual({ fit: true });
+    });
+
+    it('follows the binding when the request for the old key fails', async () => {
+        const svc = new SettingsService();
+        const { nth } = heldFetch();
+        const hydrated = svc.hydrateDevice(WIFI);
+        const first = await nth(0);
+        svc.bindSerial(WIFI, SERIAL);
+        first.fail();
+        (await nth(1)).answer({ video: { fit: true } });
+        await hydrated;
+        expect(svc.getDeviceVideo(WIFI)).toEqual({ fit: true });
+    });
+
+    it('gives up, and says why, when every answer finds another device on the address', async () => {
+        const svc = new SettingsService();
+        let device = 0;
+        const stub = vi.fn(() => {
+            svc.bindSerial(WIFI, `SERIAL${++device}`);
+            return Promise.resolve(makeOkResponse({}));
+        });
+        vi.stubGlobal('fetch', stub);
+        await expect(svc.hydrateDevice(WIFI)).rejects.toThrow(/kept changing/);
+        expect(stub).toHaveBeenCalledTimes(HYDRATE_ATTEMPTS);
+    });
+
+    it('shares one request per key between callers, also after the binding moved', async () => {
+        const svc = new SettingsService();
+        const { asked, nth } = heldFetch();
+        const both = Promise.all([svc.hydrateDevice(WIFI), svc.hydrateDevice(WIFI)]);
+        const first = await nth(0);
+        svc.bindSerial(WIFI, SERIAL);
+        first.answer({});
+        (await nth(1)).answer({ video: { fit: true } });
+        await both;
+        expect(asked()).toEqual([`GET ${WIFI}`, `GET ${SERIAL}`]);
+    });
+
+    it('keeps a write made during the request, and the saved fields it did not touch', async () => {
+        const svc = new SettingsService();
+        const { asked, nth } = heldFetch();
+        const hydrated = svc.hydrateDevice(SERIAL);
+        const get = await nth(0);
+        svc.setDeviceVideo(SERIAL, { fit: false });
+        svc.setDeviceAudio(SERIAL, { enabled: false });
+        expect(svc.getDeviceVideo(SERIAL)).toEqual({ fit: false });
+        get.answer({
+            video: { codec: 'vp8', fit: true },
+            audio: { enabled: true, source: 'mic' },
+            other: 1,
+        });
+        await hydrated;
+        expect(svc.getDeviceVideo(SERIAL)).toEqual({ codec: 'vp8', fit: false });
+        expect(svc.getDeviceAudio(SERIAL)).toEqual({ enabled: false });
+        // The server replaces a whole scope, so the video write goes out whole.
+        const patches = [await nth(1), await nth(2)].map((r) => JSON.parse(r.body) as unknown);
+        expect(patches).toEqual([{ audio: { enabled: false } }, { video: { codec: 'vp8', fit: false } }]);
+        expect(asked()).toEqual([`GET ${SERIAL}`, `PATCH ${SERIAL}`, `PATCH ${SERIAL}`]);
+    });
+
+    it('a write before any request neither drops saved fields nor stands in for the saved settings', async () => {
+        const svc = new SettingsService();
+        const { asked, nth } = heldFetch();
+        svc.setDeviceVideo(SERIAL, { fit: false });
+        const get = await nth(0);
+        const hydrated = svc.hydrateDevice(SERIAL);
+        get.answer({ video: { codec: 'vp8', fit: true }, audio: { enabled: false } });
+        await hydrated;
+        expect(svc.getDeviceVideo(SERIAL)).toEqual({ codec: 'vp8', fit: false });
+        expect(svc.getDeviceAudio(SERIAL)).toEqual({ enabled: false });
+        expect(JSON.parse((await nth(1)).body)).toEqual({ video: { codec: 'vp8', fit: false } });
+        expect(asked()).toEqual([`GET ${SERIAL}`, `PATCH ${SERIAL}`]);
+    });
+
+    it('still sends a write when the saved settings cannot be read', async () => {
+        const svc = new SettingsService();
+        const { nth } = heldFetch();
+        svc.setDeviceVideo(SERIAL, { fit: false });
+        (await nth(0)).fail();
+        expect(JSON.parse((await nth(1)).body)).toEqual({ video: { fit: false } });
+    });
+
+    it('reads a serial again after writes made while its address was unbound', async () => {
+        const svc = new SettingsService();
+        const { asked, nth } = heldFetch();
+        const USB = SERIAL;
+        svc.bindSerial(USB, SERIAL);
+        svc.bindSerial(WIFI, SERIAL);
+        const first = svc.hydrateDevice(WIFI);
+        (await nth(0)).answer({ video: { codec: 'h264' }, audio: { enabled: true } });
+        await first;
+        const usbBinding = svc.bindingOf(USB);
+
+        svc.bindSerial(WIFI, '');
+        svc.setDeviceAudio(WIFI, { enabled: false });
+        svc.bindSerial(WIFI, SERIAL);
+        // Whoever shows this device over its other connection has to read again too.
+        expect(svc.bindingOf(USB)).not.toBe(usbBinding);
+        const second = svc.hydrateDevice(WIFI);
+        (await nth(1)).answer({});
+        (await nth(2)).answer({ video: { codec: 'h264' }, audio: { enabled: false } });
+        await second;
+        expect(asked()).toEqual([`GET ${SERIAL}`, `PATCH ${WIFI}`, `GET ${SERIAL}`]);
+        expect(svc.getDeviceAudio(WIFI)).toEqual({ enabled: false });
+    });
+
+    it('waits for the write also when another connection asks for the serial', async () => {
+        const svc = new SettingsService();
+        const { asked, nth } = heldFetch();
+        svc.bindSerial(SERIAL, SERIAL);
+        svc.setDeviceAudio(WIFI, { enabled: false });
+        svc.bindSerial(WIFI, SERIAL);
+        const hydrated = svc.hydrateDevice(SERIAL);
+        // Time enough for a read that does not wait to go out.
+        await new Promise((r) => setTimeout(r, 0));
+        expect(asked()).toEqual([`PATCH ${WIFI}`]);
+        (await nth(0)).answer({});
+        (await nth(1)).answer({ audio: { enabled: false } });
+        await hydrated;
+        expect(asked()).toEqual([`PATCH ${WIFI}`, `GET ${SERIAL}`]);
+    });
+
+    it('asks nothing more when an address without writes loses its serial and gets it back', async () => {
+        const svc = new SettingsService();
+        const { asked, nth } = heldFetch();
+        svc.bindSerial(WIFI, SERIAL);
+        const first = svc.hydrateDevice(WIFI);
+        (await nth(0)).answer({ video: { codec: 'vp8' } });
+        await first;
+        // A write under the serial is no reason either: the page already has it.
+        svc.setDeviceAudio(WIFI, { enabled: false });
+        (await nth(1)).answer({});
+        svc.bindSerial(WIFI, '');
+        svc.bindSerial(WIFI, SERIAL);
+        await svc.hydrateDevice(WIFI);
+        expect(asked()).toEqual([`GET ${SERIAL}`, `PATCH ${SERIAL}`]);
+        expect(svc.getDeviceVideo(WIFI)).toEqual({ codec: 'vp8' });
+        expect(svc.getDeviceAudio(WIFI)).toEqual({ enabled: false });
+    });
+
+    it('asks for the serial only once a write made under the address has been filed', async () => {
+        const svc = new SettingsService();
+        const { asked, nth } = heldFetch();
+        const hydrated = svc.hydrateDevice(WIFI);
+        const get = await nth(0);
+        svc.setDeviceVideo(WIFI, { codec: 'vp9' });
+        svc.bindSerial(WIFI, SERIAL);
+        get.answer({ video: { codec: 'vp8', fit: true } });
+        const patch = await nth(1);
+        expect(asked()).toEqual([`GET ${WIFI}`, `PATCH ${WIFI}`]);
+        expect(JSON.parse(patch.body)).toEqual({ video: { codec: 'vp9' } });
+        patch.answer({});
+        // The server filed it under the serial it read on that address.
+        (await nth(2)).answer({ video: { codec: 'vp9' } });
+        await hydrated;
+        expect(asked()).toEqual([`GET ${WIFI}`, `PATCH ${WIFI}`, `GET ${SERIAL}`]);
+        expect(svc.getDeviceVideo(WIFI)).toEqual({ codec: 'vp9' });
     });
 });
 

@@ -32,7 +32,13 @@ import { UhidManager } from '../UhidManager';
 import { UhidMouseHandler } from '../UhidMouseHandler';
 import { ClipboardCopyPrompt } from './ClipboardCopyPrompt';
 import { ConfigureScrcpy } from './ConfigureScrcpy';
-import { chooseCodec, chooseCodecWithoutProbe } from './codecSelection';
+import {
+    type CodecChoice,
+    chooseCodec,
+    chooseCodecWithoutProbe,
+    resolveSavedChoice,
+    type SavedVideo,
+} from './codecSelection';
 import { DeviceTracker } from './DeviceTracker';
 import { RollingWindow } from './RollingWindow';
 
@@ -104,10 +110,28 @@ async function browserSupportsCodec(codec: string): Promise<boolean> {
     return (await probeDecodeSupport(codec)) ?? false;
 }
 
+/** The codec a caller names, or h264 when this browser cannot decode it. */
+async function decodableOrH264(choice: CodecChoice): Promise<CodecChoice> {
+    if (await browserSupportsCodec(choice.videoCodec)) return choice;
+    console.warn(TAG, `Requested codec "${choice.videoCodec}" is not supported by this browser, falling back to h264`);
+    return { videoCodec: 'h264' };
+}
+
+/**
+ * Whether what is saved for the device can be used here. It may have been saved
+ * in another browser; one that cannot decode it picks for itself.
+ */
+async function decodableSaved(saved: CodecChoice | undefined): Promise<CodecChoice | undefined> {
+    if (!saved || (await browserSupportsCodec(saved.videoCodec))) return saved;
+    console.warn(TAG, `Saved codec "${saved.videoCodec}" is not supported by this browser, picking another`);
+    return undefined;
+}
+
 async function detectBestCodecAndEncoder(
     udid: string,
     params: { hostname?: string | undefined; port?: number | undefined; secure?: boolean | undefined },
-): Promise<{ videoCodec: string; encoderName?: string | undefined }> {
+    savedVideo: SavedVideo | undefined,
+): Promise<CodecChoice> {
     // 1. Probe the device for available encoders
     let videoEncoders: string[] = [];
     try {
@@ -120,11 +144,22 @@ async function detectBestCodecAndEncoder(
         videoEncoders = probe.videoEncoders;
         console.log(TAG, `Probe returned encoders: ${videoEncoders.join(', ')}`);
     } catch (err) {
-        console.warn(TAG, 'Device probe failed, falling back to browser-only detection:', (err as Error).message);
+        const message = (err as Error).message;
+        const saved = await decodableSaved(resolveSavedChoice(savedVideo, undefined));
+        if (saved) {
+            console.warn(TAG, 'Device probe failed, using the saved codec without an encoder name:', message);
+            return saved;
+        }
+        console.warn(TAG, 'Device probe failed, falling back to browser-only detection:', message);
         return chooseCodecWithoutProbe(browserSupportsCodec, (message) => console.log(TAG, message));
     }
 
-    // 2. Walk the preference order for a codec the device can encode and the
+    // 2. What is saved for the device comes first, as far as the device still
+    //    has it and this browser can decode it.
+    const saved = await decodableSaved(resolveSavedChoice(savedVideo, videoEncoders));
+    if (saved) return saved;
+
+    // 3. Walk the preference order for a codec the device can encode and the
     //    browser can decode, and pick the best encoder for it.
     return chooseCodec(videoEncoders, browserSupportsCodec, (message) => console.log(TAG, message));
 }
@@ -168,6 +203,12 @@ export class StreamClientScrcpy
 
     /** Public hook — fires on async stream errors (WebSocket refused, probe failure, etc.). */
     public onErrorReceived?: ((err: Error) => void) | undefined;
+
+    /**
+     * Asked before Refresh connects a stream that has ended again. False when its
+     * place on the page belongs to another stream by now, and Refresh must do nothing.
+     */
+    public onReviveRequested?: (() => boolean) | undefined;
 
     public static registerPlayer(playerClass: PlayerClass): void {
         if (playerClass.isSupported()) {
@@ -233,6 +274,7 @@ export class StreamClientScrcpy
     ) {
         super(params);
         const { udid, player: playerName } = this.params;
+        this.keyboardWanted = params.keyboard ?? true;
         this.startStream({
             udid,
             player,
@@ -240,7 +282,29 @@ export class StreamClientScrcpy
             fitToScreen: fitToScreen ?? params.fitToScreen,
             videoSettings,
             deviceKind,
-        });
+        }).catch((err: unknown) => this.onStartFailed(err));
+    }
+
+    /**
+     * startStream gave up before there was a socket: take down what it had put
+     * on the page, then report it once, the way a failed socket is reported
+     * (onDisconnected).
+     */
+    private onStartFailed(err: unknown): void {
+        if (this.isStopping) return;
+        const failure = err instanceof Error ? err : new Error(String(err));
+        console.error(TAG, 'Stream did not start:', failure);
+        try {
+            this.stopStream();
+        } catch (stopError) {
+            // A player that was never set up may not stop; the failure is still reported.
+            console.error(TAG, 'Could not take the stream down cleanly:', stopError);
+        }
+        if (this.onErrorReceived) {
+            this.onErrorReceived(failure);
+        } else {
+            this.onDisconnectCallback?.();
+        }
     }
 
     public static override parseParameters(params: URLSearchParams): ParamsStreamScrcpy {
@@ -333,6 +397,9 @@ export class StreamClientScrcpy
             `Connected: ${meta.deviceName} ${meta.screenWidth}x${meta.screenHeight} video=${meta.videoCodec} audio=${meta.audioCodec}`,
         );
 
+        // Not for one that arrives after a stop.
+        if (this.link !== 'none') this.applyInput('ready');
+
         // Pass metadata dimensions to player as fallback (AV1 config doesn't include dimensions)
         if (this.player && 'setMetadataSize' in this.player) {
             (this.player as any).setMetadataSize(meta.screenWidth, meta.screenHeight);
@@ -380,7 +447,19 @@ export class StreamClientScrcpy
     };
 
     private isRefreshing = false;
+    /** Set once, by a stop, and never cleared: an instance runs one stream. */
     private isStopping = false;
+    /** The connection has ended and Refresh has not made a new one: the last picture may still be up. */
+    private hasEnded = false;
+    /**
+     * How far the connection is, for input: 'open' from its socket on, 'ready'
+     * once its metadata is in and the server passes control messages on.
+     */
+    private link: 'none' | 'open' | 'ready' = 'none';
+    /** What the toolbar's controls ask for, whatever the connection does. See applyInput. */
+    public keyboardWanted = true;
+    private uhidWanted = false;
+    private dpadMode = true;
 
     public onDisconnected = (ev?: CloseEvent): void => {
         // Decide failure-vs-normal FIRST, before any callback runs. The
@@ -394,14 +473,13 @@ export class StreamClientScrcpy
         // every remaining use site is optional-chained, and a live reference
         // is what let a user-initiated stop reach AudioPlayer.stop() twice.
         this.audioPlayer = undefined;
-        this.uhidKeyboard?.detach();
-        this.uhidMouse?.detach();
-        this.uhidManager?.stop();
         // Don't destroy touch handler during refresh — refreshStream manages it,
         // and a refresh is not the end of the session, so report nothing.
         if (this.isRefreshing) return;
-        this.touchHandler?.release();
-        this.touchHandler = undefined;
+        // Before the callbacks: the page may never call stop(), and an ended stream
+        // that kept listening would swallow every key pressed on it.
+        this.hasEnded = true;
+        this.applyInput('none');
         // Exactly one of the two. Without an error hook the end still has to be
         // reported, so a failure falls back to the disconnect callback.
         if (failure && this.onErrorReceived) {
@@ -419,7 +497,6 @@ export class StreamClientScrcpy
         fitToScreen,
         deviceKind,
     }: StartParams): Promise<void> {
-        this.isStopping = false;
         if (!udid) {
             throw Error(`Invalid udid value: "${udid}"`);
         }
@@ -429,7 +506,14 @@ export class StreamClientScrcpy
         // this is a cheap no-op on the modal flow (already hydrated by
         // ConfigureScrcpy.init / DeviceTracker handler) and self-sufficient on a
         // direct deep-link where no modal precedes startStream.
-        await settingsService.hydrateDevice(udid);
+        try {
+            await settingsService.hydrateDevice(udid);
+        } catch (err) {
+            if (this.isStopping) return;
+            throw err;
+        }
+        // Stopped before there was anything on the page to take down.
+        if (this.isStopping) return;
 
         this.fitToScreen = fitToScreen;
         if (!player) {
@@ -446,7 +530,6 @@ export class StreamClientScrcpy
             player = p;
         }
         this.player = player;
-        this.setTouchListeners(player);
 
         // A stalled decoder can only resynchronise on a keyframe, and keyframes
         // are scarce for every codec — h264 measured 1 in 307 frames over 24s,
@@ -461,6 +544,14 @@ export class StreamClientScrcpy
             videoSettings = player.getVideoSettings();
         }
 
+        // Resume audio on first user interaction (autoplay policy). Declared
+        // ahead of stop(), which removes it however far the start has come.
+        const resumeAudio = () => {
+            this.audioPlayer?.resume();
+            document.removeEventListener('click', resumeAudio);
+            document.removeEventListener('keydown', resumeAudio);
+        };
+
         const deviceView = document.createElement('div');
         deviceView.className = 'device-view';
         const stop = (ev?: string | Event) => {
@@ -472,14 +563,17 @@ export class StreamClientScrcpy
             this.isStopping = true;
             const parent = deviceView.parentElement;
             if (parent) parent.removeChild(deviceView);
-            this.setHandleKeyboardEvents(false);
+            // Before the socket closes, so that the removal of the virtual
+            // devices still reaches the phone.
+            this.applyInput('none');
             document.removeEventListener('click', resumeAudio);
             document.removeEventListener('keydown', resumeAudio);
             this.demuxer?.close();
             this.audioPlayer?.stop();
             this.audioPlayer = undefined;
-            if (this.player) this.player.stop();
             this.clipboardPrompt.dispose();
+            // Last: a player that was never set up may throw here.
+            if (this.player) this.player.stop();
         };
 
         this.stopFn = () => stop();
@@ -517,43 +611,41 @@ export class StreamClientScrcpy
         }
         player.setVideoSettings(videoSettings, !!fitToScreen, false);
 
-        // Resume audio on first user interaction (autoplay policy)
-        const resumeAudio = () => {
-            this.audioPlayer?.resume();
-            document.removeEventListener('click', resumeAudio);
-            document.removeEventListener('keydown', resumeAudio);
-        };
         document.addEventListener('click', resumeAudio, { once: true });
         document.addEventListener('keydown', resumeAudio, { once: true });
 
         if (this.params.videoCodec) {
             // Caller supplied a codec — verify the browser can actually decode it
-            if (!(await browserSupportsCodec(this.params.videoCodec))) {
-                console.warn(
-                    TAG,
-                    `Requested codec "${this.params.videoCodec}" is not supported by this browser, falling back to h264`,
-                );
-                this.params.videoCodec = 'h264';
-                this.params.encoderName = undefined;
-            }
+            const { videoCodec, encoderName } = this.params;
+            const choice = await decodableOrH264({ videoCodec, encoderName });
+            this.params.videoCodec = choice.videoCodec;
+            this.params.encoderName = choice.encoderName;
         } else {
-            // Auto-detect best codec + encoder (direct link without ConfigureScrcpy)
+            // The saved codec + encoder (the card's connect button), or the
+            // best ones for this device and browser
             try {
-                const detected = await detectBestCodecAndEncoder(udid, {
-                    hostname: this.params.hostname,
-                    port: this.params.port,
-                    secure: this.params.secure,
-                });
+                const detected = await detectBestCodecAndEncoder(
+                    udid,
+                    {
+                        hostname: this.params.hostname,
+                        port: this.params.port,
+                        secure: this.params.secure,
+                    },
+                    this.params.savedVideo,
+                );
                 this.params.videoCodec = detected.videoCodec;
                 if (detected.encoderName) {
                     this.params.encoderName = detected.encoderName;
                 }
             } catch (err) {
-                const e = err instanceof Error ? err : new Error(String(err));
-                this.onErrorReceived?.(e);
-                throw e;
+                if (this.isStopping) return;
+                throw err;
             }
         }
+
+        // The window can be closed while the probe is out. There was no socket
+        // to close then, so opening one now would leave a stream nobody sees.
+        if (this.isStopping) return;
 
         // Connect via ScrcpyDemuxer
         const streamUrl = this.buildStreamUrl();
@@ -565,17 +657,18 @@ export class StreamClientScrcpy
         this.demuxer.onSessionChange(this.onSessionChange);
         this.demuxer.onDisconnect(this.onDisconnected);
 
-        // Always enable keyboard capture
-        this.setHandleKeyboardEvents(true);
+        this.applyInput('open');
 
         console.log(TAG, player.getName(), udid);
     }
 
     public stopStream(): void {
-        if (this.stopFn) {
-            this.stopFn();
-            this.stopFn = undefined;
-        }
+        // Here as well as in stopFn, which does not exist until startStream has
+        // loaded the device's settings.
+        this.isStopping = true;
+        const stopFn = this.stopFn;
+        this.stopFn = undefined;
+        stopFn?.();
     }
 
     public sendMessage(message: ControlMessage): void {
@@ -650,6 +743,14 @@ export class StreamClientScrcpy
     }
 
     public refreshStream(): void {
+        // The toolbar is on the page before the first connection: until the
+        // probe has answered there is no codec to reconnect with, and
+        // startStream opens the socket itself. A stopped stream stays stopped.
+        if (!this.demuxer) return;
+        if (this.isStopping || (this.hasEnded && this.onReviveRequested?.() === false)) {
+            console.warn(TAG, 'Not refreshing: this stream was stopped, or another one has started in its place');
+            return;
+        }
         console.log(TAG, 'Refreshing stream (reconnect for fresh keyframe)');
         this.frameSizes.clear();
         this.frameSampleCount = 0;
@@ -664,6 +765,9 @@ export class StreamClientScrcpy
         if (this.demuxer) {
             this.demuxer.onDisconnect(() => {});
         }
+        // While this socket can still carry the removal of the virtual devices,
+        // and with it the release of any key they hold.
+        this.applyInput('none');
         this.demuxer?.close();
         this.audioPlayer?.stop();
         this.audioPlayer = undefined;
@@ -683,57 +787,89 @@ export class StreamClientScrcpy
         this.demuxer.onMetadata(this.onMetadata);
         this.demuxer.onSessionChange(this.onSessionChange);
         this.demuxer.onDisconnect(this.onDisconnected);
+        this.hasEnded = false;
+        this.applyInput('open');
     }
 
     public getDeviceName(): string {
         return this.deviceName;
     }
 
-    public setDpadMode(enabled: boolean): void {
-        this.touchHandler?.setDpadMode(enabled);
-    }
+    /**
+     * Attach the input the toolbar's boxes ask for to what the connection can
+     * take. The one place that does: called for every step of a connection
+     * (with its new state) and every change of a box.
+     *
+     * - From the socket on, UHID if its box is ticked, else touch and, if its
+     *   box is ticked, the keyboard. Not only from the metadata on: F5 pressed
+     *   while Refresh connects would reload the page.
+     * - Without one, nothing: the page keeps every key, and the boxes stay as
+     *   they are for the next connection.
+     *
+     * The virtual devices belong to the scrcpy-server of one connection, which
+     * takes no message before its metadata. So they are created on each one.
+     */
+    private applyInput(link?: 'none' | 'open' | 'ready'): void {
+        if (link) this.link = link;
+        const uhid = this.link !== 'none' && this.uhidWanted;
+        const injected = this.link !== 'none' && !this.uhidWanted;
 
-    public setHandleKeyboardEvents(enabled: boolean): void {
-        if (enabled) {
+        // Let go first, with whatever release that sends, and only then take over.
+        if (!uhid) this.detachUhid();
+        if (!injected) {
+            this.touchHandler?.release();
+            this.touchHandler = undefined;
+        }
+        if (injected && this.keyboardWanted) {
             KeyInputHandler.addEventListener(this);
         } else {
             KeyInputHandler.removeEventListener(this);
         }
+
+        if (injected && this.player) this.setTouchListeners(this.player);
+        if (uhid) {
+            const isNew = !this.uhidManager;
+            if (isNew) this.attachUhid();
+            if (this.link === 'ready' && (isNew || link === 'ready')) this.uhidManager?.start();
+        }
+    }
+
+    public setDpadMode(enabled: boolean): void {
+        this.dpadMode = enabled;
+        this.touchHandler?.setDpadMode(enabled);
+    }
+
+    public setHandleKeyboardEvents(enabled: boolean): void {
+        this.keyboardWanted = enabled;
+        this.applyInput();
     }
 
     public toggleUhid(enabled: boolean): void {
-        if (enabled) {
-            if (this.uhidManager) return;
-            this.uhidManager = new UhidManager((msg) => this.sendMessage(msg));
-            this.uhidManager.start();
+        this.uhidWanted = enabled;
+        this.applyInput();
+    }
 
-            this.uhidKeyboard = new UhidKeyboardHandler(this.uhidManager);
-            this.uhidKeyboard.attach();
-
-            if (this.player) {
-                this.uhidMouse = new UhidMouseHandler(this.uhidManager, this.player.getTouchableElement());
-                this.uhidMouse.attach();
-            }
-
-            // Disable existing touch handler
-            this.touchHandler?.release();
-            this.touchHandler = undefined;
-
-            // Disable existing keyboard handler
-            KeyInputHandler.removeEventListener(this);
-        } else {
-            this.uhidKeyboard?.detach();
-            this.uhidMouse?.detach();
-            this.uhidManager?.stop();
-            this.uhidKeyboard = undefined;
-            this.uhidMouse = undefined;
-            this.uhidManager = undefined;
-
-            // Re-enable touch handler
-            if (this.player) {
-                this.setTouchListeners(this.player);
-            }
+    private attachUhid(): void {
+        this.uhidManager = new UhidManager((msg) => this.sendMessage(msg));
+        this.uhidKeyboard = new UhidKeyboardHandler(this.uhidManager);
+        this.uhidKeyboard.attach();
+        if (this.player) {
+            this.uhidMouse = new UhidMouseHandler(this.uhidManager, this.player.getTouchableElement());
+            this.uhidMouse.attach();
         }
+    }
+
+    /**
+     * Give the keyboard and mouse back to the page and remove the virtual
+     * devices from the phone. Does nothing when UHID input is off.
+     */
+    private detachUhid(): void {
+        this.uhidKeyboard?.detach();
+        this.uhidMouse?.detach();
+        this.uhidManager?.stop();
+        this.uhidKeyboard = undefined;
+        this.uhidMouse = undefined;
+        this.uhidManager = undefined;
     }
 
     public onKeyEvent(event: KeyCodeControlMessage): void {
@@ -769,6 +905,7 @@ export class StreamClientScrcpy
     private setTouchListeners(player: BasePlayer): void {
         if (this.touchHandler) return;
         this.touchHandler = new FeaturedInteractionHandler(player, this);
+        this.touchHandler.setDpadMode(this.dpadMode);
     }
 
     public static createEntryForDeviceList(

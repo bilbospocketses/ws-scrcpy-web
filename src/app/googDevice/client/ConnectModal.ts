@@ -1,6 +1,6 @@
 import type { ParamsStreamScrcpy } from '../../../types/ParamsStreamScrcpy';
 import type { BasePlayer } from '../../player/BasePlayer';
-import { startStream } from '../../public/startStream';
+import { type DeviceStreamOptions, startStream } from '../../public/startStream';
 import type { StartStreamOptions, StreamHandle } from '../../public/types';
 import { Modal } from '../../ui/Modal';
 import type VideoSettings from '../../VideoSettings';
@@ -15,6 +15,8 @@ export class ConnectModal extends Modal {
         videoSettings: VideoSettings,
         deviceLabel: string,
         deviceKind?: 'phone' | 'tablet' | 'tv',
+        /** Why the stream cannot be started: shown like any failed stream, and nothing is started. */
+        failure?: Error,
     ) {
         super({ title: deviceLabel });
         this.dialog.classList.add('connect-modal');
@@ -27,13 +29,14 @@ export class ConnectModal extends Modal {
 
         const codec = normalizeCodec(params.videoCodec);
 
-        this.handle = startStream(this.bodyEl, params.udid, {
+        const options: DeviceStreamOptions = {
             host: params.hostname || undefined,
             port: params.port || undefined,
             secure: params.secure || undefined,
             pathname: params.pathname || undefined,
             codec,
             encoder: params.encoderName,
+            savedVideo: params.savedVideo,
             bitrate: videoSettings.bitrate || undefined,
             maxFps: videoSettings.maxFps || undefined,
             maxSize,
@@ -49,20 +52,27 @@ export class ConnectModal extends Modal {
             keyboard: true,
             deviceKind,
             onDisconnect: () => this.close(),
-            onError: (err) => {
-                console.error('[ConnectModal]', err);
-                // Show the error inline for a few seconds so the user sees why the stream failed
-                const errorEl = document.createElement('div');
-                errorEl.className = 'connect-modal-error';
-                errorEl.textContent = `stream failed: ${err.message}`;
-                errorEl.style.cssText =
-                    'padding: 24px; color: #f06c75; font-family: monospace; font-size: 14px; text-align: center;';
-                this.bodyEl.innerHTML = '';
-                this.bodyEl.appendChild(errorEl);
-                // Close after 4s (long enough to read, short enough not to feel stuck)
-                this.closeAfter(4000);
-            },
-        });
+            onError: (err) => this.showFailure(err),
+        };
+        if (failure) {
+            this.showFailure(failure);
+            return;
+        }
+        this.handle = startStream(this.bodyEl, params.udid, options);
+    }
+
+    private showFailure(err: Error): void {
+        console.error('[ConnectModal]', err);
+        // Show the error inline for a few seconds so the user sees why the stream failed
+        const errorEl = document.createElement('div');
+        errorEl.className = 'connect-modal-error';
+        errorEl.textContent = `stream failed: ${err.message}`;
+        errorEl.style.cssText =
+            'padding: 24px; color: #f06c75; font-family: monospace; font-size: 14px; text-align: center;';
+        this.bodyEl.innerHTML = '';
+        this.bodyEl.appendChild(errorEl);
+        // Close after 4s (long enough to read, short enough not to feel stuck)
+        this.closeAfter(4000);
     }
 
     protected buildBody(_container: HTMLElement): void {

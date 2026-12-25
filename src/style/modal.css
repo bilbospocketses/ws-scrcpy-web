@@ -422,8 +422,13 @@ dialog.modal .modal-settings button {
     white-space: nowrap;
 }
 
-dialog.modal .modal-settings button:hover {
+dialog.modal .modal-settings button:hover:not(:disabled) {
     background: var(--device-list-hover-color, hsl(218, 17%, 18%));
+}
+
+dialog.modal .modal-settings button:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
 }
 
 /* Shared confirm-dialog button (ConfirmModal, AdminConfirmModal,

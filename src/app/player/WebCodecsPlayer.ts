@@ -2,7 +2,7 @@ import type { DisplayInfo } from '../DisplayInfo';
 import Rect from '../Rect';
 import ScreenInfo from '../ScreenInfo';
 import Size from '../Size';
-import VideoSettings from '../VideoSettings';
+import type VideoSettings from '../VideoSettings';
 import { OBU_TYPE, obuType, parseAv1ConfigRecord, parseAv1SequenceHeader } from './av1-utils';
 import { BaseCanvasBasedPlayer } from './BaseCanvasBasedPlayer';
 import { BasePlayer } from './BasePlayer';
@@ -11,6 +11,7 @@ import { parseSPS, stripEmulationPrevention } from './h264-utils';
 import { HEVC_NAL_TYPE, hevcNalType, parseHevcSPS } from './h265-utils';
 import { annexBToLengthPrefixed, findFirstNaluOffset, findNaluByHeader } from './naluScanner';
 import { buildDecoderConfig, isConfiglessCodec, type VideoCodecName, WEBCODECS_CODEC_STRING } from './webCodecsConfig';
+import { WEBCODECS_PREFERRED_SETTINGS } from './webCodecsDefaults';
 
 function toHex(value: number) {
     return value.toString(16).padStart(2, '0').toUpperCase();
@@ -21,14 +22,7 @@ export class WebCodecsPlayer extends BaseCanvasBasedPlayer {
     public static override readonly playerFullName = 'connect';
     public static override readonly playerCodeName = 'webcodecs';
 
-    public static override readonly preferredVideoSettings: VideoSettings = new VideoSettings({
-        lockedVideoOrientation: -1,
-        bitrate: 8000000,
-        maxFps: 15,
-        iFrameInterval: 2,
-        bounds: new Size(0, 0),
-        sendFrameMeta: false,
-    });
+    public static override readonly preferredVideoSettings: VideoSettings = WEBCODECS_PREFERRED_SETTINGS;
 
     public static override isSupported(): boolean {
         return typeof VideoDecoder === 'function' && typeof VideoDecoder.isConfigSupported === 'function';

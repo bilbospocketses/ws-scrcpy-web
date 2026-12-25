@@ -251,8 +251,12 @@ window.onload = async (): Promise<void> => {
     await applyStoredTheme().catch((e) => console.error('[boot] applyStoredTheme failed', e));
 
     // WebCodecs player must be registered so ConnectModal can find it
-    const { WebCodecsPlayer } = await import('./player/WebCodecsPlayer');
-    StreamClientScrcpy.registerPlayer(WebCodecsPlayer);
+    // Without it nothing streams, but the device list and the saved settings
+    // still work, so a chunk that fails to load must not stop the page here.
+    await import('./player/WebCodecsPlayer').then(
+        ({ WebCodecsPlayer }) => StreamClientScrcpy.registerPlayer(WebCodecsPlayer),
+        (e: unknown) => console.error('[boot] the video player failed to load', e),
+    );
 
     const tools: Tool[] = [];
 

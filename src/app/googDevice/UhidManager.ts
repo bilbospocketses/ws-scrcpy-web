@@ -12,8 +12,8 @@ export class UhidManager {
 
     constructor(private readonly sendMessage: (msg: ControlMessage) => void) {}
 
+    /** Create both devices. Again for each scrcpy-server: they end with the one they were made on. */
     start(): void {
-        if (this.active) return;
         this.active = true;
         this.sendMessage(UhidCreateMessage.createKeyboard(UHID_KEYBOARD_ID));
         this.sendMessage(UhidCreateMessage.createMouse(UHID_MOUSE_ID));

@@ -4,23 +4,31 @@ import {
     audioDupSupported,
     audioEnabledDefault,
     defaultAudioSourceForSdk,
+    knownSdk,
 } from '../../../common/AudioDefaults';
+import { encoderNameHasPart } from '../../../common/encoderName';
 import type { ProbeResult } from '../../../common/ProbeResult';
 import type GoogDeviceDescriptor from '../../../types/GoogDeviceDescriptor';
 import type { ParamsStreamScrcpy } from '../../../types/ParamsStreamScrcpy';
 import { Attribute } from '../../Attribute';
-import { AudioSettingsStore } from '../../client/AudioSettingsStore';
+import { AudioSettingsStore, type StoredAudioSettings } from '../../client/AudioSettingsStore';
 import { DeviceProbeClient } from '../../client/DeviceProbeClient';
 import { settingsService } from '../../client/SettingsService';
 import { DisplayInfo } from '../../DisplayInfo';
-import type { PlayerClass } from '../../player/BasePlayer';
+import { BasePlayer, type PlayerClass } from '../../player/BasePlayer';
 import { CODEC_PROBE_STRINGS, probeDecodeSupport } from '../../player/webCodecsConfig';
+import { WEBCODECS_PREFERRED_SETTINGS } from '../../player/webCodecsDefaults';
 import Size from '../../Size';
 import { insecureOriginNotice, statusAfterProbe } from '../../secureContext';
 import Util from '../../Util';
 import { Modal } from '../../ui/Modal';
 import VideoSettings from '../../VideoSettings';
-import { CODEC_ENCODER_PATTERNS, encoderMatchesCodec as matchesCodec } from './codecSelection';
+import {
+    CODEC_ENCODER_PATTERNS,
+    encoderMatchesCodec as matchesCodec,
+    pickEncoderForCodec,
+    savedCodecOf,
+} from './codecSelection';
 import type { DeviceTracker } from './DeviceTracker';
 import { StreamClientScrcpy } from './StreamClientScrcpy';
 
@@ -30,6 +38,9 @@ type Range = {
     step: number;
     formatter?: (value: number) => string;
 };
+
+/** `binding` before the saved settings have been read: equal to none that bindingOf returns. */
+const NOT_READ = -1;
 
 export class ConfigureScrcpy extends Modal {
     private readonly TAG: string;
@@ -43,8 +54,22 @@ export class ConfigureScrcpy extends Modal {
     private audioSourceSelect?: HTMLSelectElement;
     private audioEnabledCheckbox?: HTMLInputElement;
     private readonly deviceKind?: 'phone' | 'tablet' | 'tv' | undefined;
-    private readonly sdkInt: number;
+    /** Undefined until it is known, which is not the same as too old for audio. */
+    private sdkInt: number | undefined;
     private savedAudio: ReturnType<typeof AudioSettingsStore.load>;
+    /** The audio values the user changed in this dialog; the others stay as saved. */
+    private chosenAudio: Partial<StoredAudioSettings> = {};
+    private audioEnabledLabel?: HTMLLabelElement;
+    /** Which binding of the address the saved settings were read under (SettingsService.bindingOf). */
+    private binding = NOT_READ;
+    /** False after a reset: a probe that answers later must not bring the saved values back. */
+    private showsSaved = true;
+    /** A probe is out. */
+    private probing = false;
+    /** A probe has answered and the form was filled from it. */
+    private probeDone = false;
+    /** The dialog was closed: whatever still answers is dropped. */
+    private gone = false;
     private displayInfo?: DisplayInfo;
     private connectButton?: HTMLButtonElement;
     private fitToScreenCheckbox?: HTMLInputElement;
@@ -76,7 +101,7 @@ export class ConfigureScrcpy extends Modal {
         this.udid = descriptor.udid;
         this.escapedUdid = Util.escapeUdid(this.udid);
         this.deviceKind = descriptor.deviceKind;
-        this.sdkInt = Number.parseInt(descriptor['ro.build.version.sdk'], 10);
+        this.sdkInt = knownSdk(descriptor['ro.build.version.sdk']);
         this.savedAudio = null;
         this.TAG = `ConfigureScrcpy[${this.udid}]`;
         // Hydrate then render: the device cache must be populated before
@@ -95,17 +120,49 @@ export class ConfigureScrcpy extends Modal {
      * buildBody), so the one-microtask defer is invisible to the user.
      */
     private async init(): Promise<void> {
-        await settingsService.hydrateDevice(this.udid);
+        try {
+            await settingsService.hydrateDevice(this.udid);
+        } catch (err) {
+            if (this.gone) return;
+            // Without a probe, save and connect stay disabled: a save would
+            // store defaults over settings that are only out of reach.
+            this.populateUI();
+            this.setStatus(`Could not read the saved settings: ${(err as Error).message}`, 'error');
+            return;
+        }
+        if (this.gone) return;
+        this.binding = settingsService.bindingOf(this.udid);
         this.savedAudio = AudioSettingsStore.load(this.udid);
         this.populateUI();
-        this.runProbe();
+        void this.runProbe();
+    }
+
+    /**
+     * Have the saved settings at hand again when the device list has bound this
+     * address to another serial since they were read. False when it has not.
+     */
+    private async followBinding(): Promise<boolean> {
+        if (settingsService.bindingOf(this.udid) === this.binding) return false;
+        await settingsService.hydrateDevice(this.udid);
+        this.binding = settingsService.bindingOf(this.udid);
+        return true;
     }
 
     public getTracker(): DeviceTracker {
         return this.tracker;
     }
 
+    protected override onBeforeClose(): void {
+        this.gone = true;
+        // A label finds its field by id in the whole page: hand the ids over to
+        // the next dialog for this device, which can open before this one is gone.
+        for (const element of this.dialog.querySelectorAll('[id]')) element.removeAttribute('id');
+    }
+
+    /** Probe the device and fill the form from it. One at a time: a second answer would undo edits. */
     private async runProbe(): Promise<void> {
+        if (this.probing || this.gone) return;
+        this.probing = true;
         this.setStatus('Probing...');
         try {
             const result = await DeviceProbeClient.probe(this.udid, {
@@ -113,9 +170,11 @@ export class ConfigureScrcpy extends Modal {
                 port: this.params.port || Number.parseInt(window.location.port, 10) || 80,
                 secure: this.params.secure || false,
             });
-            this.onProbeResult(result);
+            if (!this.gone) await this.onProbeResult(result);
         } catch (err) {
-            this.setStatus(`Probe failed: ${(err as Error).message}`);
+            if (!this.gone) this.setStatus(`Probe failed: ${(err as Error).message}`);
+        } finally {
+            this.probing = false;
         }
     }
 
@@ -128,12 +187,26 @@ export class ConfigureScrcpy extends Modal {
         this.populateEncoderDropdown('');
         let child;
 
-        // Populate video codec dropdown, preferring H.265 (hardware) then AV1
+        // Every wait comes first: from here on the saved settings are read, and
+        // the address must not change hands between two of those reads.
+        const videoCodecs = await this.filterSupportedCodecs(this.detectVideoCodecs(result.videoEncoders));
+        if (this.gone) return;
+        const rebound = await this.followBinding();
+        if (this.gone) return;
+        if (rebound && this.showsSaved) {
+            this.savedAudio = AudioSettingsStore.load(this.udid);
+        }
+        // The descriptor this dialog was opened with can predate the properties
+        this.sdkInt =
+            knownSdk(result.sdkInt) ??
+            knownSdk(this.tracker.getDescriptorByUdid(this.udid)?.['ro.build.version.sdk']) ??
+            this.sdkInt;
+
+        // Populate video codec dropdown; one is selected further down
         if (this.videoCodecSelect) {
             while ((child = this.videoCodecSelect.firstChild)) {
                 this.videoCodecSelect.removeChild(child);
             }
-            const videoCodecs = await this.filterSupportedCodecs(this.detectVideoCodecs(result.videoEncoders));
             videoCodecs.forEach((codec) => {
                 const opt = document.createElement('option');
                 opt.value = codec;
@@ -154,13 +227,8 @@ export class ConfigureScrcpy extends Modal {
                 opt.textContent = codec;
                 this.audioCodecSelect!.appendChild(opt);
             });
-            // Apply saved codec if it's one of the available options for this device,
-            // otherwise leave the first option (opus) selected.
-            const savedCodec = this.savedAudio?.codec;
-            if (savedCodec && audioCodecs.includes(savedCodec)) {
-                this.audioCodecSelect.value = savedCodec;
-            }
         }
+        this.showAudio();
 
         // Populate display selector with probe data (single default display)
         if (this.displayIdSelectElement) {
@@ -176,32 +244,10 @@ export class ConfigureScrcpy extends Modal {
         }
 
         // Apply player video settings (may reset dropdowns from stored prefs)
-        this.updateVideoSettingsForPlayer();
+        if (this.showsSaved) this.updateVideoSettingsForPlayer();
 
-        // Apply preferred codec/encoder defaults if stored settings didn't set them
-        if (this.videoCodecSelect) {
-            const currentCodec = this.videoCodecSelect.value;
-            if (!currentCodec || currentCodec === 'h264') {
-                const opts = Array.from(this.videoCodecSelect.options);
-                const hevcOpt = opts.find((o) => o.value === 'h265');
-                if (hevcOpt) {
-                    this.videoCodecSelect.selectedIndex = hevcOpt.index;
-                }
-                // H.264 stays as default if H.265 unavailable; AV1 is software-only and slow
-            }
-        }
-        // Now that the codec is settled (stored prefs or default), filter encoders to match
-        this.populateEncoderDropdown(this.videoCodecSelect?.value || '');
-        if (this.encoderSelectElement) {
-            const currentEncoder = this.encoderSelectElement.value;
-            if (!currentEncoder) {
-                const opts = Array.from(this.encoderSelectElement.options);
-                const hevcHw = opts.find((o) => /\.mtk\.hevc\.|\.qcom\.hevc\.|\.exynos\.hevc\./i.test(o.value));
-                if (hevcHw) {
-                    this.encoderSelectElement.selectedIndex = hevcHw.index;
-                }
-            }
-        }
+        // Settle the codec (saved or default), and the encoder list with it
+        if (!this.showsSaved || !this.restoreSavedCodec()) this.selectDefaultVideoCodec();
 
         // Mark ready — unless no player registered on an insecure origin, where
         // the status keeps the notice updateVideoSettingsForPlayer just set.
@@ -210,6 +256,10 @@ export class ConfigureScrcpy extends Modal {
         if (this.connectButton) {
             this.connectButton.disabled = false;
         }
+        if (this.saveSettingsButton) {
+            this.saveSettingsButton.disabled = false;
+        }
+        this.probeDone = true;
     }
 
     /**
@@ -226,9 +276,9 @@ export class ConfigureScrcpy extends Modal {
         return matchesCodec(encoderName, codec);
     }
 
+    /** Offer the encoders for `codec` (all of them while it is not known yet) and select the best one. */
     private populateEncoderDropdown(codec: string): void {
         if (!this.encoderSelectElement) return;
-        const previousValue = this.encoderSelectElement.value;
         while (this.encoderSelectElement.firstChild) {
             this.encoderSelectElement.removeChild(this.encoderSelectElement.firstChild);
         }
@@ -242,17 +292,47 @@ export class ConfigureScrcpy extends Modal {
             opt.textContent = value;
             this.encoderSelectElement!.appendChild(opt);
         });
-        if (previousValue && options.includes(previousValue)) {
-            this.encoderSelectElement.value = previousValue;
-        } else if (matching.length > 0) {
-            this.encoderSelectElement.value = matching[0]!;
-        }
+        this.encoderSelectElement.value = pickEncoderForCodec(matching, codec) ?? '';
     }
 
     private onVideoCodecChange = (): void => {
         if (!this.videoCodecSelect) return;
         this.populateEncoderDropdown(this.videoCodecSelect.value);
     };
+
+    /**
+     * Select the codec saved for this device and the encoder saved with it.
+     * False, changing nothing, when no codec was saved or the device/browser
+     * pair no longer offers it. A saved blank encoder ("device default") stays
+     * blank; one the device no longer has is replaced by the best for the codec.
+     */
+    private restoreSavedCodec(): boolean {
+        const saved = settingsService.getDeviceVideo(this.udid);
+        const codec = savedCodecOf(saved);
+        if (!codec || !this.videoCodecSelect) return false;
+        if (!Array.from(this.videoCodecSelect.options).some((o) => o.value === codec)) return false;
+        this.videoCodecSelect.value = codec;
+        this.populateEncoderDropdown(codec);
+        const encoderName = saved?.settings?.['encoderName'] || '';
+        const offered = Array.from(this.encoderSelectElement?.options ?? []).find((o) => o.value === encoderName);
+        if (this.encoderSelectElement && offered) {
+            this.encoderSelectElement.selectedIndex = offered.index;
+        }
+        return true;
+    }
+
+    /**
+     * Select the codec a device with nothing saved opens with, and the best
+     * encoder for it: H.265, or the first one offered (H.264 on nearly every
+     * device) when H.265 is not; AV1 is software-only and slow.
+     */
+    private selectDefaultVideoCodec(): void {
+        if (!this.videoCodecSelect) return;
+        const options = Array.from(this.videoCodecSelect.options);
+        const option = options.find((o) => o.value === 'h265') ?? options[0];
+        if (option) this.videoCodecSelect.selectedIndex = option.index;
+        this.populateEncoderDropdown(this.videoCodecSelect.value);
+    }
 
     /**
      * Which codecs this device can encode, in the dropdown's display order.
@@ -304,13 +384,8 @@ export class ConfigureScrcpy extends Modal {
     }
 
     private detectAudioCodecs(encoders: string[]): string[] {
-        const codecs: string[] = [];
-        const joined = encoders.join(' ').toLowerCase();
-        if (joined.includes('.opus.')) codecs.push('opus');
-        if (joined.includes('.aac.')) codecs.push('aac');
-        if (joined.includes('.flac.')) codecs.push('flac');
-        codecs.push('raw');
-        return codecs;
+        const codecs = ['opus', 'aac', 'flac'].filter((codec) => encoders.some((e) => encoderNameHasPart(e, [codec])));
+        return [...codecs, 'raw'];
     }
 
     private setStatus(text: string, kind?: 'error'): void {
@@ -352,9 +427,16 @@ export class ConfigureScrcpy extends Modal {
             this.fillInputsFromVideoSettings(storedOrPreferred, fitToScreen);
             return;
         }
-        // No player registered. On an insecure origin that is not a transient
-        // state — the browser withheld the decoder — and the modal used to sit
-        // there with empty video inputs and a connect button that did nothing.
+        // No player class registered (WebCodecs unsupported). Still load the
+        // stored settings so the dialog shows what was saved, and so the
+        // fallback save path below can round-trip them. Previously this branch
+        // only showed the insecure-origin notice and left every field at its
+        // HTML default.
+        // Read as WebCodecsPlayer would, without importing it: it is a chunk of
+        // its own, and a static import here put it in the start bundle.
+        const storedOrPreferred = BasePlayer.getVideoSettingFromStorage(WEBCODECS_PREFERRED_SETTINGS, '', this.udid);
+        const fitToScreen = BasePlayer.getFitToScreenFromStorage('', this.udid);
+        this.fillInputsFromVideoSettings(storedOrPreferred, fitToScreen);
         const notice = insecureOriginNotice(window);
         if (notice) {
             this.setStatus(notice, 'error');
@@ -362,11 +444,16 @@ export class ConfigureScrcpy extends Modal {
     }
 
     private getBasicInput(id: string): HTMLInputElement | null {
-        const element = document.getElementById(`${id}_${this.escapedUdid}`);
-        if (!element) {
-            return null;
-        }
-        return element as HTMLInputElement;
+        return this.findField<HTMLInputElement>(id);
+    }
+
+    /**
+     * A field of this dialog. Not document.getElementById: the ids name the
+     * device, so for the length of its fade-out the last dialog for the same
+     * device has the same ones, and it comes first in the page.
+     */
+    private findField<T extends HTMLElement>(name: string): T | null {
+        return this.bodyEl.querySelector<T>(`[id="${name}_${this.escapedUdid}"]`);
     }
 
     private fillInputsFromVideoSettings(videoSettings: VideoSettings, fitToScreen: boolean): void {
@@ -380,13 +467,17 @@ export class ConfigureScrcpy extends Modal {
         this.fillBasicInput({ id: 'codecOptions' }, videoSettings);
         if (videoSettings.bounds) {
             const { width, height } = videoSettings.bounds;
+            // Also drop the value a ticked "fit to screen" set aside, or
+            // onFitToScreenChanged below would put it back over this one.
             const widthInput = this.getBasicInput('maxWidth');
             if (widthInput) {
                 widthInput.value = width.toString(10);
+                widthInput.removeAttribute(Attribute.VALUE);
             }
             const heightInput = this.getBasicInput('maxHeight');
             if (heightInput) {
                 heightInput.value = height.toString(10);
+                heightInput.removeAttribute(Attribute.VALUE);
             }
         }
         if (this.encoderSelectElement) {
@@ -474,16 +565,16 @@ export class ConfigureScrcpy extends Modal {
     }
 
     private getNumberValueFromInput(name: string): number {
-        const value = (document.getElementById(`${name}_${this.escapedUdid}`) as HTMLInputElement).value;
+        const value = this.findField<HTMLInputElement>(name)!.value;
         return Number.parseInt(value, 10);
     }
 
     private getStringValueFromInput(name: string): string {
-        return (document.getElementById(`${name}_${this.escapedUdid}`) as HTMLInputElement).value;
+        return this.findField<HTMLInputElement>(name)!.value;
     }
 
     private getValueFromSelect(name: string): string {
-        const select = document.getElementById(`${name}_${this.escapedUdid}`) as HTMLSelectElement;
+        const select = this.findField<HTMLSelectElement>(name)!;
         return select.options[select.selectedIndex]!.value;
     }
 
@@ -555,9 +646,6 @@ export class ConfigureScrcpy extends Modal {
     private populateUI(): void {
         const controls = this.bodyEl.querySelector('.modal-controls') as HTMLElement;
 
-        // Initialize player settings (single WebCodecs player, no dropdown needed)
-        this.updateVideoSettingsForPlayer();
-
         // Display dropdown
         const displayIdLabel = document.createElement('label');
         displayIdLabel.classList.add('label');
@@ -624,65 +712,28 @@ export class ConfigureScrcpy extends Modal {
         const audioSourceSelect = (this.audioSourceSelect = document.createElement('select'));
         audioSourceSelect.classList.add('input');
         audioSourceSelect.id = audioSourceLabel.htmlFor = `audioSource_${this.escapedUdid}`;
-        // Source options are filtered by SDK capability — we only show what can
-        // actually work on the connected device. `playback` requires Android 13+
-        // (SDK 33) because the `--audio-dup` flag (which keeps device audio) is
-        // Android-13-only; below that, playback would just silence the device
-        // like `output` does, so it's not worth offering separately.
-        const dupOk = audioDupSupported(this.sdkInt);
-        const audioSourceOptions: Array<{ value: AudioSource; label: string }> = [
-            { value: 'output', label: 'output — silences device during session (default)' },
-        ];
-        if (dupOk) {
-            audioSourceOptions.push({
-                value: 'playback',
-                label: 'playback — keeps device audio (Android 13+)',
-            });
-        }
-        audioSourceOptions.push({ value: 'mic', label: 'mic — captures device microphone' });
-        for (const { value, label } of audioSourceOptions) {
-            const opt = document.createElement('option');
-            opt.value = value;
-            opt.textContent = label;
-            audioSourceSelect.appendChild(opt);
-        }
-        // Apply saved source if present and still valid for this device's SDK,
-        // otherwise fall back to the SDK-aware default.
-        const savedSource = this.savedAudio?.source;
-        const savedSourceUsable = savedSource && audioSourceOptions.some((o) => o.value === savedSource);
-        audioSourceSelect.value = savedSourceUsable ? savedSource : defaultAudioSourceForSdk(this.sdkInt);
+        audioSourceSelect.addEventListener('change', () => {
+            this.chosenAudio.source = audioSourceSelect.value as AudioSource;
+        });
+        audioCodecSelect.addEventListener('change', () => {
+            this.chosenAudio.codec = audioCodecSelect.value;
+        });
         controls.appendChild(audioSourceSelect);
 
-        // Enable-audio checkbox. Default:
-        //   SDK<30 → off, checkbox disabled entirely (scrcpy can't capture)
-        //   SDK≥30 → on, checkbox interactive
-        const captureOk = audioCaptureSupported(this.sdkInt);
-        const audioEnabledLabel = document.createElement('label');
+        // Enable-audio checkbox; showAudio below fills in all three
+        const audioEnabledLabel = (this.audioEnabledLabel = document.createElement('label'));
         audioEnabledLabel.classList.add('label');
         audioEnabledLabel.textContent = 'enable audio:';
         controls.appendChild(audioEnabledLabel);
         const audioEnabledCheckbox = (this.audioEnabledCheckbox = document.createElement('input'));
         audioEnabledCheckbox.type = 'checkbox';
         audioEnabledCheckbox.id = audioEnabledLabel.htmlFor = `audioEnabled_${this.escapedUdid}`;
-        // If the user has saved a preference for this device, honor it (gated by
-        // capture support). Otherwise fall back to the kind-based default.
-        const savedEnabled = this.savedAudio?.enabled;
-        audioEnabledCheckbox.checked =
-            captureOk && (typeof savedEnabled === 'boolean' ? savedEnabled : audioEnabledDefault(this.deviceKind));
-        audioEnabledCheckbox.disabled = !captureOk;
-        if (!captureOk) {
-            audioEnabledLabel.title = audioEnabledCheckbox.title =
-                'Android 11+ required for audio capture (device SDK too old)';
-        }
         audioEnabledCheckbox.addEventListener('change', () => {
-            const enabled = audioEnabledCheckbox.checked;
-            if (this.audioCodecSelect) this.audioCodecSelect.disabled = !enabled;
-            if (this.audioSourceSelect) this.audioSourceSelect.disabled = !enabled;
+            this.chosenAudio.enabled = audioEnabledCheckbox.checked;
+            this.onAudioEnabledChange();
         });
         controls.appendChild(audioEnabledCheckbox);
-        // Apply initial disabled state so the codec + source dropdowns track the checkbox
-        audioCodecSelect.disabled = !audioEnabledCheckbox.checked;
-        audioSourceSelect.disabled = !audioEnabledCheckbox.checked;
+        this.showAudio();
 
         // ── Overall bitrate (covers video + audio + control) ─────────────
         this.appendBasicInput(controls, {
@@ -747,6 +798,10 @@ export class ConfigureScrcpy extends Modal {
         const saveSettingsButton = (this.saveSettingsButton = document.createElement('button'));
         saveSettingsButton.classList.add('button');
         saveSettingsButton.textContent = 'save';
+        // Until the probe answers, the codec and encoder lists are empty: a
+        // save then would store blanks over a good row. onProbeResult enables
+        // it; after a failed probe it stays disabled, like connect.
+        saveSettingsButton.disabled = true;
         saveSettingsButton.addEventListener('click', this.saveSettings);
         settingsRow.appendChild(saveSettingsButton);
 
@@ -767,6 +822,64 @@ export class ConfigureScrcpy extends Modal {
             connectButton.addEventListener('click', this.openStream);
             footer.appendChild(connectButton);
         }
+
+        // Fill the video fields now that they all exist, not only when the probe
+        // answers: a dialog whose probe fails still shows what was saved.
+        this.updateVideoSettingsForPlayer();
+    }
+
+    /** The codec and source dropdowns can be used only while audio is enabled. */
+    private onAudioEnabledChange(): void {
+        const enabled = !!this.audioEnabledCheckbox?.checked;
+        if (this.audioCodecSelect) this.audioCodecSelect.disabled = !enabled;
+        if (this.audioSourceSelect) this.audioSourceSelect.disabled = !enabled;
+    }
+
+    /**
+     * Show the audio group for what is known of the device now: what the user
+     * chose here, else what is saved, else the default. A value the device
+     * cannot use (its SDK, its encoders) shows as the default; save still keeps
+     * a saved one (saveSettings). While the SDK is unknown nothing is ruled out.
+     */
+    private showAudio(): void {
+        const { audioEnabledCheckbox: box, audioSourceSelect: source, audioCodecSelect: codec } = this;
+        if (!box || !source || !codec) return;
+        const wanted = { ...this.savedAudio, ...this.chosenAudio };
+
+        // SDK<30 → off, checkbox disabled entirely (scrcpy can't capture)
+        const captureOk = this.sdkInt === undefined || audioCaptureSupported(this.sdkInt);
+        box.checked = captureOk && (wanted.enabled ?? audioEnabledDefault(this.deviceKind));
+        box.disabled = !captureOk;
+        box.title = captureOk ? '' : 'Android 11+ required for audio capture (device SDK too old)';
+        if (this.audioEnabledLabel) this.audioEnabledLabel.title = box.title;
+
+        // `playback` requires Android 13+ (SDK 33) because the `--audio-dup`
+        // flag (which keeps device audio) is Android-13-only; below that,
+        // playback would just silence the device like `output` does, so it's not
+        // worth offering separately.
+        const sources: Array<{ value: AudioSource; label: string }> = [
+            { value: 'output', label: 'output — silences device during session (default)' },
+        ];
+        if (this.sdkInt === undefined || audioDupSupported(this.sdkInt)) {
+            sources.push({ value: 'playback', label: 'playback — keeps device audio (Android 13+)' });
+        }
+        sources.push({ value: 'mic', label: 'mic — captures device microphone' });
+        source.replaceChildren(
+            ...sources.map(({ value, label }) => {
+                const opt = document.createElement('option');
+                opt.value = value;
+                opt.textContent = label;
+                return opt;
+            }),
+        );
+        const offered = sources.some((s) => s.value === wanted.source);
+        source.value = offered ? wanted.source! : defaultAudioSourceForSdk(this.sdkInt);
+
+        // The first codec offered is opus on most devices; none is until the probe answers
+        const options = Array.from(codec.options);
+        const option = options.find((o) => o.value === wanted.codec) ?? options[0];
+        if (option) codec.selectedIndex = option.index;
+        this.onAudioEnabledChange();
     }
 
     private toggleAdvanced = (): void => {
@@ -776,30 +889,73 @@ export class ConfigureScrcpy extends Modal {
     };
 
     private resetSettings = (): void => {
-        const player = this.getPlayer();
-        if (player) {
-            this.fillInputsFromVideoSettings(player.getPreferredVideoSetting(), false);
-        }
+        // As if nothing were saved, whether or not a player is registered
+        this.showsSaved = false;
+        const preferred = this.getPlayer()?.getPreferredVideoSetting() ?? WEBCODECS_PREFERRED_SETTINGS;
+        this.fillInputsFromVideoSettings(preferred, false);
+        this.selectDefaultVideoCodec();
+        this.savedAudio = null;
+        this.chosenAudio = {};
+        this.showAudio();
     };
 
     private loadSettings = (): void => {
+        if (settingsService.bindingOf(this.udid) !== this.binding) {
+            this.followBinding().then(
+                () => {
+                    if (!this.gone) this.loadSettings();
+                },
+                (err: Error) => {
+                    if (!this.gone) this.setStatus(`Load failed: ${err.message}`, 'error');
+                },
+            );
+            return;
+        }
+        this.showsSaved = true;
         this.updateVideoSettingsForPlayer();
+        // With no saved codec to restore, the chosen one stays, with its best encoder
+        if (!this.restoreSavedCodec()) this.onVideoCodecChange();
+        this.savedAudio = AudioSettingsStore.load(this.udid);
+        // With no saved audio to restore, the chosen values stay
+        if (this.savedAudio) this.chosenAudio = {};
+        this.showAudio();
+        // The second try for a dialog whose settings or device were out of
+        // reach: without a finished probe, save and connect stay disabled.
+        if (!this.probeDone) void this.runProbe();
     };
 
     private saveSettings = (): void => {
         const videoSettings = this.buildVideoSettings();
-        const player = this.getPlayer();
-        if (videoSettings && player) {
-            const fitToScreen = this.getFitToScreenValue();
-            player.saveVideoSettings(this.udid, videoSettings, fitToScreen, this.displayInfo);
+        if (videoSettings) {
+            // Persist through SettingsService directly. The old path delegated
+            // to player.saveVideoSettings(), which silently did nothing when no
+            // player class was registered and had no place to store the codec.
+            // One merged write keeps settings, fit and codec together.
+            const codec = this.videoCodecSelect?.value || undefined;
+            settingsService.setDeviceVideo(this.udid, {
+                settings: JSON.parse(JSON.stringify(videoSettings)) as Record<string, unknown>,
+                fit: this.getFitToScreenValue(),
+                ...(codec ? { codec } : {}),
+            });
         }
         // Persist the audio group (enable / source / codec) alongside video.
         // ConnectModal.connect-button flow loads these on click via AudioSettingsStore.
-        if (this.audioEnabledCheckbox && this.audioSourceSelect && this.audioCodecSelect) {
+        // A saved value the user did not change stays, also where this device or
+        // this moment shows another one in its place. With nothing saved or
+        // chosen, a default shown before the SDK is known is not worth keeping.
+        const nothingChosen = this.showsSaved && !this.savedAudio && Object.keys(this.chosenAudio).length === 0;
+        if (
+            this.audioEnabledCheckbox &&
+            this.audioSourceSelect &&
+            this.audioCodecSelect &&
+            !(nothingChosen && this.sdkInt === undefined)
+        ) {
             AudioSettingsStore.save(this.udid, {
                 enabled: this.audioEnabledCheckbox.checked,
                 source: this.audioSourceSelect.value as AudioSource,
                 codec: this.audioCodecSelect.value,
+                ...this.savedAudio,
+                ...this.chosenAudio,
             });
         }
         if (this.saveSettingsButton) {
@@ -820,8 +976,8 @@ export class ConfigureScrcpy extends Modal {
             // A missing player name here is almost always the insecure-origin
             // case; returning silently is what made the connect button look
             // broken rather than blocked.
-            const notice = insecureOriginNotice(window);
-            if (!this.playerName && notice) {
+            if (!this.playerName) {
+                const notice = insecureOriginNotice(window) ?? 'Connect failed: the video player is not loaded';
                 this.setStatus(notice, 'error');
             }
             return;

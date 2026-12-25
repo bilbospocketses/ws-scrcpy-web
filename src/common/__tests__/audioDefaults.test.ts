@@ -4,6 +4,7 @@ import {
     audioDupSupported,
     audioEnabledDefault,
     defaultAudioSourceForSdk,
+    knownSdk,
 } from '../AudioDefaults';
 
 describe('audioEnabledDefault', () => {
@@ -23,6 +24,17 @@ describe('audioEnabledDefault', () => {
 
     it('returns true when device kind is unknown', () => {
         expect(audioEnabledDefault(undefined)).toBe(true);
+    });
+});
+
+describe('knownSdk', () => {
+    it('reads the level from a property value or a number', () => {
+        expect(knownSdk('34')).toBe(34);
+        expect(knownSdk(29)).toBe(29);
+    });
+
+    it('is undefined, never a low level, when there is none to read', () => {
+        for (const value of ['', 'unknown', undefined, 0, Number.NaN]) expect(knownSdk(value)).toBeUndefined();
     });
 });
 
