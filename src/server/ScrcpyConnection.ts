@@ -11,6 +11,7 @@ import { chooseAudioCodec, parseAudioEncodersFromDumpsys } from './audioCodecFal
 import { Config } from './Config';
 import { ensureScrcpyServerPushed } from './ensureScrcpyServerPushed';
 import { FrameReader } from './FrameReader';
+import { DeviceTyper } from './goog-device/DeviceTyper';
 import { ControlCenter } from './goog-device/services/ControlCenter';
 import { Logger } from './Logger';
 import { liveStreams, SHUTDOWN_CLOSE_CODE, SHUTDOWN_CLOSE_REASON } from './liveStreams';
@@ -74,6 +75,10 @@ export class ScrcpyConnection extends Mw {
     private forwardTunnel?: string;
     private serverProcess?: import('child_process').ChildProcess;
     private released = false;
+    /** The device's Android version (API level), or 0 while it is not known. */
+    private sdkInt = 0;
+    /** Types the text the browser sends on the TEXT channel. */
+    private readonly typer: DeviceTyper;
     /** #703 frame-path instrumentation. Pure counter; this class owns the timer. */
     private readonly diagnostics = new StreamDiagnostics();
     private stallTimer?: NodeJS.Timeout | undefined;
@@ -111,6 +116,7 @@ export class ScrcpyConnection extends Mw {
         private readonly queryParams: URLSearchParams,
     ) {
         super(ws);
+        this.typer = new DeviceTyper(serial, (command) => this.adbClient.shellSpawn(serial, command));
         // Release is keyed on the websocket's 'close', and ws can leave a socket
         // CLOSING with no time limit (a peer FIN without a close frame while our
         // send buffer cannot drain). This session then held its device for ~4
@@ -170,6 +176,7 @@ export class ScrcpyConnection extends Mw {
             this.getSdkInt(),
             options.audio === false ? Promise.resolve<string[]>([]) : this.listAudioEncoders(),
         ]);
+        this.sdkInt = sdkInt;
         this.abandonIfReleased();
         const useTunnelForward = sdkInt > 0 && sdkInt < 28;
         // Audio-capture gates:
@@ -814,7 +821,7 @@ export class ScrcpyConnection extends Mw {
     }
 
     protected onSocketMessage(event: WS.MessageEvent): void {
-        // Browser → server: control messages on channel 2
+        // Browser → server: control messages on channel 2, text to type on channel 6
         if (event.data instanceof Buffer || event.data instanceof ArrayBuffer) {
             const data = Buffer.from(event.data as ArrayBuffer);
             if (data.length < 2) return;
@@ -822,8 +829,42 @@ export class ScrcpyConnection extends Mw {
             const payload = data.subarray(1);
             if (channel === ChannelId.CONTROL && this.controlSocket && !this.controlSocket.destroyed) {
                 this.controlSocket.write(payload);
+            } else if (channel === ChannelId.TEXT) {
+                void this.typeText(payload);
             }
         }
+    }
+
+    /**
+     * Type a piece of text, and answer once the device is through with it. It
+     * keeps to the rule for control messages: nothing before the control socket
+     * is up, or after it is gone. The text itself is never logged; it may be a
+     * password.
+     */
+    private async typeText(payload: Buffer): Promise<void> {
+        let request: { id?: unknown; text?: unknown } | null;
+        try {
+            request = JSON.parse(payload.toString('utf8'));
+        } catch {
+            return;
+        }
+        const id = request?.id;
+        if (typeof id !== 'number') return;
+        let answer: { id: number; elapsedMs: number } | { id: number; error: string };
+        if (!this.controlSocket || this.controlSocket.destroyed) {
+            answer = { id, error: 'not connected' };
+        } else {
+            const { displayId } = this.buildOptions();
+            try {
+                const elapsedMs = await this.typer.type(request?.text, { displayId, sdkInt: this.sdkInt });
+                answer = { id, elapsedMs };
+            } catch (err) {
+                answer = { id, error: (err as Error).message };
+            }
+        }
+        if (this.released) return;
+        if ('error' in answer) log.warn(`${this.serial}: text not typed: ${answer.error}`);
+        this.sendChannel(ChannelId.TEXT, Buffer.from(JSON.stringify(answer)));
     }
 
     /**
@@ -908,6 +949,7 @@ export class ScrcpyConnection extends Mw {
      * step is a no-op or a harmless repeat on what it already closed.
      */
     private releaseResources(): void {
+        this.typer.stop();
         this.videoReader?.destroy();
         this.audioReader?.destroy();
         this.videoSocket?.destroy();

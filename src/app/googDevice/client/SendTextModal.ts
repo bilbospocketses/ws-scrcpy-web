@@ -1,9 +1,10 @@
 import { Modal } from '../../ui/Modal';
-import { unsupportedCharacters } from '../injectText';
+import { MAX_TEXT_LENGTH, typeableText, unsupportedCharacters } from '../injectText';
+import type { TypeTextOptions, TypeTextResult } from '../textTyping';
 
 export interface SendTextModalOptions {
-    /** Called at most once, with non-empty text. */
-    onSend: (text: string) => void;
+    /** Types a text that is not empty and has a key for every character. Never called again before it has ended. */
+    onSend: (text: string, options: Omit<TypeTextOptions, 'send'>) => Promise<TypeTextResult>;
     onClose?: (() => void) | undefined;
     /**
      * Keys already down when the dialog opens, by `KeyboardEvent.code`. The
@@ -18,9 +19,11 @@ const MAX_NAMED_CHARACTERS = 20;
 /**
  * Paste/type text, then send it to the device as key presses.
  *
- * scrcpy's `TYPE_INJECT_TEXT` walks the string and injects the key events for
- * each character, so this reaches whatever text field has focus on the phone
- * without going through the host clipboard.
+ * It is typed with the key events for each character, so this reaches whatever
+ * text field has focus on the phone, and neither clipboard is touched. A long
+ * text takes a while: the dialog stays up, counts what has been sent and can
+ * stop it. It says "sent" and not more, because the device tells when the app
+ * has handled the keys, but not what the app made of them.
  *
  * `StreamClientScrcpy` opens and owns this dialog, and closes it with the stream.
  */
@@ -28,11 +31,17 @@ export class SendTextModal extends Modal {
     private readonly textarea: HTMLTextAreaElement;
     private readonly warning: HTMLElement;
     private readonly waiting: HTMLElement;
+    /** What becomes of the text: how much has been sent, how it ended, or why it cannot be sent. */
+    private readonly status: HTMLElement;
     private readonly sendButton: HTMLButtonElement;
-    private readonly onSend: (text: string) => void;
+    /** `cancel`, or `stop` while text is being typed. */
+    private readonly cancelButton: HTMLButtonElement;
+    private readonly onSend: SendTextModalOptions['onSend'];
     /** Keys that are down and whose release is not the device's, by `KeyboardEvent.code`. */
     private readonly heldKeys = new Set<string>();
-    private sent = false;
+    private isClosing = false;
+    /** Ends the typing that is going on. */
+    private typing?: AbortController | undefined;
     /** Whether the device takes text now. It does when the dialog opens. */
     private takesControl = true;
 
@@ -51,8 +60,13 @@ export class SendTextModal extends Modal {
         this.textarea = this.bodyEl.querySelector('textarea') as HTMLTextAreaElement;
         this.warning = this.bodyEl.querySelector('.send-text-warning') as HTMLElement;
         this.waiting = this.bodyEl.querySelector('.send-text-waiting') as HTMLElement;
+        this.status = this.bodyEl.querySelector('.send-text-status') as HTMLElement;
         this.sendButton = this.frameEl.querySelector('.modal-button-primary') as HTMLButtonElement;
-        this.textarea.addEventListener('input', () => this.updateWarning());
+        this.cancelButton = this.frameEl.querySelector('.send-text-cancel') as HTMLButtonElement;
+        this.textarea.addEventListener('input', () => this.onInput());
+        // The browser closes a dialog itself, without asking, when escape comes
+        // twice with no other key or click between: once to stop, once to close.
+        this.dialog.addEventListener('close', () => this.close(false));
 
         // The stream's keyboard capture and UHID handlers listen on body and
         // document in the bubble phase, so stopping keys at the dialog keeps all
@@ -68,7 +82,8 @@ export class SendTextModal extends Modal {
         const hint = document.createElement('p');
         hint.className = 'send-text-hint';
         hint.textContent =
-            'paste or type text. each character is sent to the device as a key press; new lines and tabs are sent as enter and tab.';
+            'paste or type text. each character is sent to the device as a key press; new lines and tabs are sent as enter and tab. ' +
+            'a long text takes a while. leave the device alone until it is sent: a tap or a key lands in the middle of it.';
         container.appendChild(hint);
 
         const textarea = document.createElement('textarea');
@@ -83,6 +98,12 @@ export class SendTextModal extends Modal {
         warning.hidden = true;
         container.appendChild(warning);
 
+        const status = document.createElement('p');
+        status.className = 'send-text-status';
+        status.setAttribute('role', 'status');
+        status.hidden = true;
+        container.appendChild(status);
+
         const waiting = document.createElement('p');
         waiting.className = 'send-text-waiting';
         waiting.setAttribute('role', 'status');
@@ -96,9 +117,9 @@ export class SendTextModal extends Modal {
 
         const cancel = document.createElement('button');
         cancel.type = 'button';
-        cancel.className = 'modal-button';
+        cancel.className = 'modal-button send-text-cancel';
         cancel.textContent = 'cancel';
-        cancel.addEventListener('click', () => this.close(false));
+        cancel.addEventListener('click', () => this.stopOrClose());
         footer.appendChild(cancel);
 
         const send = document.createElement('button');
@@ -111,10 +132,35 @@ export class SendTextModal extends Modal {
         return footer;
     }
 
+    protected override onEscapeKey(): void {
+        this.stopOrClose();
+    }
+
+    protected override onCloseButtonClick(): void {
+        this.stopOrClose();
+    }
+
+    /** Too easily done by accident to lose the rest of a text over. */
+    protected override onBackdropClick(): void {
+        if (!this.typing) this.close();
+    }
+
     protected override onBeforeClose(): void {
         // Also stops a click that lands while the dialog fades out from sending.
-        this.sent = true;
+        this.isClosing = true;
+        this.typing?.abort();
         swallowUntilReleased(this.heldKeys);
+    }
+
+    /** While text is being typed, stop and stay, to tell how far it got. Asked again before that is known, close. */
+    private stopOrClose(): void {
+        if (!this.typing || this.typing.signal.aborted) {
+            this.close(false);
+            return;
+        }
+        this.typing.abort();
+        this.cancelButton.textContent = 'close';
+        this.setStatus((this.status.textContent ?? '').replace('typing…', 'stopping…'));
     }
 
     private onKeyDown(event: KeyboardEvent): void {
@@ -133,6 +179,37 @@ export class SendTextModal extends Modal {
         this.heldKeys.delete(event.code);
     }
 
+    private onInput(): void {
+        this.updateWarning();
+        const { length } = this.textarea.value;
+        this.setStatus(
+            length > MAX_TEXT_LENGTH
+                ? `too long: ${count(length)} characters. send at most ${count(MAX_TEXT_LENGTH)} at a time.`
+                : '',
+        );
+        this.updateSendButton();
+    }
+
+    private setStatus(text: string): void {
+        this.status.textContent = text;
+        this.status.hidden = !text;
+    }
+
+    private canSend(): boolean {
+        const isTooLong = this.textarea.value.length > MAX_TEXT_LENGTH;
+        return this.takesControl && !this.typing && !this.isClosing && !isTooLong;
+    }
+
+    private updateSendButton(): void {
+        const isDisabled = !this.canSend();
+        // A disabled button drops the focus, and the next keys would go to the
+        // page behind the dialog, which forwards them to the device. To the box
+        // and not to the stop button: enter, still held, would press that.
+        if (isDisabled && document.activeElement === this.sendButton) this.textarea.focus();
+        this.sendButton.disabled = isDisabled;
+        this.sendButton.title = this.takesControl ? '' : 'not connected';
+    }
+
     private updateWarning(): void {
         const characters = unsupportedCharacters(this.textarea.value);
         this.warning.hidden = characters.length === 0;
@@ -143,7 +220,7 @@ export class SendTextModal extends Modal {
         const named = characters.slice(0, MAX_NAMED_CHARACTERS).map(nameCharacter).join(' ');
         const more = characters.length - MAX_NAMED_CHARACTERS;
         this.warning.textContent =
-            `the device has no key for these, so they will probably not arrive: ${named}` +
+            `the device has no key for these, so they are left out: ${named}` +
             `${more > 0 ? ` and ${more} more` : ''}. to keep them, copy the text, use the toolbar's ` +
             '"push host clipboard to device" button and paste on the device.';
     }
@@ -156,26 +233,69 @@ export class SendTextModal extends Modal {
      */
     public setTakesControl(takesControl: boolean): void {
         this.takesControl = takesControl;
-        // A disabled button drops the focus, and the next keys would go to the
-        // page behind the dialog, which forwards them to the device.
-        if (!takesControl && document.activeElement === this.sendButton) this.textarea.focus();
-        this.sendButton.disabled = !takesControl;
-        this.sendButton.title = takesControl ? '' : 'not connected';
+        // The connection it is typed over is gone, and with it the picture of what it does.
+        if (!takesControl) this.typing?.abort();
+        this.updateSendButton();
         this.waiting.hidden = takesControl;
         this.waiting.textContent = takesControl ? '' : 'not connected. copy your text if you want to keep it.';
     }
 
     private send(): void {
-        if (this.sent || !this.takesControl) return;
-        const text = this.textarea.value;
+        if (!this.canSend()) return;
+        const text = typeableText(this.textarea.value);
         if (!text) {
+            this.updateWarning();
             this.textarea.focus();
             return;
         }
-        this.sent = true;
-        this.onSend(text);
-        this.close(true);
+        void this.type(text);
     }
+
+    private async type(text: string): Promise<void> {
+        const typing = new AbortController();
+        this.typing = typing;
+        const progress = (sent: number): string => `${count(sent)} of ${count(text.length)} characters sent`;
+        const showProgress = (sent: number): void =>
+            this.setStatus(`${typing.signal.aborted ? 'stopping…' : 'typing…'} ${progress(sent)}`);
+        this.textarea.readOnly = true;
+        this.cancelButton.textContent = 'stop';
+        this.updateSendButton();
+        showProgress(0);
+
+        const result = await this.onSend(text, { signal: typing.signal, onProgress: showProgress });
+
+        this.typing = undefined;
+        if (this.isClosing) return;
+        if (result.end === 'done') {
+            this.close(true);
+            return;
+        }
+        this.textarea.value = text.slice(result.sent);
+        this.textarea.readOnly = false;
+        this.cancelButton.textContent = 'cancel';
+        this.updateWarning();
+        this.updateSendButton();
+        this.setStatus(`${howItEnded(result)}. ${progress(result.sent)}.${aboutTheRest(result, text)}`);
+    }
+}
+
+const count = (characters: number): string => characters.toLocaleString('en-US');
+
+function howItEnded(result: TypeTextResult): string {
+    if (result.end === 'failed') return `stopped: ${result.reason}`;
+    if (result.end === 'slow') {
+        return (
+            `stopped: this field is very slow, so some of the last ${count(result.unsure)} characters ` +
+            'may be missing'
+        );
+    }
+    return 'stopped';
+}
+
+function aboutTheRest(result: TypeTextResult, text: string): string {
+    if (result.sent === text.length) return '';
+    if (result.end !== 'failed') return ' the rest is in the box.';
+    return ` the rest is in the box, but its first ${count(result.unsure)} may be on the device already.`;
 }
 
 /** The character itself, or its code point when there would be nothing to see. */

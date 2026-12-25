@@ -14,4 +14,10 @@ export enum ChannelId {
      * metadata arrived", it is "the capture session changed".
      */
     SESSION = 5,
+    /**
+     * Text to type on the device, a JSON message each way: `{id, text}` from the
+     * browser, `{id, elapsedMs}` or `{id, error}` back once the device is through
+     * with it. Not a control message, because scrcpy cannot say when it is.
+     */
+    TEXT = 6,
 }

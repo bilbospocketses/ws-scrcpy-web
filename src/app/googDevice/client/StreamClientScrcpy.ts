@@ -11,7 +11,6 @@ import { settingsService } from '../../client/SettingsService';
 import { CommandControlMessage } from '../../controlMessage/CommandControlMessage';
 import { ControlMessage } from '../../controlMessage/ControlMessage';
 import type { KeyCodeControlMessage } from '../../controlMessage/KeyCodeControlMessage';
-import { TextControlMessage } from '../../controlMessage/TextControlMessage';
 import type { DisplayInfo } from '../../DisplayInfo';
 import {
     FeaturedInteractionHandler,
@@ -26,8 +25,8 @@ import Util from '../../Util';
 import { html } from '../../ui/HtmlTag';
 import VideoSettings from '../../VideoSettings';
 import DeviceMessage from '../DeviceMessage';
-import { splitForInjection } from '../injectText';
 import { type KeyEventListener, KeyInputHandler } from '../KeyInputHandler';
+import { typeText } from '../textTyping';
 import { GoogToolBox } from '../toolbox/GoogToolBox';
 import { UhidKeyboardHandler } from '../UhidKeyboardHandler';
 import { UhidManager } from '../UhidManager';
@@ -622,18 +621,16 @@ export class StreamClientScrcpy
         const heldKeys = [...KeyInputHandler.releaseAll(), ...UhidKeyboardHandler.releaseAll()];
         this.sendTextModal = new SendTextModal({
             heldKeys,
-            onSend: (text) => this.sendText(text),
+            onSend: (text, options) => typeText(text, { ...options, send: (piece) => this.typePiece(piece) }),
             onClose: () => {
                 this.sendTextModal = undefined;
             },
         });
     }
 
-    /** Type `text` on the device, in messages no longer than scrcpy's limit for one. */
-    private sendText(text: string): void {
-        for (const piece of splitForInjection(text)) {
-            this.sendMessage(new TextControlMessage(piece));
-        }
+    /** Always on the connection of the moment, so that text can go on after a refresh. */
+    private typePiece(piece: string): Promise<number> {
+        return this.demuxer?.typeText(piece) ?? Promise.reject(new Error('not connected'));
     }
 
     /**

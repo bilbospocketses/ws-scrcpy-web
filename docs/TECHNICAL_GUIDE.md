@@ -92,7 +92,8 @@ src/
 │   │   ├── UhidKeyboardHandler.ts    # Keyboard events -> USB HID key reports
 │   │   ├── UhidMouseHandler.ts       # Pointer lock mouse -> USB HID mouse reports
 │   │   ├── KeyInputHandler.ts        # Legacy scrcpy keycode input (Android keycodes)
-│   │   ├── injectText.ts             # Splits text for TYPE_TEXT, names characters with no key
+│   │   ├── injectText.ts             # What can be typed on the device, and how much of it at a time (section 5.5)
+│   │   ├── textTyping.ts             # Types a long text piece by piece, at the speed of the field (section 5.5)
 │   │   ├── hid-usage-tables.ts       # Browser code -> USB HID keycode mapping tables
 │   │   └── toolbox/                  # Toolbar UI (GoogToolBox)
 │   ├── controlMessage/
@@ -121,11 +122,12 @@ src/
 │   │   ├── Mw.ts                     # Middleware base class
 │   │   ├── WebsocketMultiplexer.ts   # Multiplexes sub-protocols over a single WS
 │   │   └── HostTracker.ts            # Announces the local device tracker (HSTS channel)
+│   ├── goog-device/DeviceTyper.ts    # Types text with `input text`, one piece at a time per device (section 5.5)
 │   └── services/
 │       ├── HttpServer.ts             # HTTP listener; static files via ../StaticFileServer.ts
 │       └── WebSocketServer.ts        # WS upgrade handler, routes to middleware
 ├── common/                            # Shared between server and browser
-│   ├── ChannelId.ts                  # Channel enum: VIDEO=0, AUDIO=1, CONTROL=2, DEVICE_MSG=3, METADATA=4, SESSION=5
+│   ├── ChannelId.ts                  # Channel enum: VIDEO=0, AUDIO=1, CONTROL=2, DEVICE_MSG=3, METADATA=4, SESSION=5, TEXT=6
 │   ├── ScrcpyCodec.ts               # Codec ID constants (4-byte magic values) and name lookup
 │   ├── Constants.ts                  # Server version, package name, device paths
 │   ├── Action.ts                     # WebSocket action identifiers (STREAM_SCRCPY, PROBE_DEVICE, etc.)
@@ -151,6 +153,7 @@ All communication between browser and server flows through a single WebSocket co
 | `DEVICE_MSG` | `3` | Server -> Browser | Clipboard, ACK and UHID output from device. Relayed as raw control-socket chunks, not one message per frame; the browser reassembles them (`DeviceMessageFramer`). An unknown message type stops reassembly for the rest of the connection, since its length, and so the next message's start, cannot be known |
 | `METADATA` | `4` | Server -> Browser | Session metadata (sent once at start) |
 | `SESSION` | `5` | Server -> Browser | Capture-session change: the device rotated or the capture was resized (`{width, height}` JSON, sent on each change) |
+| `TEXT` | `6` | Both | Text to type on the device (JSON): `{id, text}` from the browser, `{id, elapsedMs}` or `{id, error}` back when the device is through with it (section 5.5) |
 
 Wire format for every WebSocket message:
 
@@ -215,7 +218,7 @@ Each control message type is identified by its first byte:
 | Type | ID | Description |
 |------|----|-------------|
 | `TYPE_KEYCODE` | `0` | Android keycode press/release |
-| `TYPE_TEXT` | `1` | Text injection (payload: length u32 BE, UTF-8 text; scrcpy's limit is 300 bytes, section 5.5) |
+| `TYPE_TEXT` | `1` | Text injection (payload: length u32 BE, UTF-8 text; scrcpy's limit is 300 bytes). Not used by the app: a long text loses characters this way (section 5.5) |
 | `TYPE_TOUCH` | `2` | Touch event (32 bytes payload) |
 | `TYPE_SCROLL` | `3` | Scroll event with position |
 | `TYPE_BACK_OR_SCREEN_ON` | `4` | Back button or wake screen |
@@ -262,6 +265,7 @@ WebSocket -> ScrcpyDemuxer.onMessage()
     -> channel 3 -> deviceMsgCallback(payload)
     -> channel 4 -> handleMetadata() -> metadataCallback(parsed JSON)
     -> channel 5 -> handleSessionChange() -> sessionChangeCallback({width, height})
+    -> channel 6 -> handleTextAnswer() -> settles the promise of typeText()
 ```
 
 Channel 5 is deliberately not a re-sent channel 4. `StreamClientScrcpy.onMetadata` constructs the `AudioPlayer`, so announcing a rotation by re-sending METADATA would build a fresh audio pipeline on every rotation.
@@ -488,12 +492,16 @@ UHID (User-space HID) creates virtual USB devices on the Android device via scrc
 
 ### 5.5 Sending Text as Key Presses
 
-The toolbar's **send text as key presses** button calls `StreamClientScrcpy.openSendText()`, which opens `SendTextModal` and sends what the user pastes there.
+The toolbar's **send text as key presses** button calls `StreamClientScrcpy.openSendText()`, which opens `SendTextModal` and types what the user pastes there.
 
-- **On the wire:** `splitForInjection()` (`injectText.ts`) composes the text (NFC, so that `e` and a combining accent are sent as `é`) and cuts it into pieces of at most 300 UTF-8 bytes, scrcpy's `INJECT_TEXT_MAX_LENGTH`, between whole characters. Each piece is one `TextControlMessage`, sent in order, back to back. The server handles control messages one at a time, so a touch made after **send** waits behind all of the text.
-- **Characters that do not arrive:** the server looks each character up in Android's virtual key map and skips the ones with no key, without telling the client. `unsupportedCharacters()` predicts them, on the same composed text: everything except printable ASCII, tab, newline, the accented letters scrcpy decomposes (`KeyComposition.java`) and `ç`, `Ç`, `ß`. The dialog names them and points at the clipboard button; sending is still allowed.
+- **Why not scrcpy's inject-text message:** scrcpy injects each key event without waiting (`INJECT_MODE_ASYNC`), Android's `InputDispatcher` gives the focused app one key at a time, and it drops every event that is ten seconds old when its turn comes (`STALE_EVENT_TIMEOUT`, the same in every version). Nobody is told. On two Android 13 devices 440 to 1,000 of 2,000 characters arrived, and keys and taps made meanwhile waited in the same queue and could be dropped too. The one scrcpy message that waits, `GET_CLIPBOARD` with the copy key, copies whatever is selected when the focus is not in a text field, and with clipboard autosync on it sends no reply.
+- **On the device:** the server types with Android's own `input text` (`DeviceTyper`). It hands over each key event only when the app has handled the one before (`INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH`, from Android 5 to 16), so at most one of its keys is ever in the queue, and the command ends when the last is handled. No clipboard is involved. A tap or a key from another viewer is handled between two keys of the text: it is neither held up nor dropped, but it lands in the middle, and one that moves the focus sends the rest elsewhere. `inputTextCommand()` quotes the text for the device's shell, writes an accented letter as its dead key and the letter, as scrcpy does, keeps `%s` from being read as a space, names the stream's display, and goes round the `input` script of Android 5, which does not quote its arguments. Pieces for one device take turns, also those of two viewers. The text is never logged.
+- **In the browser:** `typeText()` (`textTyping.ts`) sends a piece on the TEXT channel and the next one only after the answer, so the rest can still be stopped. All key events of a piece are made when its command starts, so the ten seconds count for the piece: one answered in less has lost nothing to age. The first piece has 50 key events, the next ones aim at 3 seconds by the speed of the last, at most 300 bytes. Sizes count key events, since a capital takes 4 and an accented letter up to 12. A piece that took ten seconds or more ends the typing, and the dialog says that characters may be missing. The answer says that the app has handled the keys, not what it made of them, so the dialog says "sent" and nothing more.
+- **While it is typing:** the dialog stays open, counts the characters sent, and closes when all are. **stop**, Escape and × end it after the piece on its way; the box then holds the rest, and **send** goes on with it. A second Escape or × closes the dialog at once. A click beside it does nothing. A refresh or a lost connection ends it too, and the dialog says how many characters may have been typed without an answer. Closing the stream ends it, and the server cuts off the running command.
+- **The longest text** the dialog takes is `MAX_TEXT_LENGTH` (`injectText.ts`), 100,000 characters. Change it there only.
+- **Characters that are left out:** Android's virtual key map has no key for them. `unsupportedCharacters()` names them, on the composed text (NFC, so that `e` and a combining accent are sent as `é`): everything except printable ASCII, tab, newline, the accented letters made with a dead key (the list of scrcpy's `KeyComposition.java`) and `ç`, `Ç`, `ß`. The dialog shows them before sending and points at the clipboard button; the rest is still sent (`typeableText()`).
 - **Keys stay in the dialog:** `KeyInputHandler` listens on `document.body` and `UhidKeyboardHandler` on `document`, both in the bubble phase, so the dialog stops `keydown` and `keyup` at its own element. A key that closes the dialog on the way down (Enter, Escape) is released outside it, so its repeats and its release are swallowed until it comes up. A key already down when the dialog opens is the reverse case (as it is whenever capture ends: `KeyInputHandler` keeps the held keys per stream and releases them in `removeEventListener()`, and a refresh does so before it closes the socket): `openSendText()` calls `KeyInputHandler.releaseAll()` and `UhidKeyboardHandler.releaseAll()`, which send the release at once to the device of every stream on the page (the dialog takes the keys from all of them), and hands the key to the dialog so that the real release is swallowed too.
-- **Only while the device takes it:** the server drops control messages until its control socket to the device is up (`ScrcpyConnection`), seconds after the WebSocket has opened. The opening METADATA is the first thing it sends after that, so `StreamClientScrcpy.takesControl` is set in `onMetadata()` and cleared by a refresh, a lost connection and the stop function. While it is off the toolbar button is disabled, with the reason in its tooltip, and an open dialog disables **send** and says to copy the text to keep it. It enables **send** again if the stream comes back, but nothing on the page can do that meanwhile: only the toolbar's refresh button reconnects, it is out of reach behind the dialog, and `StreamHandle` has no refresh. The stop function closes the dialog; the app's stream window runs it when the connection ends (after 4 s if it failed), `embed.html` does not.
+- **Only while the device takes it:** the server takes no text, and drops control messages, until its control socket to the device is up (`ScrcpyConnection`), seconds after the WebSocket has opened. The opening METADATA is the first thing it sends after that, so `StreamClientScrcpy.takesControl` is set in `onMetadata()` and cleared by a refresh, a lost connection and the stop function. While it is off the toolbar button is disabled, with the reason in its tooltip, and an open dialog disables **send** and says to copy the text to keep it. It enables **send** again if the stream comes back, but nothing on the page can do that meanwhile: only the toolbar's refresh button reconnects, it is out of reach behind the dialog, and `StreamHandle` has no refresh. The stop function closes the dialog; the app's stream window runs it when the connection ends (after 4 s if it failed), `embed.html` does not.
 - **On other people's pages:** the dialog shows wherever `startStream()` is called. Its class is `stream-dialog` in place of `modal` (`ModalOptions.dialogClass`), because Bootstrap and Bulma hide `.modal`, and a hidden dialog that `showModal()` has opened locks the page. `modal.css` styles both classes. The tokens it needs beyond those of `ws-scrcpy.css` are set on the dialog itself, so the page keeps its own `--font-mono` and the like.
 
 ---
@@ -893,6 +901,7 @@ Browser WS connect (action=stream, udid=xxx, videoCodec=h265, ...)
     -> Start FrameReader on video + audio sockets
     -> Forward: TCP frames -> channel prefix -> WS send
     -> Forward: WS channel 2 -> control TCP socket
+    -> WS channel 6 -> DeviceTyper -> adb shell `input text`
     -> On disconnect: kill process, remove reverse, close sockets
 ```
 

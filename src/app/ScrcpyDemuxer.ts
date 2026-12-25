@@ -8,6 +8,8 @@ const PTS_FLAG_CONFIG = 0x8000000000000000n;
 const PTS_FLAG_KEYFRAME = 0x4000000000000000n;
 const PTS_CLEAR_FLAGS = 0x3fffffffffffffffn;
 
+const CONNECTION_LOST = 'the connection was lost';
+
 export interface SessionMetadata {
     deviceName: string;
     videoCodec: string;
@@ -48,6 +50,9 @@ export class ScrcpyDemuxer {
     private sessionChangeCallback?: SessionChangeCallback;
     private disconnectCallback?: DisconnectCallback;
     private pendingControl: Uint8Array[] = [];
+    /** The pieces of text the device is not through with yet, by the id they went out with. */
+    private readonly pendingText = new Map<number, { resolve: (ms: number) => void; reject: (e: Error) => void }>();
+    private nextTextId = 1;
     /**
      * DEVICE_MSG frames are TCP chunks, not messages (the server relays the
      * control socket's bytes as they arrive), so they are reassembled here.
@@ -61,7 +66,10 @@ export class ScrcpyDemuxer {
         this.ws.binaryType = 'arraybuffer';
         this.ws.onmessage = this.onMessage;
         this.ws.onopen = () => this.flushPending();
-        this.ws.onclose = (ev) => this.disconnectCallback?.(ev);
+        this.ws.onclose = (ev) => {
+            this.rejectPendingText();
+            this.disconnectCallback?.(ev);
+        };
         this.ws.onerror = () => {};
     }
 
@@ -101,7 +109,34 @@ export class ScrcpyDemuxer {
         }
     }
 
+    /**
+     * Type a short text on the device. Resolves with the milliseconds that took,
+     * once the device is through with it; rejects with a reason for the user.
+     */
+    typeText(text: string): Promise<number> {
+        return new Promise((resolve, reject) => {
+            if (this.ws.readyState !== WebSocket.OPEN) {
+                reject(new Error(CONNECTION_LOST));
+                return;
+            }
+            const id = this.nextTextId++;
+            this.pendingText.set(id, { resolve, reject });
+            const payload = new TextEncoder().encode(JSON.stringify({ id, text }));
+            const msg = new Uint8Array(1 + payload.length);
+            msg[0] = ChannelId.TEXT;
+            msg.set(payload, 1);
+            this.ws.send(msg);
+        });
+    }
+
+    private rejectPendingText(): void {
+        for (const { reject } of this.pendingText.values()) reject(new Error(CONNECTION_LOST));
+        this.pendingText.clear();
+    }
+
     close(): void {
+        // No answer is read once this side has closed; the close event may take its time.
+        this.rejectPendingText();
         if (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING) {
             this.ws.close();
         }
@@ -138,6 +173,9 @@ export class ScrcpyDemuxer {
             case ChannelId.SESSION:
                 this.handleSessionChange(payload);
                 break;
+            case ChannelId.TEXT:
+                this.handleTextAnswer(payload);
+                break;
         }
     };
 
@@ -172,6 +210,20 @@ export class ScrcpyDemuxer {
             this.sessionChangeCallback?.(change);
         } catch {
             console.error('[ScrcpyDemuxer] Failed to parse session change');
+        }
+    }
+
+    private handleTextAnswer(payload: Uint8Array): void {
+        try {
+            const answer: { id: number; elapsedMs?: number; error?: string } = JSON.parse(
+                new TextDecoder().decode(payload),
+            );
+            const pending = this.pendingText.get(answer.id);
+            this.pendingText.delete(answer.id);
+            if (typeof answer.elapsedMs === 'number') pending?.resolve(answer.elapsedMs);
+            else pending?.reject(new Error(answer.error || 'the device did not take it'));
+        } catch {
+            console.error('[ScrcpyDemuxer] Failed to parse the answer to a text');
         }
     }
 

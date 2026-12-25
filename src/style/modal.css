@@ -664,6 +664,7 @@ dialog.send-text-modal .send-text-warning {
     overflow-wrap: anywhere;
 }
 
+dialog.send-text-modal .send-text-status,
 dialog.send-text-modal .send-text-waiting {
     margin: 0.6rem 0 0;
     font-size: 0.9em;
