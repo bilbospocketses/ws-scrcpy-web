@@ -14,6 +14,10 @@ export const PCM_WORKLET_NAME = 'pcm-worklet';
  * The lowest is taken per second played. A second that ends higher than any
  * before it means the burst is still coming in, so the count starts again:
  * otherwise a slow burst would be dropped in several skips.
+ *
+ * AFTER A SUSPENSION. process() is not called while the AudioContext is suspended,
+ * so the queue left from before is old. AudioPlayer keeps the newest sound itself
+ * meanwhile, and sends `keepNewest` behind it when the context runs again.
  */
 export const PCM_WORKLET_SOURCE = `
 const SURPLUS_SECONDS = 10;
@@ -29,6 +33,10 @@ class PcmWorkletProcessor extends AudioWorkletProcessor {
         this._secondLowest = Infinity;
         this._restartCount();
         this.port.onmessage = (e) => {
+            if (e.data.keepNewest !== undefined) {
+                this._keepNewest(e.data.keepNewest);
+                return;
+            }
             this._queue.push({
                 channels: e.data.channels,
                 numFrames: e.data.numFrames,
@@ -115,6 +123,20 @@ class PcmWorkletProcessor extends AudioWorkletProcessor {
         }
         this._queue.splice(0, count);
         this._queued -= dropped;
+    }
+
+    // Whole blocks, oldest first, until no more than \`frames\` are left or only the last one is.
+    _keepNewest(frames) {
+        let count = 0;
+        while (this._queued > frames && count < this._queue.length - 1) {
+            const block = this._queue[count];
+            this._queued -= block.numFrames - block.offset;
+            count += 1;
+        }
+        this._queue.splice(0, count);
+        this._secondFrames = 0;
+        this._secondLowest = Infinity;
+        this._restartCount();
     }
 }
 

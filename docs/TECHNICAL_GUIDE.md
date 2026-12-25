@@ -407,11 +407,11 @@ The `PcmWorklet` is loaded via Blob URL (the source code is an inline string in 
 
 A limit on the queue's length would not do. On a connection that stalls every few seconds, the queue left by the first stall is what bridges the next ones, and cutting it makes every stall audible. In a simulation with 0.6 s stalls at random moments about 3 s apart, 5 minutes had 2 gaps without any limit, 35 with a 5 s window, 5 with 8 s and 2 with 10 s. Stalls that come more than about 10 s apart are treated as single ones: each costs its gap and, 10 s later, a skip.
 
-While the `AudioContext` is suspended (4.4) nothing is played and the queue grows: the first click plays the oldest sound first, and the surplus is dropped about 10 s later. A restart builds a new worklet with an empty queue. Lengths are counted in samples at the context's rate, which `AudioPlayer` sets to 48 kHz, the rate scrcpy sends.
+**While the `AudioContext` is suspended** (4.4) the worklet plays nothing, so `AudioPlayer` sends it only the first 0.2 s, then keeps the newest 0.2 s itself and drops the rest. (The first 0.2 s goes out because a context that may play at once still reads `suspended` for a moment after it runs; holding sound back then would make every normal start late.) When the context runs again it sends those blocks, followed by a `keepNewest` message that makes the worklet drop what it still had from before. The sound is then the present one at once, and the 10 seconds above play no part. This covers a context that waits for the first click and one the browser suspends again later, for example for a tab in the background. A restart builds a new worklet with an empty queue. Lengths are counted in samples at the context's rate, which `AudioPlayer` sets to 48 kHz, the rate scrcpy sends.
 
 ### 4.4 Autoplay Policy
 
-Browsers block audio playback until a user gesture. `StreamClientScrcpy` registers one-shot `click` and `keydown` listeners on `document` to call `AudioPlayer.resume()` (which resumes a suspended `AudioContext`).
+Browsers block audio playback until a user gesture. `StreamClientScrcpy` registers one-shot `click` and `keydown` listeners on `document` to call `AudioPlayer.resume()` (which resumes a suspended `AudioContext`). What happens to the sound until then is in 4.3.
 
 ---
 

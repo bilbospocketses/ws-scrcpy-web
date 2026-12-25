@@ -8,6 +8,17 @@ import { decodeS16LEToFloat32Planar } from './pcmConvert';
  */
 export const MAX_DECODER_ERRORS_IN_A_ROW = 10;
 
+const SAMPLE_RATE = 48000;
+
+/** How much sound is kept while the browser has the AudioContext suspended: the newest 0.2 s. */
+const KEPT_WHILE_SUSPENDED = 0.2 * SAMPLE_RATE;
+
+/** Decoded sound on its way to the worklet. */
+interface PcmBlock {
+    channels: Float32Array[];
+    numFrames: number;
+}
+
 export class AudioPlayer {
     // Explicit `| undefined` (matching `configData` below) because
     // `exactOptionalPropertyTypes` is on: stop() clears these back to
@@ -22,6 +33,12 @@ export class AudioPlayer {
     /** Decoder errors since the last decoded frame. */
     private decoderErrors = 0;
     private emptyPacketLogged = false;
+    /** The newest sound, while the AudioContext is not running. */
+    private heldBlocks: PcmBlock[] = [];
+    /** The context has not been running since the last block, so what the worklet still has is old. */
+    private suspended = false;
+    /** Frames handed to the worklet since then all the same; see playBlock(). */
+    private sentWhileSuspended = 0;
 
     constructor(private readonly codec: string) {}
 
@@ -29,8 +46,13 @@ export class AudioPlayer {
         if (this.started) return;
         this.started = true;
 
-        const context = new AudioContext({ latencyHint: 'interactive', sampleRate: 48000 });
+        const context = new AudioContext({ latencyHint: 'interactive', sampleRate: SAMPLE_RATE });
         this.audioContext = context;
+        // Before the first click, and again whenever the browser likes, for example
+        // for a tab in the background.
+        context.onstatechange = () => {
+            if (this.audioContext === context) this.followContextState();
+        };
 
         // Load worklet via Blob URL
         const blob = new Blob([PCM_WORKLET_SOURCE], { type: 'application/javascript' });
@@ -124,7 +146,7 @@ export class AudioPlayer {
 
         const config: AudioDecoderConfig = {
             codec: this.webCodecsCodecString(),
-            sampleRate: 48000,
+            sampleRate: SAMPLE_RATE,
             numberOfChannels: 2,
         };
 
@@ -171,9 +193,55 @@ export class AudioPlayer {
             channels.push(channelData);
         }
         audioData.close();
+        this.playBlock({ channels, numFrames });
+    }
+
+    /**
+     * Hand one block to the worklet, or keep it while the context is suspended.
+     * The worklet plays nothing then, so whatever it is given stays in memory and
+     * comes out late: a page left open without a click would fill up for hours.
+     */
+    private playBlock(block: PcmBlock): void {
+        // The state can change before its event arrives, so it is read here too.
+        this.followContextState();
+        if (!this.suspended) {
+            this.postBlock(block);
+            return;
+        }
+        // A context that may play at once still reads 'suspended' for a moment after
+        // it runs. Holding sound back then would make a normal start late for good,
+        // so the first 0.2 s goes out anyway.
+        if (this.sentWhileSuspended + block.numFrames <= KEPT_WHILE_SUSPENDED) {
+            this.sentWhileSuspended += block.numFrames;
+            this.postBlock(block);
+            return;
+        }
+        this.heldBlocks.push(block);
+        let frames = this.heldBlocks.reduce((sum, b) => sum + b.numFrames, 0);
+        while (frames > KEPT_WHILE_SUSPENDED && this.heldBlocks.length > 1) {
+            frames -= this.heldBlocks.shift()!.numFrames;
+        }
+    }
+
+    /** On the way back to running, start with the newest sound: the kept blocks, and no older queue. */
+    private followContextState(): void {
+        if (!this.workletReady) return;
+        if (this.audioContext?.state !== 'running') {
+            this.suspended = true;
+            return;
+        }
+        if (!this.suspended) return;
+        this.suspended = false;
+        this.sentWhileSuspended = 0;
+        for (const block of this.heldBlocks) this.postBlock(block);
+        this.heldBlocks = [];
+        this.workletNode!.port.postMessage({ keepNewest: KEPT_WHILE_SUSPENDED });
+    }
+
+    private postBlock(block: PcmBlock): void {
         this.workletNode!.port.postMessage(
-            { channels, numFrames },
-            channels.map((c) => c.buffer),
+            block,
+            block.channels.map((c) => c.buffer),
         );
     }
 
@@ -227,10 +295,7 @@ export class AudioPlayer {
         const channels = decodeS16LEToFloat32Planar(data, channelCount);
         const framesPerChannel = channels[0]?.length ?? 0;
 
-        this.workletNode!.port.postMessage(
-            { channels, numFrames: framesPerChannel },
-            channels.map((c) => c.buffer),
-        );
+        this.playBlock({ channels, numFrames: framesPerChannel });
     }
 
     async resume(): Promise<void> {
@@ -280,5 +345,8 @@ export class AudioPlayer {
         this.configData = undefined;
         this.decoderErrors = 0;
         this.emptyPacketLogged = false;
+        this.heldBlocks = [];
+        this.suspended = false;
+        this.sentWhileSuspended = 0;
     }
 }

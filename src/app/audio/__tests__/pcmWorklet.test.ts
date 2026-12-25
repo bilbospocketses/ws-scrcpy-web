@@ -1,6 +1,5 @@
-import vm from 'node:vm';
 import { describe, expect, it } from 'vitest';
-import { PCM_WORKLET_NAME, PCM_WORKLET_SOURCE } from '../PcmWorklet';
+import { createPcmProcessor } from './createPcmProcessor';
 
 /**
  * The real worklet source, fed the way a connection feeds it and read the way
@@ -10,26 +9,6 @@ import { PCM_WORKLET_NAME, PCM_WORKLET_SOURCE } from '../PcmWorklet';
  * the sound is, what was skipped and where it fell silent. No clock is involved:
  * time is the number of samples played.
  */
-
-interface Processor {
-    port: { onmessage(e: { data: { channels: Float32Array[]; numFrames: number } }): void };
-    process(inputs: Float32Array[][], outputs: Float32Array[][]): boolean;
-}
-
-function createProcessor(sampleRate: number): Processor {
-    let Registered: (new () => Processor) | undefined;
-    vm.runInNewContext(PCM_WORKLET_SOURCE, {
-        sampleRate,
-        AudioWorkletProcessor: class {
-            public port = {};
-        },
-        registerProcessor: (name: string, processor: new () => Processor) => {
-            expect(name).toBe(PCM_WORKLET_NAME);
-            Registered = processor;
-        },
-    });
-    return new Registered!();
-}
 
 /** When the sound recorded at second `t` reaches the browser. Order is kept, as on a WebSocket. */
 type Arrival = (t: number) => number;
@@ -69,7 +48,7 @@ interface Heard {
 }
 
 function play(arrival: Arrival, { seconds = 60, block = 960, resumedAt = 0, sampleRate = 48000 } = {}): Heard {
-    const processor = createProcessor(sampleRate);
+    const processor = createPcmProcessor(sampleRate);
     const total = seconds * sampleRate;
     const arrivals: { at: number; first: number }[] = [];
     for (let first = 0; first + block <= total; first += block) {
@@ -141,7 +120,8 @@ describe('PcmWorklet after one stall', () => {
         expect(heard.gaps).toBe(1);
     });
 
-    it('30 s of waiting for the first click: the old sound is dropped once', () => {
+    // AudioPlayer keeps this from happening; see audioPlayerSuspended.test.ts.
+    it('30 s queued before the first sample is played: the old sound is dropped once', () => {
         const heard = play(steady, { resumedAt: 30 });
 
         expect(heard.delay).toBeLessThanOrEqual(0.5);
