@@ -1,6 +1,7 @@
-/** Modes of the two kinds of entry the file browser tells apart. */
+/** Modes of the kinds of entry the file browser tells apart. */
 export const FILE = 0o100644;
 export const DIR = 0o040755;
+export const LINK = 0o120777;
 
 /** What a folder holds: each entry's name and mode. */
 export type Folder = [name: string, mode: number][];
@@ -29,6 +30,17 @@ export class DeviceCommand {
 
     entry(name: string, mode: number): void {
         this.reply('DENT', [...u32(mode), ...u32(1), ...u32(1), ...u32(text(name).length), ...text(name)]);
+    }
+
+    /** A link, with what it leads to as the server sends it: after the name. A broken one is a plain `entry`. */
+    link(name: string, target: number, size = 1): void {
+        const own = [...u32(LINK), ...u32(1), ...u32(1), ...u32(text(name).length), ...text(name)];
+        this.reply('DENT', [...own, ...u32(target), ...u32(size), ...u32(1)]);
+    }
+
+    /** Some of the folder could not be read. */
+    part(message: string): void {
+        this.reply('PART', [...u32(text(message).length), ...text(message)]);
     }
 
     data(content: string): void {

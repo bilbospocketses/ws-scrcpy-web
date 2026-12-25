@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'http';
 import { AdbClient, parseSerialFromMdnsName } from '../AdbClient';
+import { adbFailureReason } from '../adbFailure';
 import { resolveUserId } from '../auth/currentUser';
 import { Config } from '../Config';
 import { parseScreenState, SCREEN_STATE_COMMAND } from '../deviceScreenState';
@@ -325,7 +326,8 @@ export class DeviceDiscoveryApi {
                     try {
                         await this.adbClient.shell(udid, `rm -rf ${shArg(filePath)}`);
                     } catch (err) {
-                        errors.push({ path: filePath, error: (err as Error).message });
+                        log.error(`delete failed: ${(err as Error).message}`);
+                        errors.push({ path: filePath, error: adbFailureReason(err) });
                     }
                 }
                 const success = errors.length === 0;

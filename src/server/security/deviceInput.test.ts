@@ -148,6 +148,10 @@ describe('deviceInput', () => {
             expect(() => assertDeletablePaths(['///'])).toThrow();
         });
 
+        it('drops a slash at the end: `rm` would follow a link through it, and empty the folder it leads to', () => {
+            expect(assertDeletablePaths(['/mnt/x/link/', '/mnt/x/a.txt '])).toEqual(['/mnt/x/link', '/mnt/x/a.txt ']);
+        });
+
         it('allows entries beneath a protected root', () => {
             expect(assertDeletablePaths(['/sdcard/Download'])).toEqual(['/sdcard/Download']);
         });

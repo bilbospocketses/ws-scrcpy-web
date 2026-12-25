@@ -428,6 +428,14 @@
     font-size: 13px;
 }
 
+/* Above the files: some of the folder is missing from them, and why. */
+.list-files-partial {
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--modal-divider);
+    font-size: 13px;
+    overflow-wrap: anywhere;
+}
+
 /* Why a folder did not open: adb's own words, which can be long and hold a path. */
 .list-files-loading.failed {
     opacity: 1;

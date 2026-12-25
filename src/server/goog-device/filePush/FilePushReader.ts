@@ -4,9 +4,10 @@ import * as path from 'path';
 import { CommandControlMessage, FilePushState } from '../../../app/controlMessage/CommandControlMessage';
 import { FilePushResponseStatus } from '../../../app/googDevice/filePush/FilePushResponseStatus';
 import { AdbClient } from '../../AdbClient';
+import { adbFailureReason } from '../../adbFailure';
 import { Config } from '../../Config';
 import { Logger } from '../../Logger';
-import { assertSafeRemotePath } from '../../security/deviceInput';
+import { assertSafeRemotePath, shArg } from '../../security/deviceInput';
 import { closeReason } from '../../util/closeReason';
 
 enum State {
@@ -174,6 +175,16 @@ export class FilePushReader {
                         },
                     };
                     try {
+                        // Into a folder, or a link to one, adb would push the file
+                        // under the name of the temp file.
+                        const isFolder = `[ -d ${shArg(this.fileName)} ] && echo folder || true`;
+                        if ((await this.adbClient.shell(this.serial, isFolder)) === 'folder') {
+                            this.closeWithError(
+                                FilePushResponseStatus.ERROR_FAILED_TO_CREATE,
+                                'a folder has this name',
+                            );
+                            return;
+                        }
                         await this.adbClient.push(this.serial, this.tempFilePath, this.fileName);
                         this.sendResponse(FilePushResponseStatus.NO_ERROR);
                     } catch (error: any) {
@@ -181,7 +192,7 @@ export class FilePushReader {
                             `Push error (${this.serial} | ${this.fileName}):`,
                             error.message,
                         );
-                        this.closeWithError(FilePushResponseStatus.ERROR_OTHER, error.message);
+                        this.closeWithError(FilePushResponseStatus.ERROR_OTHER, adbFailureReason(error));
                         return;
                     }
                 }

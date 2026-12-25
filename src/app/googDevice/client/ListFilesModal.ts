@@ -39,6 +39,8 @@ type Download = {
     load?: number | undefined;
     /** For a LIST: its entries so far. Its own, because two listings can arrive at once. */
     listing: Entry[];
+    /** For a LIST: why some of the folder is not among them. */
+    partial?: string | undefined;
     /** Why it failed, once the device has said so. The channel's close still follows. */
     failure?: string | undefined;
 };
@@ -84,6 +86,8 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
     private filterText = '';
     /** Shown in place of files while there is no listing: "loading...", or why the folder did not open. */
     private placeholder?: HTMLElement | undefined;
+    /** Why some of the folder on screen is missing from its list. */
+    private partial?: string | undefined;
     /** Goes up whenever the list leaves the screen; an answer asked for under an older number is dropped. */
     private loadSeq = 0;
     /** The folder being loaded, until its listing is shown. */
@@ -755,7 +759,8 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
     /**
      * Show a complete listing, with nothing selected, or why there is none, unless
      * the list has moved on since it was asked for. A failed one shows none of its
-     * entries: a part of a folder would pass for all of it.
+     * entries: a part of a folder would pass for all of it. One the device could
+     * read in part only is no failure: it comes with the reason, shown above it.
      */
     private endLoad(download: Download, failure: string | undefined): void {
         debugLog(TAG, 'directory listing ended,', download.listing.length, 'entries for path:', download.path, failure);
@@ -769,6 +774,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         this.loadingPath = undefined;
         this.placeholder = undefined;
         this.entries = download.listing;
+        this.partial = download.partial;
         this.selectedPaths.clear();
         this.applyFilterAndSort();
         this.renderBreadcrumbs();
@@ -796,6 +802,11 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
                 if (entry.name !== '.' && entry.name !== '..') {
                     this.downloads.get(channel)?.listing.push(entry);
                 }
+                return;
+            }
+            case Protocol.PART: {
+                const download = this.downloads.get(channel);
+                if (download) download.partial = parseFailReply(data) || 'no reason given';
                 return;
             }
             case Protocol.DONE: {
@@ -1043,8 +1054,16 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         }
         this.rowsContainer.innerHTML = '';
         this.updateHeaderCheck();
+        if (this.partial !== undefined) {
+            const note = document.createElement('div');
+            note.className = 'list-files-partial';
+            note.textContent = `some of this folder could not be read: ${this.partial}`;
+            this.rowsContainer.appendChild(note);
+        }
 
         if (this.filteredEntries.length === 0) {
+            // Not "empty": what is missing may be all there is.
+            if (this.partial !== undefined && !this.filterText) return;
             this.rowsContainer.appendChild(this.messageRow(this.filterText ? 'no matching files' : 'empty directory'));
             return;
         }

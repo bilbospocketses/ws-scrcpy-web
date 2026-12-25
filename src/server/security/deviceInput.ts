@@ -97,8 +97,9 @@ const MAX_DELETE_PATHS = 1000;
  * (`rm -rf`). The op is auth-gated, but a bug or a same-origin script could
  * still drive it, so we defend in depth: the list must be a bounded array of
  * absolute, well-formed paths with no `.`/`..` traversal segments, and must not
- * name a catastrophic storage/system root. Returns the validated paths, else
- * throws.
+ * name a catastrophic storage/system root. Returns the validated paths, without a
+ * slash at the end, else throws: through that slash `rm` would follow a link and
+ * empty the folder it leads to, instead of removing the link.
  */
 export function assertDeletablePaths(paths: unknown): string[] {
     if (!Array.isArray(paths) || paths.length === 0) {
@@ -107,7 +108,7 @@ export function assertDeletablePaths(paths: unknown): string[] {
     if (paths.length > MAX_DELETE_PATHS) {
         throw new Error(`too many paths: ${paths.length} (max ${MAX_DELETE_PATHS})`);
     }
-    for (const p of paths) {
+    return paths.map((p: unknown) => {
         if (typeof p !== 'string' || p.length === 0) {
             throw new Error('each path must be a non-empty string');
         }
@@ -124,8 +125,8 @@ export function assertDeletablePaths(paths: unknown): string[] {
         if (PROTECTED_ROOTS.has(normalized)) {
             throw new Error(`refusing to delete a protected root: ${normalized}`);
         }
-    }
-    return paths as string[];
+        return normalized;
+    });
 }
 
 // ---------------------------------------------------------------------------
