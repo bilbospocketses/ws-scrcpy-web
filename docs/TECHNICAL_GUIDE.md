@@ -923,7 +923,10 @@ In production (MSI/AppImage), the Rust launcher (`ws-scrcpy-web-launcher.exe`) s
      on its way), it is closed with code 4501, and its window shows the reason; of the measured rounds only the one in
      which the probe itself ended the console host had that. What is read on Windows is private (`_agent.inSocket`,
      `_agent._conoutSocketWorker._worker`, `_agent.exitCode`); a node-pty without one of the first two gets a warning in
-     the log and a shell that works without that listener
+     the log and a shell that works without that listener. One place stays without a listener: on Windows node-pty's
+     `kill()` starts a helper process (`conpty_console_list_agent`) to ask which processes the console has, and keeps it
+     in a variable of its own. If Windows refuses to start that helper, nobody hears the error, and it ends the server
+     (read in the source of node-pty 1.1.0; no run has shown it)
    - `FileListing` -- file manager operations. `AdbUtils.pipeReadDirToStream` takes the names from `AdbClient.shellRaw`, not `shell`, which trims: a name may start or end with a space. `stat` is asked about each name itself; for a link, `statTarget` asks where it leads (`stat -L`, or the device's shell where `stat` has no `-L`), and the `DENT` carries that mode, size and mtime after the name, where a browser that does not know of them does not look. `ls` exits non-zero when one name cannot be read: if everything on its stderr is an `ls:` line and there are names, they are sent, then a `PART` frame (ours, not adb's; laid out as a `FAIL`) with the first reason. Any other failure is a `FAIL`. Its text comes from `adbFailureReason` (`src/server/adbFailure.ts`), which takes the command's stderr; an `AdbExecError`'s message holds the command and the server's paths, so it goes neither to the browser nor to the log, which gets the kind of the error (`describeError`). `FilePushReader` refuses an upload whose name is a folder on the device. It answers `START` when its temporary file is open and each `APPEND` when the piece is written; an error of that file fails this upload once (`onTempError`), and `FINISH` pushes only what `end()` reports as whole. A `RECV` first asks the device to open the file and for its size (`askFile`), because `adb exec-out` has neither a second stream nor an exit code: what `cat` complains about would pass for the file. `readFile` then has the command write `cat`'s exit code behind a random mark after the content, and compares the bytes with the size: more is a file being written, fewer fails, except for a file without blocks, which the kernel makes up as it is read (`/proc`, `/sys`). Over 50 MB is refused before it is read, since the server holds the whole file
 
 **Graceful shutdown** (`gracefulShutdown()` in `index.ts`, its steps in `runGracefulShutdown()` in
@@ -2681,7 +2684,7 @@ Six separate mechanisms produce "the stream connected but I see a black
 rectangle", and they need entirely different responses. Issue #498 spent
 several days moving between them, so each is recorded here with the
 measurement that identified it. Issue #703 added two more (25.9, 25.10), both
-found on redroid and neither anywhere near the video path. 25.11 is the black
+found on redroid. 25.10 is nowhere near the video path. 25.11 is the black
 screen a NEXT viewer sees when a closed session is still holding the device.
 
 All figures below come from a Pixel 10a (Android 17, Exynos) with the stream
@@ -2900,7 +2903,7 @@ its type map says.
 | `src/server/StreamCongestion.ts` | Sheds video and audio past 4 MiB unsent and resumes at a keyframe — 25.12 |
 | `src/server/ScrcpyConnection.ts` | Stall watchdog, the server-side keyframe request (25.9), `scrcpy-server effective:` |
 
-### 25.9 The device never sends a config packet at all
+### 25.9 No config packet arrives
 
 Distinct from 25.2, and the distinction is the whole diagnosis: there, config
 arrived and a keyframe did not. Here **nothing decodable ever arrives** —
@@ -2931,15 +2934,25 @@ session had media frames from about 340 ms and first config only at about 5.3 s.
 Smoke row 8.17 is automated on that fixture (qa-harness #95,
 `suites/wssw-virtual/playwright/specs/config-recovery.spec.ts`).
 
-**The loss is not ours.** The server's own packet counter and an independent
-NAL scan of the bytes we forward agree: when the counter says `config=0`, the
-payload genuinely contains none. That rules out mis-flagging in `FrameReader`,
-which was the leading suspicion for months.
+**Where the packets went is open.** The server's own packet counter and an
+independent NAL scan of the bytes we forward agree: when the counter says
+`config=0`, the payload contains none. That rules out mis-flagging in
+`FrameReader`, which was the leading suspicion for months. It does not show that
+the device sent none, because both look behind the place where our own server
+could lose packets up to 0.5.13. It reads 80 bytes of the video socket, then 4 of
+the audio socket, and only then puts a `FrameReader` on both. In between the
+sockets went on flowing with nobody listening, and node drops what a flowing
+socket receives then: whatever came with the 80 bytes or before the reader was
+there, so above all the config packet and the keyframe, and the first audio
+packets likewise. Shown with real sockets in
+`scrcpyConnectionFirstPackets.test.ts`. Now `readExact` leaves its socket paused,
+and the next reader resumes it. Whether the stalled sessions above were this loss
+stays open until the first bytes of the video socket are recorded on redroid.
 
 Recovered by a `TYPE_RESET_VIDEO` request, which either side can send (25.2).
 **The server asks on the first media frame that has no config packet before it**
-(#1019: an SM-A515F, whose Exynos encoders start this way, showed its first
-picture only after five to seven seconds). It logs `no config packet yet —
+(#1019: an SM-A515F, whose streams began this way, showed its first picture only
+after five to seven seconds). It logs `no config packet yet —
 requested a keyframe`, scrcpy-server logs `Video capture reset`, and config
 arrives with the keyframe. The request is bounded to 3 attempts, 2 s apart, and
 gated twice:
