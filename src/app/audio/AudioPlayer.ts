@@ -13,8 +13,11 @@ const SAMPLE_RATE = 48000;
 /** How much sound is kept while the browser has the AudioContext suspended: the newest 0.2 s. */
 const KEPT_WHILE_SUSPENDED = 0.2 * SAMPLE_RATE;
 
-/** What a browser takes as the user's consent to sound. A touch may never become a click; see listenForGestures(). */
-const GESTURES = ['click', 'keydown', 'touchend'];
+/**
+ * What may let a browser start sound; see listenForGestures(). Browsers differ in
+ * which of them count. One that does not is refused, and the next one tries again.
+ */
+const GESTURES = ['pointerup', 'touchend', 'click', 'keydown'];
 
 /** Decoded sound on its way to the worklet. */
 interface PcmBlock {
@@ -339,6 +342,7 @@ export class AudioPlayer {
      * pause the sound again later, so these stay until stop(), which every end of
      * a stream calls. Captured, on the document: FeaturedInteractionHandler cancels
      * touches on the picture, so that no click follows, and stops them at the body.
+     * They only listen: nothing is canceled or stopped here.
      */
     private listenForGestures(): void {
         for (const type of GESTURES) {

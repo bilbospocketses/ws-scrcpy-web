@@ -240,16 +240,44 @@ describe('sound the browser has paused comes back with a click or a key', () => 
         expect(context.resume).not.toHaveBeenCalled();
     });
 
-    // FeaturedInteractionHandler cancels touches on the picture and stops them at
-    // the body: no click follows them, and they do not reach the document.
-    it('a touch on the picture counts, although other code keeps it from bubbling', async () => {
+    // Other code takes keys and touches for the device and stops them on the way up.
+    it.each(['pointerup', 'touchend', 'click', 'keydown'])(
+        'a %s counts although it never reaches the document, and is left as it was',
+        async (type) => {
+            const { context, container } = await stream();
+            const swallow = (event: Event) => event.stopPropagation();
+            document.body.addEventListener(type, swallow);
+            const event = new Event(type, { bubbles: true, cancelable: true });
+
+            container.dispatchEvent(event);
+
+            document.body.removeEventListener(type, swallow);
+            expect(context.state).toBe('running');
+            expect(event.defaultPrevented).toBe(false);
+        },
+    );
+
+    // On a phone the first gesture in the page is often a tap on the picture. The
+    // handler cancels it, so no click follows: the sound used to stay off.
+    it('the first tap on the picture starts the sound, and the handler still gets it', async () => {
+        const { FeaturedInteractionHandler } = await vi.importActual<
+            typeof import('../../../interactionHandler/FeaturedInteractionHandler')
+        >('../../../interactionHandler/FeaturedInteractionHandler');
         const { context, container } = await stream();
-        const swallow = (event: Event) => event.stopPropagation();
-        document.body.addEventListener('touchend', swallow);
+        const picture = document.createElement('canvas');
+        container.appendChild(picture);
+        const player = { getTouchableElement: () => picture, getScreenInfo: () => ({}) };
+        const handler = new FeaturedInteractionHandler(player as never, { sendMessage() {} });
+        const reachedDocument = vi.fn();
+        document.addEventListener('touchend', reachedDocument);
+        const tap = new TouchEvent('touchend', { bubbles: true, cancelable: true });
 
-        container.dispatchEvent(new Event('touchend', { bubbles: true }));
+        picture.dispatchEvent(tap);
 
-        document.body.removeEventListener('touchend', swallow);
+        document.removeEventListener('touchend', reachedDocument);
+        handler.release();
+        expect(tap.defaultPrevented).toBe(true); // which is why no click follows
+        expect(reachedDocument).not.toHaveBeenCalled();
         expect(context.state).toBe('running');
     });
 
