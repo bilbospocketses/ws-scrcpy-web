@@ -19,6 +19,7 @@ import { requireOperator } from '../auth/requireOperator';
 import { Config } from '../Config';
 import { detectInstallScope } from '../InstallScope';
 import { Logger } from '../Logger';
+import { liveStreams } from '../liveStreams';
 import { getServiceClient, type ServiceClientFactoryResult } from '../service';
 import { ServiceInstallError } from '../service/ServyClient';
 import {
@@ -35,6 +36,7 @@ import {
 import { stageSystemHelper } from '../service/systemHelper';
 import type { CommandRunner } from '../service/systemServiceCli';
 import { buildDetachedSpawn, type DetachedSpawnPlan, resolveSystemTool } from '../service/systemTools';
+import { closeStreamsBeforeAdbStops } from '../shutdownHelpers';
 import { copyFileAtomicSync, writeFileAtomicSync } from '../util/atomicFile';
 import { refuseInContainer } from './containerGuard';
 import { readJsonBody } from './utils';
@@ -618,8 +620,13 @@ export class ServiceApi {
             // success: the unit is enabled+started (or queued via Restart). Exit local
             // to free the port; the frontend's /api/service/status poll reconnects.
             this.scheduleExit(() => {
-                log.info('install-flow: local instance exiting (handoff to system service via pkexec)');
-                process.exit(0);
+                // The page has its answer by now. A phone kept awake by a stream
+                // gets its own setting back first: the service has another
+                // store, which does not know it.
+                void closeStreamsBeforeAdbStops(log).then(() => {
+                    log.info('install-flow: local instance exiting (handoff to system service via pkexec)');
+                    process.exit(0);
+                });
             }, 1_500);
             const disk = this.readDiskConfig();
             const body: ServiceActionSuccess = {
@@ -1261,14 +1268,16 @@ export class ServiceApi {
             // is delegated to Update.exe; this spawn stays unelevated, mirroring
             // the linux helper's pkexec self-elevation, and reuses the same
             // spawnDetached seam the linux teardown uses.
-            this.spawnDetached(helper, [
-                '--windows-app-uninstall',
-                keep ? '--keep' : '--wipe',
-                '--data-root',
-                dataRoot,
-                '--update-exe',
-                updateExe,
-            ]);
+            await this.startUninstallHelper(() =>
+                this.spawnDetached(helper, [
+                    '--windows-app-uninstall',
+                    keep ? '--keep' : '--wipe',
+                    '--data-root',
+                    dataRoot,
+                    '--update-exe',
+                    updateExe,
+                ]),
+            );
             this.scheduleExit(() => {
                 log.info('app-uninstall(win32): local instance exiting → detached teardown');
                 process.exit(0);
@@ -1334,22 +1343,24 @@ export class ServiceApi {
 
         const systemdRun = resolveSystemTool('systemd-run');
         const unit = `--unit=wsscrcpy-uninstall-${Date.now()}`;
-        this.spawnDetached(
-            systemdRun,
-            buildUninstallHelperArgs({
-                isRoot,
-                unit,
-                // As root the helper runs as a SYSTEM unit, as init_t, which may
-                // not exec the var_lib_t data-root copy (FD1: the system-service
-                // uninstall died 203/EXEC); stage a bin_t copy under /opt first.
-                helper: isRoot ? stageSystemHelper(helper) : helper,
-                scope,
-                machineWide,
-                keep,
-                dataRoot,
-                relaunch,
-                serverPid: process.pid,
-            }),
+        await this.startUninstallHelper(() =>
+            this.spawnDetached(
+                systemdRun,
+                buildUninstallHelperArgs({
+                    isRoot,
+                    unit,
+                    // As root the helper runs as a SYSTEM unit, as init_t, which may
+                    // not exec the var_lib_t data-root copy (FD1: the system-service
+                    // uninstall died 203/EXEC); stage a bin_t copy under /opt first.
+                    helper: isRoot ? stageSystemHelper(helper) : helper,
+                    scope,
+                    machineWide,
+                    keep,
+                    dataRoot,
+                    relaunch,
+                    serverPid: process.pid,
+                }),
+            ),
         );
         this.scheduleExit(() => {
             log.info('app-uninstall: local instance exiting → detached teardown');
@@ -1359,6 +1370,23 @@ export class ServiceApi {
         res.writeHead(200);
         res.end(JSON.stringify({ ok: true, status: 'uninstalling' }));
         return true;
+    }
+
+    /**
+     * Start the uninstall helper with `start`, after every phone kept awake by a
+     * stream has its own setting back: the helper may stop this server at once,
+     * and the store that knows the value goes with the app. A phone that does
+     * not answer holds this up for 3 s at most.
+     */
+    private async startUninstallHelper(start: () => void): Promise<void> {
+        await closeStreamsBeforeAdbStops(log);
+        try {
+            start();
+        } catch (err) {
+            // Nothing will end this server now, so it goes on serving.
+            liveStreams.cancelStop();
+            throw err;
+        }
     }
 
     /**

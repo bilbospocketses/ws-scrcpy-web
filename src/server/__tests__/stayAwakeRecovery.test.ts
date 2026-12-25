@@ -25,10 +25,11 @@ import { EnvName } from '../EnvName';
 import { ControlCenter } from '../goog-device/services/ControlCenter';
 import { liveStreams } from '../liveStreams';
 import { stayAwake, stayAwakeKey } from '../stayAwake';
+import { isAboutSetting, ON, onPhone, restore } from './helpers/phoneSetting';
 
 const SERIAL = 'R58N336CRYD';
 const WIFI = '10.0.0.5:5555';
-const RESTORE = 'settings put global stay_on_while_plugged_in 0';
+const RESTORE = restore('0');
 
 const env = { CONFIG: process.env[EnvName.CONFIG_PATH], DEPS: process.env['DEPS_PATH'] };
 let dir: string;
@@ -48,11 +49,11 @@ beforeEach(() => {
     Config._resetForTest();
     connected = [];
     settingsCommands = [];
-    onSettings = async () => '';
+    onSettings = async () => '0\n';
     vi.spyOn(AdbClient.prototype, 'devices').mockImplementation(async () => connected);
     vi.spyOn(AdbClient.prototype, 'getProperties').mockImplementation(async () => ({ 'ro.serialno': SERIAL }));
     vi.spyOn(AdbClient.prototype, 'shell').mockImplementation(async (address: string, cmd: string) => {
-        if (!cmd.startsWith('settings ')) return '';
+        if (!isAboutSetting(cmd)) return '';
         settingsCommands.push(`${address} ${cmd}`);
         return onSettings(address, cmd);
     });
@@ -121,7 +122,7 @@ describe('a value left by a killed server is restored when the phone is seen', (
         await waitFor(() => expect(settingsCommands).toHaveLength(1));
         expect(savedValue()).toBe('0');
 
-        onSettings = async () => '';
+        onSettings = async () => '0\n';
         connected = [];
         await center.refreshNow();
         connected = [{ serial: SERIAL, state: 'device' }];
@@ -142,7 +143,7 @@ describe('a value left by a killed server is restored when the phone is seen', (
         await center.refreshNow();
 
         expect(center.getDevice('OTHER0PHONE')?.isConnected()).toBe(true);
-        answer('');
+        answer('0\n');
         await waitFor(() => expect(savedValue()).toBeNull());
     });
 
@@ -156,9 +157,9 @@ describe('a value left by a killed server is restored when the phone is seen', (
             answersAt = new Set();
             onSettings = async (address, cmd) => {
                 if (!answersAt.has(address)) throw new Error(`device '${address}' not found`);
-                if (cmd.startsWith('settings get')) return value;
-                value = cmd.split(' ').pop()!;
-                return '';
+                const done = onPhone(cmd, value);
+                value = done.value;
+                return done.output;
             };
         });
 
@@ -252,7 +253,7 @@ describe('a value left by a killed server is restored when the phone is seen', (
             expect(settingsCommands).toEqual([`${SERIAL} ${RESTORE}`]);
 
             // It fails, so any step queued behind it would now try in turn.
-            onSettings = async () => '';
+            onSettings = async () => '0\n';
             fail(new Error('adb timed out'));
             expect(await stayAwake.drain(120_000)).toEqual([]);
             expect(settingsCommands).toHaveLength(1);
@@ -305,7 +306,7 @@ describe('a value left by a killed server is restored when the phone is seen', (
     });
 
     it('leaves a phone alone that a live session is keeping awake', async () => {
-        onSettings = async (_address, cmd) => (cmd.startsWith('settings get') ? '0' : '');
+        onSettings = async (_address, cmd) => (cmd === ON ? '' : '0\n');
         connected = [{ serial: SERIAL, state: 'device' }];
         await center.init();
         await center.getDevice(SERIAL)!.whenSighted(120_000);

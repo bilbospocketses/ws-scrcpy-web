@@ -22,6 +22,11 @@ import { liveStreams } from './liveStreams';
  * value back, trying on every device poll while the device is connected
  * (ControlCenter calls it).
  *
+ * WE ARE NOT ALONE. A second server, desktop scrcpy or the user can change the
+ * same setting. So it is put back only while it still reads our 7, and a saved 7
+ * is never written, only forgotten. Whoever saved the device's real value puts
+ * it back, in whatever order the programs end.
+ *
  * Everything is keyed by the device's real serial, and only by it, because one
  * phone can be connected over USB and Wi-Fi at once and keeps its serial when
  * its address changes. The setting is never changed before the serial is known:
@@ -276,17 +281,20 @@ export class StayAwakeManager {
     private async turnOn(device: DeviceState, hold: StayAwakeHold, udid: string): Promise<void> {
         if (device.on || !device.holders.has(hold)) return;
         let original: string;
+        let alreadyOn: boolean;
         try {
             const settings = this.deps.settings();
             if (!settings) throw new Error('there is no settings store to save the old value in');
-            // A value already saved wins over a fresh read: it is from a
-            // session whose restore never happened, and the device now answers
-            // with our 7.
-            const saved = this.savedOriginal(settings, device.key);
-            original = saved ?? (await this.readOriginal(udid));
+            const now = await this.readOriginal(udid);
             // Everyone left while it was being read, so nothing is to be changed.
             if (device.holders.size === 0) return;
-            if (saved === undefined) settings.set(stayAwakeKey(device.key), original);
+            alreadyOn = now === ON_ANY_CHARGER;
+            // A value already saved is from a session whose restore never
+            // happened. It wins only while the device answers with our 7;
+            // anything else has been set since, and is the one to put back.
+            const saved = this.savedOriginal(settings, device.key);
+            original = alreadyOn && saved !== undefined ? saved : now;
+            if (original !== saved) settings.set(stayAwakeKey(device.key), original);
         } catch (err) {
             // Without the old value there is no way back, so the setting is
             // left alone for this session.
@@ -296,7 +304,11 @@ export class StayAwakeManager {
         }
         // A write that fails here may still have reached the device, so the
         // session stays a holder and its release puts the original back.
-        await this.deps.adb().shell(udid, `settings put global ${SETTING} ${ON_ANY_CHARGER}`);
+        //
+        // A 7 that is there already is not written again: it may be another
+        // server's, which puts the device's own value back between our read and
+        // our write, and a 7 written after that would stay for good.
+        if (!alreadyOn) await this.deps.adb().shell(udid, `settings put global ${SETTING} ${ON_ANY_CHARGER}`);
         device.on = true;
         device.failedAt = undefined;
         this.log.info(`${device.key}: stay awake turned on (${SETTING} was ${original})`);
@@ -314,10 +326,11 @@ export class StayAwakeManager {
         const settings = this.deps.settings();
         const original = settings && this.savedOriginal(settings, device.key);
         if (!settings || original === undefined) return;
-        const command =
-            original === UNSET ? `settings delete global ${SETTING}` : `settings put global ${SETTING} ${original}`;
+        let now: string;
         try {
-            await this.deps.adb().shell(udid, command);
+            // A saved 7 is never written: it is the device's own value, and is
+            // there, or it was another server's, which puts back the real one.
+            now = original === ON_ANY_CHARGER ? original : await this.putBack(udid, original);
             settings.set(stayAwakeKey(device.key), null);
         } catch (err) {
             if (device.failedAt === undefined) {
@@ -330,7 +343,32 @@ export class StayAwakeManager {
             return;
         }
         device.failedAt = undefined;
-        this.log.info(`${device.key}: ${SETTING} restored to ${original}`);
+        this.log.info(
+            now === original
+                ? `${device.key}: ${SETTING} restored to ${original}`
+                : `${device.key}: ${SETTING} left at ${now}, which something else has set since (it was ${original})`,
+        );
+    }
+
+    /**
+     * Write `original` back if the setting still reads our 7, and return what it
+     * reads afterwards. Throws unless that is a value other than 7.
+     *
+     * One command, so that nothing comes between the look and the write: another
+     * server, scrcpy or the user may have changed the setting meanwhile, and
+     * then it is no longer ours to touch. What counts is the last line, the
+     * setting read again. adb's own result says little: up to Android 6 it does
+     * not carry the exit code, and a command that was cut can look like success.
+     */
+    private async putBack(udid: string, original: string): Promise<string> {
+        const get = `settings get global ${SETTING}`;
+        const write =
+            original === UNSET ? `settings delete global ${SETTING}` : `settings put global ${SETTING} ${original}`;
+        const output = await this.deps.adb().shell(udid, `[ "$(${get})" = ${ON_ANY_CHARGER} ] && ${write}; ${get}`);
+        const now = output.trim().split('\n').at(-1)!.trim();
+        if (!isOriginal(now)) throw new Error(`the device answered ${JSON.stringify(output)}`);
+        if (now === ON_ANY_CHARGER) throw new Error(`the device still reports ${ON_ANY_CHARGER}`);
+        return now;
     }
 }
 

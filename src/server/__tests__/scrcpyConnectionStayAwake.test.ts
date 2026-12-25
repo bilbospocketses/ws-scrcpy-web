@@ -42,17 +42,19 @@ vi.mock('../AdbClient', () => ({
                 return h.serial;
             }
             if (cmd.startsWith('getprop')) return '34';
-            if (!cmd.startsWith('settings ')) return '';
+            const { GET, isAboutSetting, onPhone } = await import('./helpers/phoneSetting');
+            if (!isAboutSetting(cmd)) return '';
             h.settings.push(`${serial} ${cmd}`);
-            if (cmd.startsWith('settings get')) {
+            if (cmd === GET) {
                 await h.holdGet;
                 return h.value;
             }
             if (h.hangWrites) return new Promise(() => {});
             // An adb round trip, not an instant: work that does not wait for it runs first.
             await new Promise((resolve) => setImmediate(resolve));
-            h.value = cmd.startsWith('settings delete') ? 'null' : cmd.split(' ').pop()!;
-            return '';
+            const done = onPhone(cmd, h.value);
+            h.value = done.value;
+            return done.output;
         }
         reverse = async () => {};
         removeReverse = async () => {};
@@ -113,6 +115,7 @@ import { liveStreams } from '../liveStreams';
 import { ScrcpyConnection } from '../ScrcpyConnection';
 import { runGracefulShutdown } from '../shutdownHelpers';
 import { audioOffMetadata, FakeDeviceSocket, FakeWs, videoMetadata } from './helpers/fakeStreamSession';
+import { GET, ON, restore } from './helpers/phoneSetting';
 
 type Steps = { createTcpServer(): Promise<unknown>; acceptSockets(): Promise<unknown[]> };
 const steps = ScrcpyConnection.prototype as unknown as Steps;
@@ -139,7 +142,7 @@ async function view(options: { stayAwake: boolean; address?: string; started?: b
 }
 
 const saved = () => [...h.store.values()].filter((value) => value !== null);
-const writes = () => h.settings.filter((line) => !line.includes(' settings get '));
+const writes = () => h.settings.filter((line) => !line.endsWith(` ${GET}`) || line.includes('&&'));
 
 beforeEach(() => {
     h.value = '0';
@@ -233,7 +236,7 @@ describe('ScrcpyConnection: stay awake', () => {
         await waitFor(() => expect(saved()).toEqual([]));
         expect(h.value).toBe('0');
         // The serial is the key; the command still goes to a connected address.
-        expect(h.settings.at(-1)).toBe(`${wifi} settings put global stay_on_while_plugged_in 0`);
+        expect(h.settings.at(-1)).toBe(`${wifi} ${restore('0')}`);
     });
 
     it('the picture does not wait for it', async () => {
@@ -251,7 +254,7 @@ describe('ScrcpyConnection: stay awake', () => {
         let answer!: () => void;
         h.holdGet = new Promise((resolve) => (answer = resolve));
         const ws = await view({ stayAwake: true, started: false });
-        await waitFor(() => expect(h.settings.some((line) => line.includes('settings get'))).toBe(true));
+        await waitFor(() => expect(h.settings.some((line) => line.endsWith(GET))).toBe(true));
 
         ws.browserLeaves();
         opened.at(-1)!.connection.release();
@@ -266,10 +269,7 @@ describe('ScrcpyConnection: stay awake', () => {
         await waitFor(() => expect(saved()).toEqual([]));
         expect(h.value).toBe('0');
         // One round for the second session, and nothing left over from the first.
-        expect(writes()).toEqual([
-            `${udid} settings put global stay_on_while_plugged_in 7`,
-            `${udid} settings put global stay_on_while_plugged_in 0`,
-        ]);
+        expect(writes()).toEqual([`${udid} ${ON}`, `${udid} ${restore('0')}`]);
     });
 });
 

@@ -14,14 +14,11 @@ vi.mock('../Logger', () => {
 
 import { waitFor } from '../../testSupport/waitFor';
 import { _resetPendingLabelsForTest, applyPendingLabels } from '../api/pendingLabels';
-import { StayAwakeManager, stayAwakeKey } from '../stayAwake';
+import { type StayAwakeHold, StayAwakeManager, stayAwakeKey } from '../stayAwake';
+import { GET, ON, onPhone, restore } from './helpers/phoneSetting';
 
 const SERIAL = 'R58N336CRYD';
 const WIFI = '10.0.0.5:5555';
-const GET = 'settings get global stay_on_while_plugged_in';
-const ON = 'settings put global stay_on_while_plugged_in 7';
-const put = (value: string) => `settings put global stay_on_while_plugged_in ${value}`;
-const DELETE = 'settings delete global stay_on_while_plugged_in';
 
 function fakeSettings(initial: Record<string, unknown> = {}) {
     const values = new Map(Object.entries(initial));
@@ -55,6 +52,10 @@ function fakePhone(value: string, serial = SERIAL) {
         overlapped: false,
         /** Runs before a command is carried out; throw or wait in it. */
         before: undefined as ((cmd: string) => Promise<void> | void) | undefined,
+        /** When true, writes do nothing and nobody says so: adb on Android 6 reports success. */
+        ignoresWrites: false,
+        /** Changes what a command answers, as a connection cut half-way does. */
+        cutOutput: undefined as ((cmd: string, output: string) => string) | undefined,
         shell: async (address: string, cmd: string): Promise<string> => {
             if (cmd === SERIAL_LOOKUP) {
                 phone.lookups.push(address);
@@ -67,9 +68,11 @@ function fakePhone(value: string, serial = SERIAL) {
             try {
                 await new Promise((resolve) => setImmediate(resolve));
                 await phone.before?.(cmd);
-                if (cmd === GET) return `${phone.value}\n`;
-                phone.value = cmd === DELETE ? 'null' : cmd.split(' ').pop()!;
-                return '';
+                const done = onPhone(cmd, phone.value);
+                if (!phone.ignoresWrites) phone.value = done.value;
+                // What the phone answers, or what is left of it.
+                const output = phone.ignoresWrites ? `${phone.value}\n` : done.output;
+                return phone.cutOutput?.(cmd, output) ?? output;
             } finally {
                 phone.running--;
             }
@@ -125,7 +128,7 @@ describe('StayAwakeManager: turning it on and putting it back', () => {
 
         hold.release();
         await settled();
-        expect(phone.commands).toEqual([GET, ON, put('3')]);
+        expect(phone.commands).toEqual([GET, ON, restore('3')]);
         expect(saved()).toBeNull();
         expect(h.warnings).toEqual([]);
         expect(h.infos).toHaveLength(2);
@@ -141,7 +144,7 @@ describe('StayAwakeManager: turning it on and putting it back', () => {
 
         hold.release();
         await settled();
-        expect(phone.commands.at(-1)).toBe(DELETE);
+        expect(phone.commands.at(-1)).toBe(restore('null'));
         expect(phone.value).toBe('null');
         expect(saved()).toBeNull();
     });
@@ -151,7 +154,8 @@ describe('StayAwakeManager: turning it on and putting it back', () => {
 
         const hold = manager.acquire(SERIAL);
         await settled();
-        expect(phone.commands).toEqual([ON]);
+        // It reads 7 already, so there is nothing to write.
+        expect(phone.commands).toEqual([GET]);
 
         hold.release();
         await settled();
@@ -272,7 +276,7 @@ describe('StayAwakeManager: several sessions on one device', () => {
 
         holds[2]!.release();
         await settled();
-        expect(phone.commands).toEqual([GET, ON, put('0')]);
+        expect(phone.commands).toEqual([GET, ON, restore('0')]);
     });
 
     it('releasing twice counts once', async () => {
@@ -297,7 +301,7 @@ describe('StayAwakeManager: several sessions on one device', () => {
         await settled();
         let next: { release(): void } | undefined;
         phone.before = (cmd) => {
-            if (cmd === put('0') && !next) next = manager.acquire(SERIAL);
+            if (cmd === restore('0') && !next) next = manager.acquire(SERIAL);
         };
 
         first.release();
@@ -372,7 +376,7 @@ describe('StayAwakeManager: released before it was turned on', () => {
             if (cmd === ON) hold.release();
         };
         await settled();
-        expect(phone.commands).toEqual([GET, ON, put('0')]);
+        expect(phone.commands).toEqual([GET, ON, restore('0')]);
         expect(phone.value).toBe('0');
         expect(saved()).toBeNull();
     });
@@ -408,7 +412,7 @@ describe('StayAwakeManager: released before it was turned on', () => {
         await settled();
         next.release();
         await settled();
-        expect(phone.commands).toEqual([GET, ON, put('0')]);
+        expect(phone.commands).toEqual([GET, ON, restore('0')]);
         expect(phone.value).toBe('0');
         expect(h.warnings).toEqual([]);
     });
@@ -490,7 +494,7 @@ describe('StayAwakeManager: one device, whatever address it is reached at', () =
             last.release();
             await settled();
             expect(phone.value).toBe('0');
-            expect(phone.commands).toEqual([GET, ON, put('0')]);
+            expect(phone.commands).toEqual([GET, ON, restore('0')]);
             expect(saved()).toBeNull();
             expect(phone.overlapped).toBe(false);
         },
@@ -515,7 +519,7 @@ describe('StayAwakeManager: one device, whatever address it is reached at', () =
         expect(phone.value).toBe('7');
         wifi.release();
         await settled();
-        expect(phone.commands).toEqual([GET, ON, put('0')]);
+        expect(phone.commands).toEqual([GET, ON, restore('0')]);
         expect(phone.value).toBe('0');
         expect(saved()).toBeNull();
         expect(phone.overlapped).toBe(false);
@@ -581,7 +585,7 @@ describe('StayAwakeManager: recovering what an earlier session left', () => {
         manager.recover(SERIAL);
         await settled();
 
-        expect(phone.commands).toEqual([put('0')]);
+        expect(phone.commands).toEqual([restore('0')]);
         expect(saved()).toBeNull();
         expect(h.infos).toHaveLength(1);
     });
@@ -729,6 +733,192 @@ describe('StayAwakeManager: recovering what an earlier session left', () => {
 
         expect(phone.value).toBe('7');
         expect(saved()).toBe('0');
+    });
+});
+
+describe('StayAwakeManager: putting it back only while it is ours', () => {
+    it('the phone takes the command and still reads 7: the value stays saved, and the next poll tries again', async () => {
+        const { phone, manager, settled, saved } = setup('0');
+        const hold = manager.acquire(SERIAL);
+        await settled();
+        phone.ignoresWrites = true;
+        hold.release();
+        await settled();
+        expect(phone.value).toBe('7');
+        expect(saved()).toBe('0');
+        expect(h.warnings).toHaveLength(1);
+
+        phone.ignoresWrites = false;
+        manager.recover(SERIAL);
+        await settled();
+        expect(phone.value).toBe('0');
+        expect(saved()).toBeNull();
+    });
+
+    it.each([
+        ['nothing at all', () => ''],
+        ['only what the write said', () => 'Deleted 1 rows\n'],
+        ['an error', () => '/system/bin/sh: settings: not found\n'],
+    ])('a command that was cut, leaving %s: the value stays saved', async (_what, cut) => {
+        const { phone, manager, settled, saved } = setup('null');
+        const hold = manager.acquire(SERIAL);
+        await settled();
+        phone.cutOutput = cut;
+        hold.release();
+        await settled();
+        expect(saved()).toBe('null');
+        expect(h.warnings).toHaveLength(1);
+    });
+
+    it('reads the answer of an old phone, whose adb ends its lines with CR LF', async () => {
+        const { phone, manager, settled, saved } = setup('null');
+        phone.cutOutput = (_cmd, output) => output.replaceAll('\n', '\r\n');
+        const hold = manager.acquire(SERIAL);
+        await settled();
+        expect(saved()).toBe('null');
+        hold.release();
+        await settled();
+        expect(phone.value).toBe('null');
+        expect(saved()).toBeNull();
+    });
+
+    it('what the user has set meanwhile stays, however late the restore comes', async () => {
+        const { phone, manager, settled, saved } = setup('3', { [stayAwakeKey(SERIAL)]: '0' });
+        manager.recover(SERIAL);
+        await settled();
+        expect(phone.value).toBe('3');
+        expect(saved()).toBeNull();
+        expect(h.warnings).toEqual([]);
+    });
+
+    it('and is what the next session saves, not the older value', async () => {
+        const { phone, manager, settled, saved } = setup('3', { [stayAwakeKey(SERIAL)]: '0' });
+        const hold = manager.acquire(SERIAL);
+        await settled();
+        expect(phone.value).toBe('7');
+        expect(saved()).toBe('3');
+        hold.release();
+        await settled();
+        expect(phone.value).toBe('3');
+        expect(saved()).toBeNull();
+    });
+
+    it('a phone whose own value is 7 keeps it, and nothing is ever written to it', async () => {
+        const { phone, manager, settled, saved } = setup('7');
+        const hold = manager.acquire(SERIAL);
+        await settled();
+        hold.release();
+        await settled();
+        expect(phone.commands).toEqual([GET]);
+        expect(phone.value).toBe('7');
+        expect(saved()).toBeNull();
+    });
+
+    it('a saved 7 is never written back, whoever saved it', async () => {
+        const { phone, manager, settled, saved } = setup('0', { [stayAwakeKey(SERIAL)]: '7' });
+        manager.recover(SERIAL);
+        await settled();
+        expect(phone.commands).toEqual([]);
+        expect(phone.value).toBe('0');
+        expect(saved()).toBeNull();
+    });
+});
+
+describe('StayAwakeManager: another program does the same to the same phone', () => {
+    /** Two servers, each with its own store, on one phone. */
+    function twoServers(value: string, stores: [Record<string, unknown>?, Record<string, unknown>?] = []) {
+        const phone = fakePhone(value);
+        trackerReads(SERIAL);
+        const server = (initial: Record<string, unknown> = {}) => {
+            const settings = fakeSettings(initial);
+            const manager = new StayAwakeManager({ settings: () => settings, adb: () => phone });
+            let hold: StayAwakeHold | undefined;
+            const settled = async () => {
+                await new Promise((resolve) => setImmediate(resolve));
+                expect(await manager.drain(120_000)).toEqual([]);
+            };
+            return {
+                manager,
+                settled,
+                saved: () => settings.get(stayAwakeKey(SERIAL)) ?? null,
+                on: async () => {
+                    hold = manager.acquire(SERIAL);
+                    await settled();
+                },
+                off: async () => {
+                    hold!.release();
+                    await settled();
+                },
+            };
+        };
+        return { phone, a: server(stores[0]), b: server(stores[1]) };
+    }
+
+    const ORDERS = ['A+ A- B+ B-', 'A+ B+ A- B-', 'A+ B+ B- A-', 'B+ B- A+ A-', 'B+ A+ B- A-', 'B+ A+ A- B-'];
+
+    for (const own of ['0', '3', 'null', '7']) {
+        it.each(ORDERS)(`two servers, %s: a phone that had ${own} has it again`, async (order) => {
+            const { phone, a, b } = twoServers(own);
+            for (const step of order.split(' ')) {
+                const server = step[0] === 'A' ? a : b;
+                await (step[1] === '+' ? server.on() : server.off());
+            }
+            expect(phone.value).toBe(own);
+            expect([a.saved(), b.saved()]).toEqual([null, null]);
+        });
+
+        /** What scrcpy 5.0's CleanUp does for `--stay-awake`, at its start and at its end. */
+        it.each(ORDERS)(
+            `desktop scrcpy as B, %s: a phone that had ${own} is left as scrcpy alone would leave it`,
+            async (order) => {
+                const { phone, a } = twoServers(own);
+                let before = '';
+                for (const step of order.split(' ')) {
+                    if (step === 'A+') await a.on();
+                    else if (step === 'A-') await a.off();
+                    else if (step === 'B+') [before, phone.value] = [phone.value, '7'];
+                    // It leaves an unset value alone, and so the phone at 7.
+                    else if (before !== '7' && before !== 'null') phone.value = before;
+                }
+                // Where scrcpy found it unset it stays at 7, with or without us.
+                expect(phone.value).toBe(before === 'null' ? '7' : own);
+                expect(a.saved()).toBeNull();
+            },
+        );
+    }
+
+    it('both ending at the same moment leave the phone its own value', async () => {
+        const { phone, a, b } = twoServers('0');
+        await a.on();
+        await b.on();
+        await Promise.all([a.off(), b.off()]);
+        expect(phone.value).toBe('0');
+        expect([a.saved(), b.saved()]).toEqual([null, null]);
+    });
+
+    it('the first ending while the second is just starting leaves the phone its own value', async () => {
+        const { phone, a, b } = twoServers('0');
+        await a.on();
+        // The second has read our 7 and has not gone on yet when the first puts the 0 back.
+        let ending: Promise<void> | undefined;
+        phone.cutOutput = (cmd, output) => {
+            if (cmd === GET && !ending) ending = a.off();
+            return output;
+        };
+        const starting = b.on();
+        await starting;
+        await ending;
+        await b.off();
+        expect(phone.value).toBe('0');
+        expect([a.saved(), b.saved()]).toEqual([null, null]);
+    });
+
+    it('a 7 left in the store of a server that was killed does not come back later', async () => {
+        const { phone, b } = twoServers('0', [{}, { [stayAwakeKey(SERIAL)]: '7' }]);
+        await b.on();
+        expect(b.saved()).toBe('0');
+        await b.off();
+        expect(phone.value).toBe('0');
     });
 });
 

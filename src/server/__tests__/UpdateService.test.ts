@@ -19,6 +19,7 @@ import { stayAwake, stayAwakeKey } from '../stayAwake';
 import { type UpdateManagerLike, UpdateService, type UpdateServiceOptions } from '../UpdateService';
 import { GithubReleaseFeedResolver, RELEASES_PER_PAGE, type ResolvedReleaseFeed } from '../updateFeedResolver';
 import { betas, type FakeGithubApi, fakeGithubApi, release } from './helpers/fakeGithubReleases';
+import { GET, isAboutSetting, ON } from './helpers/phoneSetting';
 
 // FD2: the system-service apply must spawn a bin_t copy under /opt, not the
 // var_lib_t data-root helper. The stager itself is unit-tested beside it; here
@@ -2388,15 +2389,15 @@ describe('UpdateService', () => {
         applyPendingLabels({} as never, serial, serial);
         let on = false;
         const shellSpy = vi.spyOn(AdbClient.prototype, 'shell').mockImplementation(async (_address, cmd) => {
-            if (!cmd.startsWith('settings ')) return '';
-            if (cmd.startsWith('settings get')) return '0';
-            if (cmd.endsWith(' 7')) {
+            if (!isAboutSetting(cmd)) return '';
+            if (cmd === GET) return '0';
+            if (cmd === ON) {
                 on = true;
-            } else {
-                await restore();
-                order.push('restore');
+                return '';
             }
-            return '';
+            await restore();
+            order.push('restore');
+            return '0\n';
         });
         const hold = stayAwake.acquire(serial);
         await waitFor(() => expect(on).toBe(true));

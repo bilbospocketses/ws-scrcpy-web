@@ -58,6 +58,7 @@ import { _resetPendingLabelsForTest, applyPendingLabels } from '../api/pendingLa
 import { DependencyManager } from '../DependencyManager';
 import { liveStreams } from '../liveStreams';
 import { stayAwake, stayAwakeKey } from '../stayAwake';
+import { GET, ON } from './helpers/phoneSetting';
 
 const SERIAL = 'R58N336CRYD';
 const version = '37.0.1';
@@ -87,11 +88,11 @@ describe('DependencyManager.update("adb") with a stream open', () => {
             return url.pathname.endsWith('/repository2-3.xml') ? new Response(xml) : new Response(ZIP);
         });
         vi.spyOn(AdbClient.prototype, 'shell').mockImplementation(async (_address, cmd) => {
-            if (cmd.startsWith('settings get')) return '0';
+            if (cmd === GET) return '0';
             // An adb round trip, so work that does not wait for it runs first.
             await new Promise((resolve) => setImmediate(resolve));
-            h.order.push(cmd.endsWith(' 7') ? 'turn on' : 'restore');
-            return '';
+            h.order.push(cmd === ON ? 'turn on' : 'restore');
+            return cmd === ON ? '' : '0\n';
         });
         // A stream that keeps its phone awake, as ScrcpyConnection does.
         applyPendingLabels({} as never, SERIAL, SERIAL);

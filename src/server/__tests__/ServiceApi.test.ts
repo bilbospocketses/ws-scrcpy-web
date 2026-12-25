@@ -4,9 +4,13 @@ import * as os from 'os';
 import * as path from 'path';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { WS_SCRCPY_SERVICE_NAME } from '../../common/ServiceEvents';
+import { waitFor } from '../../testSupport/waitFor';
+import { AdbClient } from '../AdbClient';
+import { _resetPendingLabelsForTest, applyPendingLabels } from '../api/pendingLabels';
 import { buildUninstallHelperArgs, defaultRunElevated, ServiceApi, systemWideRelaunchPlan } from '../api/ServiceApi';
 import { Config } from '../Config';
 import { EnvName } from '../EnvName';
+import { liveStreams } from '../liveStreams';
 import type { ServiceClient, ServiceClientFactoryResult } from '../service/ServiceClient';
 import {
     DECLINE_MARKER_NAME,
@@ -18,6 +22,8 @@ import {
 import { stageSystemHelper } from '../service/systemHelper';
 import type { CommandRunner } from '../service/systemServiceCli';
 import { resolveSystemTool } from '../service/systemTools';
+import { stayAwake } from '../stayAwake';
+import { GET, ON } from './helpers/phoneSetting';
 
 // FD1: a root (system-unit) app uninstall must spawn a bin_t copy under /opt.
 // The stager is unit-tested beside it; here it returns its real destination so
@@ -2151,6 +2157,137 @@ describe('ServiceApi', () => {
             });
             expect(args[args.indexOf('--server-pid') + 1]).toBe('4242');
         });
+    });
+
+    // A phone kept awake by an open stream (#1020) gets its own setting back
+    // before anything else may end this server or remove its store.
+    describe('a phone that is kept awake when the app hands over or is removed', () => {
+        const PHONE = 'R58N336CRYD';
+        let order: string[];
+
+        /** An open stream that keeps its phone awake; `answers` false is a phone that never replies. */
+        async function awakePhone(answers = true): Promise<AsyncDisposable> {
+            order = [];
+            applyPendingLabels({} as never, PHONE, PHONE);
+            let on = false;
+            let answer: (() => void) | undefined;
+            const shell = vi.spyOn(AdbClient.prototype, 'shell').mockImplementation(async (_address, cmd) => {
+                if (cmd === GET) return '0';
+                if (cmd === ON) {
+                    on = true;
+                    return '';
+                }
+                if (!answers) await new Promise<void>((resolve) => (answer = resolve));
+                order.push('restore');
+                return '0\n';
+            });
+            const hold = stayAwake.acquire(PHONE);
+            await waitFor(() => expect(on).toBe(true));
+            const stream = {
+                closeForShutdown: () => {
+                    order.push('close stream');
+                    hold.release();
+                    liveStreams.remove(stream);
+                },
+            };
+            liveStreams.add(stream);
+            return {
+                // At the end of the test itself, while its clock and its store are still there.
+                async [Symbol.asyncDispose]() {
+                    stream.closeForShutdown();
+                    await vi.advanceTimersByTimeAsync(0);
+                    answer?.();
+                    expect(await stayAwake.drain(120_000)).toEqual([]);
+                    liveStreams.cancelStop();
+                    shell.mockRestore();
+                    _resetPendingLabelsForTest();
+                },
+            };
+        }
+
+        function uninstall(platform: 'win32' | 'linux', spawnHelper: () => void = () => order.push('helper starts')) {
+            const client = fakeClient({ getInstalledScope: vi.fn(async () => 'user' as const) });
+            const api = new ServiceApi(
+                () => ({ client, supported: true, platform }),
+                () => 'user',
+                () => true,
+                spawnHelper,
+                () => order.push('exit scheduled'),
+            );
+            const { req, res } = makeReqRes('/api/service/uninstall-app', 'POST', JSON.stringify({ keep: false }));
+            return { done: api.handle(req, res), res: res as any };
+        }
+
+        it.each(['win32', 'linux'] as const)('uninstall on %s: put back before the helper starts', async (platform) => {
+            await using _phone = await awakePhone();
+            const { done, res } = uninstall(platform);
+            await done;
+            expect(order).toEqual(['close stream', 'restore', 'helper starts', 'exit scheduled']);
+            expect(res.getStatus()).toBe(200);
+            expect(JSON.parse(res.getBody())).toEqual({ ok: true, status: 'uninstalling' });
+        });
+
+        it.each(['win32', 'linux'] as const)(
+            'uninstall on %s: a phone that does not answer holds it up for 3 s, and the page is answered',
+            async (platform) => {
+                await using _phone = await awakePhone(false);
+                const { done, res } = uninstall(platform);
+                await vi.advanceTimersByTimeAsync(2999);
+                expect(order).toEqual(['close stream']);
+                await vi.advanceTimersByTimeAsync(1);
+                await done;
+                expect(order).toEqual(['close stream', 'helper starts', 'exit scheduled']);
+                expect(res.getStatus()).toBe(200);
+            },
+        );
+
+        it('uninstall: a helper that cannot be started leaves a server that accepts streams again', async () => {
+            await using _phone = await awakePhone();
+            const { done, res } = uninstall('win32', () => {
+                throw new Error('EACCES');
+            });
+            await done;
+            expect(res.getStatus()).toBe(500);
+            expect(order).toEqual(['close stream', 'restore']);
+            expect(liveStreams.isStopping()).toBe(false);
+        });
+
+        it.each([true, false])(
+            'install of the Linux system service: the page is answered, then put back, then exit (phone answers: %s)',
+            async (answers) => {
+                await using _phone = await awakePhone(answers);
+                const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => order.push('exit')) as never);
+                onTestFinished(() => exitSpy.mockRestore());
+                const savedAppImage = process.env['APPIMAGE'];
+                process.env['APPIMAGE'] = '/home/user/WsScrcpyWeb.AppImage';
+                onTestFinished(() => {
+                    if (savedAppImage === undefined) delete process.env['APPIMAGE'];
+                    else process.env['APPIMAGE'] = savedAppImage;
+                });
+                const api = new ServiceApi(
+                    () => ({ client: fakeClient(), supported: true, platform: 'linux' }),
+                    () => 'user',
+                    () => false,
+                    () => {},
+                    undefined, // the real timer, on this file's fake clock
+                    async () => '',
+                    async () => true,
+                    async () => ({ code: 0, stdout: '', stderr: '' }),
+                );
+                const { req, res } = makeReqRes('/api/service/install', 'POST', JSON.stringify({ scope: 'system' }));
+                await api.handle(req, res);
+                expect((res as any).getStatus()).toBe(200);
+                expect(order).toEqual([]);
+
+                await vi.advanceTimersByTimeAsync(1500);
+                if (!answers) {
+                    await vi.advanceTimersByTimeAsync(2999);
+                    expect(order).toEqual(['close stream']);
+                    await vi.advanceTimersByTimeAsync(1);
+                }
+                expect(order).toEqual(answers ? ['close stream', 'restore', 'exit'] : ['close stream', 'exit']);
+            },
+        );
     });
 
     describe('app-uninstall handler (POST /api/service/uninstall-app)', () => {
