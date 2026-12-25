@@ -4064,6 +4064,10 @@ browser shows its own connection error, and the server logs nothing. Any other c
 `curl` included, has to speak TLS 1.3 too. The plain-HTTP listener is unchanged, and a reverse proxy in
 front of the app has its own TLS settings.
 
+A device from before TLS 1.3 needs a newer browser, or **plain http exposure** (Settings → Local HTTPS)
+left on **open**, which lets it reach the app over plain HTTP but not play video from another machine,
+because that still needs HTTPS.
+
 Four options of a `server[]` entry can ask for an older version. None is honored, and none stops the
 boot:
 
