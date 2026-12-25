@@ -326,11 +326,12 @@ export class StayAwakeManager {
         const settings = this.deps.settings();
         const original = settings && this.savedOriginal(settings, device.key);
         if (!settings || original === undefined) return;
-        let now: string;
+        // A saved 7 is never written: it is the device's own value, and is
+        // there, or it was another server's, which puts back the real one.
+        const nothingToWrite = original === ON_ANY_CHARGER;
+        let now = original;
         try {
-            // A saved 7 is never written: it is the device's own value, and is
-            // there, or it was another server's, which puts back the real one.
-            now = original === ON_ANY_CHARGER ? original : await this.putBack(udid, original);
+            if (!nothingToWrite) now = await this.putBack(udid, original);
             settings.set(stayAwakeKey(device.key), null);
         } catch (err) {
             if (device.failedAt === undefined) {
@@ -343,11 +344,15 @@ export class StayAwakeManager {
             return;
         }
         device.failedAt = undefined;
-        this.log.info(
-            now === original
-                ? `${device.key}: ${SETTING} restored to ${original}`
-                : `${device.key}: ${SETTING} left at ${now}, which something else has set since (it was ${original})`,
-        );
+        if (nothingToWrite) {
+            this.log.info(`${device.key}: the saved ${SETTING} was ${original} itself, so nothing is written back`);
+        } else if (now === original) {
+            this.log.info(`${device.key}: ${SETTING} restored to ${original}`);
+        } else {
+            this.log.info(
+                `${device.key}: ${SETTING} left at ${now}, which something else has set since (it was ${original})`,
+            );
+        }
     }
 
     /**

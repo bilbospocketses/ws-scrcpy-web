@@ -594,12 +594,12 @@ export interface StartStreamOptions {
 - The key is the device's real serial, and nothing else, so one phone over USB and Wi-Fi is one device; the commands go to the address the session uses. The serial is the one the tracker read on the transport (`serialReadOn`); a session that starts before that read waits up to 3 s for it, then asks the device itself (`getprop ro.serialno`). **A device that reports no usable serial is left alone**: the stream runs, the setting is not touched, and the log says `stay awake not turned on for this session` with the reason. Usable means it names one device (`isUniqueSerial`), so an Android emulator, whose default serial every emulator of its version shares, is left alone too.
 - **After a killed server or a dropped device** the saved copy is still there. `ControlCenter` restores it when the device comes online, once its serial has been read, unless a live session holds the device; that covers devices already connected at startup. A session without the option tries the same at its start.
 - **A restore that fails is tried again on every device poll** (5 s) for as long as the device is connected (`StayAwakeManager.recoverAny`), because a device can drop and return between two polls, which then see no change. A phone connected over USB and Wi-Fi is tried at one address per poll, taking turns, so a dead transport does not block the other. A device with a step still running is passed over, so a slow adb piles nothing up. The log warns once per streak of failures. A device with nothing saved costs one settings lookup per poll and no adb command. Nothing is started while the streams are stopped, so no restore races adb being stopped or replaced; the first poll after a failed app update, or after an adb update, takes it up again.
-- A graceful shutdown, an app update and an adb update each wait up to 3 s for the restores before they stop adb (section 9.1). So do an app uninstall, before its helper starts, and the hand-over to a new Linux system service, before the old instance exits: the saved copy would be gone with the app's data, or left in a store the service does not read.
+- A graceful shutdown, an app update and an adb update each wait up to 3 s for the restores before they stop adb (section 9.1). So do an app uninstall and a Linux system service that uninstalls itself, before their helper starts, and the hand-over to a new Linux system service, before the old instance exits: the saved copy would be gone with the app's or the service's data, or left in a store the service does not read.
 - **Known limits.**
   - Two servers on one device: when the one that saved the device's own value puts it back, a viewer still open on the other loses stay awake.
   - `systemctl stop` of a service ends adb together with the server, so a device added over Wi-Fi can be out of reach before its value is back. It keeps the setting until a server that has the saved copy reaches it again; its own value stays saved until then.
   - A device that already reads `7` with nothing saved is taken at its word. One left there earlier by another program cannot be told from one whose owner wants it.
-  - Someone who sets exactly `7` themselves while a saved copy exists gets the saved value back: the app cannot tell their `7` from its own.
+  - Someone who sets exactly `7` themselves while a saved copy exists gets the saved value back: the app cannot tell their `7` from its own. The same goes for a second server's `7`. If the owner changes the setting while one server keeps the device awake and a second server starts to do so after that, the first one to end can put its older value back over the owner's.
 
 In the app the choice comes from **config stream** → **advanced** → **stay awake**, saved per device with the other stream settings. A `#!action=stream` link has no parameter for it but opens through the card's connect button, which applies the saved choice; `embed.html` has none either.
 
@@ -875,8 +875,8 @@ is still running can make it longer, up to the watchdog: a dependency download o
 
 Every path that stops adb takes the first two steps, closing the streams and waiting for the restores, through one function,
 `closeStreamsBeforeAdbStops()`: this shutdown, an update's pre-apply hygiene, and an adb update from the Dependencies
-panel (`DependencyManager.installAdb`). Two paths in `ServiceApi` that end this instance use it as well: an app uninstall, before the
-helper starts (`startUninstallHelper`), and the hand-over to a new Linux system service, after the page has its answer and before
+panel (`DependencyManager.installAdb`). Three paths in `ServiceApi` that end this instance use it as well: an app uninstall and
+a Linux system service that uninstalls itself, before their helper starts (`startUninstallHelper`), and the hand-over to a new Linux system service, after the page has its answer and before
 the exit. It never throws, so it cannot fail an update. The exit-75 restarts (`DependencyManager.requestRestart`, and `scheduleRestart` in
 `src/server/api/restartRequest.ts`, which both a port change (`scheduleRestartForPortChange`) and Settings → Server's
 **restart server** (`POST /api/server/restart`, `ServerRestartApi`, 0.5.9) go through) close the open streams the same way
@@ -885,7 +885,7 @@ was left. From that close on, the registry reports the server as stopping (`live
 and a stream opened in the window before the WebSocket server is released is closed at once with the same 1001,
 without starting scrcpy-server (`ScrcpyConnection.processRequest`). Three stops leave the server running, and all call
 `liveStreams.cancelStop()` so that new streams are accepted again: an update apply that throws after its hygiene step
-(`applyUpdate`), an adb update, once adb's files are replaced or that has failed, and an app uninstall whose helper cannot be started. A session released while its start is still in flight
+(`applyUpdate`), an adb update, once adb's files are replaced or that has failed, and an uninstall whose helper cannot be started. A system service that uninstalls itself calls it as soon as the helper has started: only the helper's `systemctl stop` ends it, and should that teardown fail, it must not refuse streams for good. A session released while its start is still in flight
 (by this close, or by the browser leaving) stops at its next step: `start()` checks after each await
 (`abandonIfReleased`), tears down what it created since the release (the listener, the adb reverse or forward, sockets
 in hand), launches nothing more, and logs `Start abandoned` at info rather than `Failed to start session` at error.

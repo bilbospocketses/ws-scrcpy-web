@@ -1310,7 +1310,7 @@ export class DependencyManager {
 
         // Stop ADB server before replacing files. That ends every open stream,
         // so they are closed first, and none starts until adb is back. This
-        // server goes on running, so the stop is cancelled afterwards, unless
+        // server goes on running, so the stop is canceled afterwards, unless
         // it was already under way for another reason.
         const startsTheStop = !liveStreams.isStopping();
         let allowAdb: (() => void) | undefined;

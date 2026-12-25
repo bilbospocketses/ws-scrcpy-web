@@ -821,6 +821,10 @@ describe('StayAwakeManager: putting it back only while it is ours', () => {
         expect(phone.commands).toEqual([]);
         expect(phone.value).toBe('0');
         expect(saved()).toBeNull();
+        // Nor does the log say so.
+        expect(h.infos).toEqual([
+            `${SERIAL}: the saved stay_on_while_plugged_in was 7 itself, so nothing is written back`,
+        ]);
     });
 });
 

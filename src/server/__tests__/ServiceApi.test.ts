@@ -2225,6 +2225,8 @@ describe('ServiceApi', () => {
             expect(order).toEqual(['close stream', 'restore', 'helper starts', 'exit scheduled']);
             expect(res.getStatus()).toBe(200);
             expect(JSON.parse(res.getBody())).toEqual({ ok: true, status: 'uninstalling' });
+            // The exit follows, so no stream may start and turn it on again.
+            expect(liveStreams.isStopping()).toBe(true);
         });
 
         it.each(['win32', 'linux'] as const)(
@@ -2248,6 +2250,71 @@ describe('ServiceApi', () => {
             });
             await done;
             expect(res.getStatus()).toBe(500);
+            expect(order).toEqual(['close stream', 'restore']);
+            expect(liveStreams.isStopping()).toBe(false);
+        });
+
+        it('uninstall: a stop that was already under way stays in force when the helper cannot be started', async () => {
+            await using _phone = await awakePhone();
+            liveStreams.closeAllForShutdown();
+            const { done, res } = uninstall('win32', () => {
+                throw new Error('EACCES');
+            });
+            await done;
+            expect(res.getStatus()).toBe(500);
+            expect(liveStreams.isStopping()).toBe(true);
+        });
+
+        /** The Linux system service, which runs as root, asked to uninstall itself. */
+        function uninstallRootService(spawnHelper: () => void) {
+            const savedUid = Object.getOwnPropertyDescriptor(process, 'getuid');
+            Object.defineProperty(process, 'getuid', { value: () => 0, configurable: true });
+            onTestFinished(() => {
+                if (savedUid) Object.defineProperty(process, 'getuid', savedUid);
+                else delete (process as { getuid?: unknown }).getuid;
+            });
+            Config.getInstance().updateAppConfig({ installMode: 'system-service' });
+            const client = fakeClient({ getInstalledScope: vi.fn(async () => 'system' as const) });
+            const api = new ServiceApi(
+                () => ({ client, supported: true, platform: 'linux' }),
+                () => 'system',
+                () => true,
+                spawnHelper,
+            );
+            const { req, res } = makeReqRes('/api/service/uninstall', 'POST');
+            return { done: api.handle(req, res), res: res as any };
+        }
+
+        it.each([true, false])(
+            'the system service uninstalls itself: put back before the helper starts (phone answers: %s)',
+            async (answers) => {
+                await using _phone = await awakePhone(answers);
+                const { done, res } = uninstallRootService(() => order.push('helper starts'));
+                if (!answers) {
+                    await vi.advanceTimersByTimeAsync(2999);
+                    expect(order).toEqual(['close stream']);
+                    await vi.advanceTimersByTimeAsync(1);
+                }
+                await done;
+                expect(order).toEqual(
+                    answers ? ['close stream', 'restore', 'helper starts'] : ['close stream', 'helper starts'],
+                );
+                expect(res.getStatus()).toBe(200);
+                expect(JSON.parse(res.getBody())).toMatchObject({ status: 'shutting-down', installMode: 'system' });
+                expect(Config.getInstance().getAppConfig().installMode).toBe('system');
+                // Only the helper ends the service. Should the teardown fail, it must not refuse streams for good.
+                expect(liveStreams.isStopping()).toBe(false);
+            },
+        );
+
+        it('the system service whose helper cannot be started is still the system service, and serves on', async () => {
+            await using _phone = await awakePhone();
+            const { done, res } = uninstallRootService(() => {
+                throw new Error('EACCES');
+            });
+            await done;
+            expect(res.getStatus()).toBe(500);
+            expect(Config.getInstance().getAppConfig().installMode).toBe('system-service');
             expect(order).toEqual(['close stream', 'restore']);
             expect(liveStreams.isStopping()).toBe(false);
         });
