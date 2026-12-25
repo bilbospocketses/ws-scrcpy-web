@@ -7,6 +7,7 @@ import { AdbClient, AdbExecError, DEFAULT_TIMEOUT_MS } from '../AdbClient';
 import { DeviceDiscoveryApi } from '../api/DeviceDiscoveryApi';
 import { Config } from '../Config';
 import { EnvName } from '../EnvName';
+import { deleteCommand } from '../goog-device/deleteOnDevice';
 import { makeReqRes } from './helpers/httpMock';
 
 // The CONFIG_PATH + DEPS_PATH harness of deviceDiscoveryApi.connect.test.ts.
@@ -96,6 +97,11 @@ describe('a delete that the device does not confirm', () => {
         ['an answer that is not one', 'hello', 'hello'],
         ['a folder it cannot place', 'unknown', UNKNOWN],
         ['a protected folder', 'protected /data', 'refusing to delete a protected root: /data'],
+        [
+            'a whole card',
+            'volume /storage/1234-ABCD',
+            "refusing to delete a whole SD card, USB drive or other storage: /storage/1234-ABCD. Select what is on it instead, or format it in the phone's settings",
+        ],
         ['a folder it cannot enter', '/system/bin/sh: cd: /x/y: Permission denied', 'Permission denied'],
         ['a folder that is gone', '/system/bin/sh: cd: /x/y: No such file or directory', 'No such file or directory'],
         ['a file it cannot remove', 'rm: ./a.txt: Read-only file system', 'Read-only file system'],
@@ -198,11 +204,62 @@ describe.runIf(process.platform === 'linux')('where a delete reaches on the devi
         expect(removals()).toEqual(refused ? [] : [[home, '-rf', `./${name}`]]);
     });
 
-    it('keeps the command short enough for an Android before 7, which takes 4096 bytes', async () => {
+    it.each([
+        ['/storage', '1234-ABCD', true],
+        ['/storage', 'public:179,1', true],
+        ['/storage', 'sdcard0', true],
+        ['/storage', 'a\nb', true],
+        ['/storage', '*', true],
+        ['/mnt', 'external_sd', true],
+        ['/mnt/media_rw', '1234-ABCD', true],
+        ['/mnt/shell', '1234-ABCD', true],
+        ['/mnt/runtime/full', '1234-ABCD', true],
+        ['/mnt/user/10', '1234-ABCD', true],
+        ['/mnt/pass_through/99999', '1234-ABCD', true],
+        ['/mnt/expand', '6f1c3a52', true],
+        ['/mnt/expand/6f1c3a52', 'media', true],
+        ['/mnt/expand/6f1c3a52/media', '10', true],
+        ['/storage/1234-ABCD', 'a.txt', false],
+        ['/storage/1234-ABCD', 'DCIM', false],
+        ['/storage/1234-ABCD/Android/data', 'x', false],
+        ['/storage/1234-ABCD', '1234-ABCD', false],
+        ['/storage/1234-ABCD', 'media', false],
+        ['/storage/1234-ABCD/DCIM/x y', '10', false],
+        ['/mnt/media_rw/1234-ABCD', 'DCIM', false],
+        ['/mnt/user/10/1234-ABCD/Android/data', 'x', false],
+        ['/storage/emulated/0', '1234-ABCD', false],
+        ['/storage/emulated/0/Android/data', 'x', false],
+        ['/mnt/user/123456', '1234-ABCD', false],
+        ['/mnt/expand/6f1c3a52/media/0', 'a.txt', false],
+        ['/mnt/expand/6f1c3a52/local', 'media', false],
+        ['/x/storage', '1234-ABCD', false],
+    ])('knows a whole card or drive by its real place, reached over a link: %s, %j', async (real, name, refused) => {
         device();
-        await remove(`${home}/a.txt`);
-        const command = vi.mocked(AdbClient.prototype.shell).mock.calls[0]![1];
-        expect(command.length - 2 * home.length).toBeLessThan(2048);
+        script('readlink', `printf '%s\\n' '${real}'`);
+        const error =
+            `refusing to delete a whole SD card, USB drive or other storage: ${real}/${name}. ` +
+            "Select what is on it instead, or format it in the phone's settings";
+        await expect(remove(`${home}/${name}`)).resolves.toEqual(refused ? { status: 207, error } : { status: 200 });
+        expect(removals()).toEqual(refused ? [] : [[home, '-rf', `./${name}`]]);
+    });
+
+    it('removes a link to a card from elsewhere, and nothing behind it', async () => {
+        device();
+        fs.symlinkSync('/storage/1234-ABCD', path.join(home, 'card'));
+        await expect(remove(`${home}/card`)).resolves.toEqual({ status: 200 });
+        expect(removals()).toEqual([[home, '-rf', './card']]);
+    });
+
+    it('keeps the command short enough for an Android before 7, which takes 4096 bytes', () => {
+        // As adb sends it: `shell:` before it, a zero after it.
+        const sent = (target: string): number => Buffer.byteLength(`shell:${deleteCommand(target)}\0`);
+        // The longest name there can be, 255 bytes, in folders of 1,000 bytes together.
+        const long = `/sdcard${'/\u00e4\u00e4\u00e4\u00e4 bc'.repeat(83)}`;
+        const name = `${'\u00e4'.repeat(127)}b`;
+        expect(Buffer.byteLength(name)).toBe(255);
+        expect(Buffer.byteLength(long)).toBeGreaterThan(1000);
+        expect(sent(`${long}/${name}`)).toBeLessThan(4096);
+        expect(sent('/sdcard/Download/a.txt')).toBeLessThan(2560);
     });
 
     it('removes a link to such a folder: the link is what was asked for', async () => {
