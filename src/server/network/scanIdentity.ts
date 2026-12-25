@@ -1,3 +1,5 @@
+import { isUniqueSerial } from '../../common/deviceSerial';
+
 /**
  * Bridging scan-hit identity to device identity.
  *
@@ -20,6 +22,22 @@
 
 /** The observed-device row for a probe address, if the app has ever seen it. */
 export type DeviceByAddress = (address: string) => { serial: string; model: string | null } | undefined;
+
+const TRANSPORT_ROW = 'transport:';
+
+/**
+ * The `devices` key of a device with no serial of its own (issue 1003), which is
+ * known only by its adb transport. Not the bare transport id: the device tracker
+ * folds a row under that, left from before M11, into the serial it reads there.
+ */
+export function transportRowKey(udid: string): string {
+    return `${TRANSPORT_ROW}${udid}`;
+}
+
+/** Whether a `devices` key is one of those. */
+export function isTransportRow(key: string | undefined): boolean {
+    return key?.startsWith(TRANSPORT_ROW) ?? false;
+}
 
 /**
  * The set of addresses a scan should treat as already connected.
@@ -71,18 +89,29 @@ export interface HitIdentityInput {
  * serial, then the serial observed at this address) > MAC alias > a name filed
  * under the probe address itself. The real serial is the one source of truth:
  * a rename on the device card rewrites only that key, so a MAC copy written at
- * connect time can be stale and must not win over it (row 19.5). The probe
- * address key comes last because only the pre-19.5 connect route wrote it.
+ * connect time can be stale and must not win over it (row 19.5).
+ *
+ * A serial many devices share is no serial here, as on the card (issue 1003).
+ * A device without one is recorded at its address under its adb transport once
+ * it is named, and a MAC copy is then not consulted, since no rename made by
+ * transport reaches it. A name under the probe address comes last: it is such a
+ * device's, or one the pre-19.5 connect route wrote. It is not offered for a
+ * device known at that address by its own serial, whose card does not have it.
  */
 export function resolveHitIdentity(input: HitIdentityInput): { label: string; model: string | null } {
     const observed = input.deviceByAddress?.(input.address);
     const hitIsAddress = isProbeAddressSerial(input.hitSerial, input.address);
 
+    const hitSerial = !hitIsAddress && isUniqueSerial(input.hitSerial) ? input.hitSerial : undefined;
+    const byTransport = isTransportRow(observed?.serial);
+    const observedSerial = byTransport ? observed?.serial.slice(TRANSPORT_ROW.length) : observed?.serial;
+    const observedKey = byTransport || isUniqueSerial(observedSerial) ? observedSerial : undefined;
+
     let label = input.explicitLabel;
-    if (label === undefined && !hitIsAddress) label = input.labelFor(input.hitSerial);
-    if (label === undefined && observed) label = input.labelFor(observed.serial);
-    if (label === undefined && input.mac) label = input.labelFor(input.mac);
-    if (label === undefined && hitIsAddress) label = input.labelFor(input.hitSerial);
+    if (label === undefined && hitSerial) label = input.labelFor(hitSerial);
+    if (label === undefined && observedKey) label = input.labelFor(observedKey);
+    if (label === undefined && input.mac && !byTransport) label = input.labelFor(input.mac);
+    if (label === undefined && !hitSerial && (!observedKey || byTransport)) label = input.labelFor(input.address);
 
     return { label: label ?? '', model: observed?.model ?? null };
 }
@@ -90,7 +119,8 @@ export function resolveHitIdentity(input: HitIdentityInput): { label: string; mo
 /**
  * Whether a "serial" is really an address: the TCP-hit form `<host>:<port>`
  * (`NetworkScanner` sets `serial: address`), or the connect address itself.
- * A label must never be filed under one — the device card reads `ro.serialno`.
+ * It does not say whether the device has a serial, so connect looks that up
+ * before a label is filed anywhere.
  */
 export function isProbeAddressSerial(serial: string, address: string): boolean {
     return serial === address || splitHostPort(serial) !== null;

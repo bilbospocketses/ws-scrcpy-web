@@ -9,6 +9,7 @@ import {
 } from '../../../common/AudioDefaults';
 import { ChannelCode } from '../../../common/ChannelCode';
 import { DeviceState } from '../../../common/DeviceState';
+import { deviceKey } from '../../../common/deviceSerial';
 import type { HostItem } from '../../../types/Configuration';
 import type GoogDeviceDescriptor from '../../../types/GoogDeviceDescriptor';
 import type { ParamsStreamScrcpy } from '../../../types/ParamsStreamScrcpy';
@@ -214,8 +215,11 @@ export class DeviceTracker extends BaseDeviceTracker<GoogDeviceDescriptor, never
         if (nameRow) {
             const nameCell = nameRow.querySelector('td:last-child') as HTMLTableCellElement;
             if (nameCell) {
-                const serial = device['ro.serialno'] || '';
-                DeviceTracker.buildLabelCell(nameCell, serial, labels);
+                const key = deviceKey(device['ro.serialno'], device.udid);
+                // Until the device is read, a name kept under its address may be
+                // the one of another device that had the address before.
+                const known = key !== device.udid || device['properties.read'] === true;
+                DeviceTracker.buildLabelCell(nameCell, key, known ? labels : {});
             }
         }
 
@@ -555,13 +559,14 @@ export class DeviceTracker extends BaseDeviceTracker<GoogDeviceDescriptor, never
         }
     }
 
-    private static buildLabelCell(cell: HTMLTableCellElement, serial: string, labels: Record<string, string>): void {
+    /** `key` is the device's `deviceKey`: its serial, or its transport when it has none of its own (issue 1003). */
+    private static buildLabelCell(cell: HTMLTableCellElement, key: string, labels: Record<string, string>): void {
         // §34 Part A: the label map is fetched ONCE per table refresh
         // (fetchRowContext) and injected here, instead of each row issuing its
         // own GET /api/devices/labels — which produced a request storm scaling
         // with device count. renderDisplay takes the label to show directly so
         // the save() flow can re-render with the just-typed value, no refetch.
-        const renderDisplay = (label = labels[serial] || '') => {
+        const renderDisplay = (label = labels[key] || '') => {
             cell.innerHTML = '';
             cell.className = 'device-name-cell';
 
@@ -594,18 +599,37 @@ export class DeviceTracker extends BaseDeviceTracker<GoogDeviceDescriptor, never
             saveBtn.innerHTML =
                 '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg>';
             saveBtn.title = 'Save';
+            let saving = false;
+            const setSaving = (on: boolean) => {
+                saving = on;
+                input.readOnly = on;
+                saveBtn.disabled = on;
+            };
             const save = async () => {
+                if (saving) return;
+                setSaving(true);
+                cell.querySelector('.device-name-error')?.remove();
                 const newLabel = input.value.trim();
-                if (serial) {
-                    try {
-                        await fetch('/api/devices/labels', {
-                            method: 'PUT',
-                            headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ serial, label: newLabel }),
-                        });
-                    } catch {
-                        // Save failed — will show old label
-                    }
+                const saved = await fetch('/api/devices/labels', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ serial: key, label: newLabel }),
+                }).then(
+                    (res) => res.ok,
+                    () => false,
+                );
+                // Escape closed this editor meanwhile: a late answer changes nothing.
+                if (!cell.contains(input)) return;
+                if (!saved) {
+                    // The editor stays open with the typed text, to try again.
+                    setSaving(false);
+                    const error = document.createElement('div');
+                    error.className = 'device-name-error';
+                    error.setAttribute('role', 'alert');
+                    error.textContent = 'name not saved, try again';
+                    cell.appendChild(error);
+                    input.focus();
+                    return;
                 }
                 // Re-render with the just-typed value so the UI reflects the
                 // save immediately (the per-refresh label map updates next poll).

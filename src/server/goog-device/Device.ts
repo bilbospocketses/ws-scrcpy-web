@@ -1,16 +1,23 @@
 import { DeviceState } from '../../common/DeviceState';
+import { isUniqueSerial } from '../../common/deviceSerial';
 import { TypedEmitter } from '../../common/TypedEmitter';
 import type GoogDeviceDescriptor from '../../types/GoogDeviceDescriptor';
 import type { NetInterface } from '../../types/NetInterface';
 import { AdbClient } from '../AdbClient';
 import { inContainer } from '../api/containerGuard';
 import { recordTrackerSighting } from '../api/deviceObserved';
-import { applyPendingLabels, forgetPendingLabels, forgetSerialReadOn } from '../api/pendingLabels';
+import {
+    applyPendingLabels,
+    filePendingUnderTransport,
+    forgetPendingLabels,
+    forgetSerialReadOn,
+    nextOrder,
+} from '../api/pendingLabels';
 import { Config } from '../Config';
 import { Logger } from '../Logger';
 import { lookupIpv4 } from '../network/lookupIpv4';
 import { resolveMac } from '../network/MacResolver';
-import { hostOf, scanAddressFor } from '../network/scanIdentity';
+import { hostOf, scanAddressFor, transportRowKey } from '../network/scanIdentity';
 import { shArg } from '../security/deviceInput';
 import { classifyDeviceKind } from './deviceKind';
 import { Properties } from './Properties';
@@ -84,9 +91,11 @@ export class Device extends TypedEmitter<DeviceEvents> {
         this.setState(state);
     }
 
-    public setState(state: string): void {
+    /** `listed`: when adb was asked for the list this state comes from (`nextOrder`). */
+    public setState(state: string, listed: number = nextOrder()): void {
         this.stateGeneration++;
         this.sighted = false;
+        this.descriptor['properties.read'] = false;
         if (state === 'device') {
             this.connected = true;
             this.properties = undefined;
@@ -103,7 +112,13 @@ export class Device extends TypedEmitter<DeviceEvents> {
             this.settleSightingWaiters(false);
             // The transport is gone: a name still waiting on it must not land
             // on whatever device answers at this address next.
-            if (state === DeviceState.DISCONNECTED) forgetPendingLabels(this.udid);
+            if (state === DeviceState.DISCONNECTED) {
+                try {
+                    forgetPendingLabels(Config.getInstance().db, this.udid, listed);
+                } catch {
+                    /* best-effort: it may write names; never break device tracking */
+                }
+            }
         }
         this.descriptor.state = state;
         this.emitUpdate();
@@ -413,11 +428,17 @@ export class Device extends TypedEmitter<DeviceEvents> {
                         applyPendingLabels(Config.getInstance().db, this.udid, serial);
                         this.backfillMac(serial);
                         this.claimTransportAddress(serial);
+                    } else {
+                        this.keyByTransport();
                     }
                     this.sighted = true;
+                    // The card shows a name kept under the transport only from
+                    // here on, so it is told even if nothing else changed.
+                    if (!this.descriptor['properties.read']) changed = true;
+                    this.descriptor['properties.read'] = true;
                     this.settleSightingWaiters(true);
-                } catch {
-                    /* best-effort */
+                } catch (err) {
+                    Logger.for(this.TAG).warn(`what was read was not recorded: ${(err as Error)?.message ?? err}`);
                 }
                 if (changed) this.emitUpdate();
                 return true;
@@ -487,6 +508,54 @@ export class Device extends TypedEmitter<DeviceEvents> {
                 if (this.connected && this.descriptor['ro.serialno'] === serial) {
                     Config.getInstance().db.devices.claimAddress(serial, address, Date.now());
                 }
+            })
+            .catch(() => {
+                /* best-effort */
+            });
+    }
+
+    /**
+     * True once this transport was read and its device has no serial that names
+     * it, so its name and settings are keyed by the transport (issue 1003).
+     */
+    public isKeyedByTransport(): boolean {
+        return this.sighted && !isUniqueSerial(this.descriptor['ro.serialno']);
+    }
+
+    /**
+     * The device here has no serial that names it: file a name typed at connect
+     * under the transport (issue 1003). No model means the properties came back
+     * empty, so its serial may only be late.
+     */
+    public keyByTransport(): void {
+        const answered = Boolean(this.descriptor['ro.product.model']);
+        filePendingUnderTransport(Config.getInstance().db, this.udid, answered);
+        this.claimOwnTransport();
+    }
+
+    /**
+     * Take the address of a device keyed by its transport (issue 1003) from
+     * whichever device had it before, so a rescan does not offer that one's
+     * name, and record it against the transport once that has a name, so the
+     * rescan offers this one. The row has a key of its own (`transportRowKey`):
+     * one under the bare transport id is a pre-M11 row, whose settings the next
+     * device with a serial adopts (`adoptTransportSettings`). A transport nobody
+     * named writes no row. Best-effort.
+     */
+    public claimOwnTransport(): void {
+        const model = this.descriptor['ro.product.model'];
+        if (!/:\d+$/.test(this.udid) || !model) return;
+        const db = Config.getInstance().db;
+        const generation = this.stateGeneration;
+        const row = transportRowKey(this.udid);
+        scanAddressFor(this.udid, lookupIpv4)
+            .then((address) => {
+                if (generation !== this.stateGeneration) return;
+                db.devices.releaseAddress(address, row);
+                if (!db.devices.hasLabel(this.udid)) return;
+                const manufacturer = this.descriptor['ro.product.manufacturer'] || null;
+                db.devices.upsertDevice({ serial: row, manufacturer, model });
+                db.devices.claimAddress(row, address, Date.now());
             })
             .catch(() => {
                 /* best-effort */

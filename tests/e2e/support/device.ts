@@ -86,11 +86,25 @@ export async function disconnectIfConnected(ctx: APIRequestContext, address = de
     expect([200, 500], `POST /api/devices/disconnect ${address} → ${res.status()} ${body}`).toContain(res.status());
 }
 
-/** The device's own `ro.serialno` — the key the row's label cell uses (DeviceTracker.buildDeviceRow), read out of band. */
-export function deviceSerial(): string {
+/**
+ * Whether a serial names one device (issue 1003): not when it is missing, or a
+ * placeholder many devices report or advertise. COPIED from the app's rule
+ * (`src/common/deviceSerial.ts`), never imported from src/; the labels route
+ * answers 400 for a name filed under one that is not a connected transport.
+ */
+export function isUniqueSerial(serial: string): boolean {
+    const s = serial.trim().toUpperCase();
+    return !['', 'UNKNOWN', 'UNIDENTIFIED', '0123456789ABCDEF'].includes(s) && !/^EMULATOR\d+(?:[X.]\d+)+$/.test(s);
+}
+
+/**
+ * The key the row's label cell uses (DeviceTracker.buildDeviceRow), read out of
+ * band: the device's own `ro.serialno`, or its adb address when that names no
+ * single device, as on an emulator.
+ */
+export function deviceNameKey(): string {
     const serial = qaAdb('shell', 'getprop', 'ro.serialno').trim();
-    expect(serial, 'the emulator must report a ro.serialno — the row label cell keys on it').not.toBe('');
-    return serial;
+    return isUniqueSerial(serial) ? serial : deviceAddress();
 }
 
 /** What the app believes about the device's screen: `{ awake?, locked? }`. */

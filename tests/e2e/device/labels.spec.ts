@@ -27,9 +27,10 @@ import { gotoHome } from '../support/consent';
 import {
     connectDevice,
     deviceAddress,
+    deviceNameKey,
     deviceRow,
-    deviceSerial,
     disconnectIfConnected,
+    isUniqueSerial,
     waitForDeviceRow,
 } from '../support/device';
 import { WAIT_MS } from '../support/timeouts';
@@ -49,16 +50,19 @@ import { WAIT_MS } from '../support/timeouts';
  * Two identities for one device matter throughout, and they are NOT the same
  * string:
  *
- *  - the connected list's label cell keys on the device's own `ro.serialno`
- *    (`DeviceTracker.buildDeviceRow`), and
+ *  - the connected list's label cell keys on the device's own `ro.serialno`, or
+ *    on its adb address when it has none of its own, as an emulator
+ *    (`deviceNameKey`), and
  *  - a TCP scan hit identifies the device by `ip:5555` (`NetworkScanner.probeOne`
- *    sets `serial = address`), which is what `labelFor` is asked for as a scan
- *    streams.
+ *    sets `serial = address`).
  *
- * So a label typed into the row does not, on its own, reach a later scan hit.
- * 19.3 therefore stores each user's label under the key the scan actually
- * resolves — through the product's own per-user route — so the row's subject
- * (per-spectator resolution) is what is under test rather than the key mismatch.
+ * The server joins the two through the address it recorded for the device, so
+ * 19.3 clears the names 19.2 left, then stores each user's label under both
+ * keys — through the product's own per-user route — so the row's subject
+ * (per-spectator resolution) is what is under test rather than the join. A hit
+ * of the mDNS track carries the serial the device advertises instead; one that
+ * names no single device takes no label (the route answers 400), and the hit
+ * then resolves through the recorded address alone.
  */
 
 const OPEN_MODE_LABEL = 'e2e 19.1 open mode';
@@ -68,9 +72,9 @@ const B_LABEL = 'B-name';
 /**
  * Rename a device from its row: pencil → input → Enter.
  *
- * The PUT is awaited rather than assumed. `buildLabelCell`'s save skips the
- * request entirely when the serial is empty and re-renders the typed value
- * anyway, so a UI-only assertion would pass on a label that was never stored.
+ * The PUT is awaited rather than assumed: until issue 1003 the cell showed the
+ * typed value with no request sent, so a UI-only assertion would have passed on
+ * a label that was never stored.
  */
 async function renameFromRow(page: Page, row: Locator, serial: string, label: string): Promise<void> {
     const pencil = row.locator('button.device-name-edit-btn[title="Edit device name"]');
@@ -174,7 +178,7 @@ test('@device 19.1 in open mode a label set on the device row is stored per user
     page,
 }) => {
     const address = deviceAddress();
-    const serial = deviceSerial();
+    const serial = deviceNameKey();
 
     await gotoHome(page);
     const ctx = page.request;
@@ -250,7 +254,7 @@ test.describe('per-user device labels with login enabled (smoke §19.2, §19.3)'
 
     test.beforeAll(async ({ browser }) => {
         address = deviceAddress();
-        serial = deviceSerial();
+        serial = deviceNameKey();
 
         const setup = await request.newContext({ baseURL: e2eBaseUrl() });
         try {
@@ -379,9 +383,13 @@ test.describe('per-user device labels with login enabled (smoke §19.2, §19.3)'
         await expect(deviceRow(userA.page, address)).toHaveCount(0);
 
         try {
+            // The names 19.2 left on the row reach the hit through the recorded
+            // address, so they go first or the empty-label control cannot hold.
+            await setLabel(userA.context.request, serial, '');
+            await setLabel(userB.context.request, serial, '');
             // A probe scan first, for the hit's own identity. Which track claims
             // the emulator (mDNS or the TCP probe) decides what `serial` the hit
-            // carries, and the label lookup keys on exactly that — so it is read
+            // carries, and the label lookup starts from that — so it is read
             // from the wire rather than assumed.
             const probe = await runScan(userA.page, [scanSubnet]);
             const probeHit = hitFor(probe, scanAddress);
@@ -393,9 +401,11 @@ test.describe('per-user device labels with login enabled (smoke §19.2, §19.3)'
             expect(probeHit.label, 'nothing is stored under the hit key yet').toBe('');
             expect(probe.some((m) => m.type === 'scan.complete')).toBe(true);
 
-            await setLabel(userA.context.request, hitSerial, A_LABEL);
-            await setLabel(userB.context.request, hitSerial, B_LABEL);
-            writtenKeys.add(hitSerial);
+            for (const key of new Set(isUniqueSerial(hitSerial) ? [hitSerial, serial] : [serial])) {
+                await setLabel(userA.context.request, key, A_LABEL);
+                await setLabel(userB.context.request, key, B_LABEL);
+                writtenKeys.add(key);
+            }
 
             const asA = hitFor(await runScan(userA.page, [scanSubnet]), scanAddress);
             expect(asA.label, 'A watching the scan sees A-name').toBe(A_LABEL);

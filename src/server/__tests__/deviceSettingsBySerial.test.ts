@@ -15,8 +15,9 @@ vi.mock('dns/promises', () => ({
 
 import { waitFor } from '../../testSupport/waitFor';
 import { AdbClient } from '../AdbClient';
+import { SERIAL_RETRY_AFTER_S } from '../api/deviceKeyFor';
 import { _resetPendingLabelsForTest, serialReadOn } from '../api/pendingLabels';
-import { SERIAL_RETRY_AFTER_S, SettingsApi } from '../api/SettingsApi';
+import { SettingsApi } from '../api/SettingsApi';
 import { Config } from '../Config';
 import { IMPLICIT_ADMIN_ID } from '../db/constants';
 import { EnvName } from '../EnvName';

@@ -13,5 +13,7 @@ export default interface GoogDeviceDescriptor extends BaseDeviceDescriptor {
     pid: number;
     'last.update.timestamp': number;
     'screen.state': 'awake' | 'asleep' | 'unknown';
+    /** The server has read the device that answers on this transport now, so a blank serial means it has none. */
+    'properties.read'?: boolean;
     deviceKind?: 'phone' | 'tablet' | 'tv';
 }
