@@ -882,12 +882,14 @@ All middleware extends `Mw` (base class):
 ```typescript
 export abstract class Mw {
     static processRequest(ws: WS, params: RequestParameters): Mw | undefined;
-    protected abstract onSocketMessage(event: WS.MessageEvent): void;
+    protected abstract onSocketMessage(event: WS.MessageEvent): void | Promise<void>;
     public release(): void;
 }
 ```
 
 The `WebSocketServer` iterates registered `MwFactory` objects and calls `processRequest()` for each incoming WebSocket. The first factory that returns a non-undefined `Mw` instance claims the connection.
+
+A connection that sends an unreadable message is closed with code 4400 (`src/server/services/connectionGuard.ts`): a handler throws or rejects for such a message, and nothing else. The log gets one line per connection, with the size of the message and never its content. A handler catches its own failures on a message it could read, such as a shell that cannot start, because a multiplexed connection carries other channels too. In a page the multiplexer skips a message it cannot read, and the browser logs the error.
 
 ### 9.3 ScrcpyConnection Lifecycle
 
@@ -1599,11 +1601,12 @@ All 12 server-side files use the Logger. No raw `console.log` or `console.error`
 | `DeviceProbe.ts` | `DeviceProbe` | Encoder/display probing |
 | `Utils.ts` | `Server` | Network interface listing |
 | `WebSocketServer.ts` | `WebSocket Server {tcp:PORT}` | WS server stop |
+| `connectionGuard.ts` | `Connection` | A connection closed for an unreadable message |
 | `WebsocketMultiplexer.ts` | `WebsocketMultiplexer` | Service init failures |
 | `ControlCenter.ts` | `ControlCenter` | Device list errors, init failures |
 | `Device.ts` | Per-device tag | Max update attempts reached |
-| `DeviceTracker.ts` | `DeviceTracker` | Command parse errors |
-| `RemoteShell.ts` | `RemoteShell` | Shell message parse errors, an ignored second `start`, a failed write, resize or kill |
+| `DeviceTracker.ts` | `DeviceTracker` | Commands that fail |
+| `RemoteShell.ts` | `RemoteShell` | A shell that cannot start, an ignored second `start`, a failed write, resize or kill |
 | `FileListing.ts` | `FileListing` | Invalid messages, wrong commands |
 | `FilePushReader.ts` | `FilePushReader` | Push errors |
 

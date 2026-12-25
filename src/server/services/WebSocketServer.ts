@@ -11,6 +11,7 @@ import type { MwFactory } from '../mw/Mw';
 import { RejectionLogLimiter } from '../security/rejectionLogLimiter';
 import { evaluateWsConnection } from '../security/requestGate';
 import { closeReason } from '../util/closeReason';
+import { guardConnection } from './connectionGuard';
 import { HttpServer, type ServerAndPort } from './HttpServer';
 import type { Service } from './Service';
 
@@ -153,6 +154,8 @@ export class WebSocketServer implements Service {
             },
         });
         wss.on('connection', async (ws: WS, request) => {
+            // First, so that it covers every handler added below.
+            guardConnection(ws);
             if (!request.url) {
                 ws.close(4001, closeReason(`[${TAG}] Invalid url`));
                 return;

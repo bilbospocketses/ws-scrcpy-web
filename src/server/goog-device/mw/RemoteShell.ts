@@ -234,24 +234,15 @@ export class RemoteShell extends Mw {
         return term;
     }
 
-    protected onSocketMessage(event: WS.MessageEvent): void {
-        if (this.initialized) {
-            const control = RemoteShell.parseControl(event.data);
-            if (control) {
-                this.runControl(control);
-            } else {
-                this.type(event.data);
-            }
-            return;
+    protected onSocketMessage(event: WS.MessageEvent): void | Promise<void> {
+        if (!this.initialized) {
+            return this.handleMessage(JSON.parse(event.data.toString()) as Message);
         }
-        let data;
-        try {
-            data = JSON.parse(event.data.toString());
-        } catch (error: any) {
-            RemoteShell.log.error(error?.message);
-            return;
+        const control = RemoteShell.parseControl(event.data);
+        if (control) {
+            return this.handleMessage(control);
         }
-        this.runControl(data as Message);
+        this.type(event.data);
     }
 
     /**
@@ -318,12 +309,6 @@ export class RemoteShell extends Mw {
         }
     }
 
-    private runControl(message: Message): void {
-        this.handleMessage(message).catch((error: Error) => {
-            RemoteShell.log.error(error.message);
-        });
-    }
-
     private handleMessage = async (message: Message): Promise<void> => {
         if (message.type !== EVENT_TYPE_SHELL) {
             return;
@@ -335,7 +320,13 @@ export class RemoteShell extends Mw {
                 RemoteShell.log.warn('ignoring a start message: the shell has already started');
                 return;
             }
-            this.term = this.createTerminal(data);
+            try {
+                this.term = this.createTerminal(data);
+            } catch (error) {
+                // The message was fine: only this shell fails, not the connection it shares.
+                RemoteShell.log.error((error as Error).message);
+                return;
+            }
             this.initialized = true;
         }
         if (type === 'resize') {

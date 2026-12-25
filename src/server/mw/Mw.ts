@@ -2,6 +2,7 @@ import type * as http from 'http';
 import type WS from 'ws';
 import type { Multiplexer } from '../../packages/multiplexer/Multiplexer';
 import type { Message } from '../../types/Message';
+import { giveUpConnection, messageBytes } from '../services/connectionGuard';
 
 export type RequestParameters = {
     request: http.IncomingMessage;
@@ -27,12 +28,19 @@ export abstract class Mw {
 
     protected constructor(protected readonly ws: WS | Multiplexer) {
         // @ts-expect-error WS | Multiplexer union: both support addEventListener, TS can't unify the signatures
-        this.ws.addEventListener('message', this.onSocketMessage.bind(this));
+        this.ws.addEventListener('message', (event: WS.MessageEvent) => {
+            const answer: unknown = this.onSocketMessage(event);
+            // What it throws reaches the guard of the connection by itself; what it rejects does not.
+            if (answer instanceof Promise) {
+                answer.catch((error) => giveUpConnection(this.ws, error, messageBytes(event.data)));
+            }
+        });
         // @ts-expect-error WS | Multiplexer union: both support addEventListener, TS can't unify the signatures
         this.ws.addEventListener('close', this.onSocketClose.bind(this));
     }
 
-    protected abstract onSocketMessage(event: WS.MessageEvent): void;
+    /** Throw or reject only for a message that cannot be read: it closes the whole connection. */
+    protected abstract onSocketMessage(event: WS.MessageEvent): void | Promise<void>;
 
     protected sendMessage = (data: Message): void => {
         if (this.ws.readyState !== this.ws.OPEN) {

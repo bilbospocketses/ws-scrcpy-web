@@ -73,13 +73,7 @@ export class DeviceTracker extends Mw {
     };
 
     protected onSocketMessage(event: WS.MessageEvent): void {
-        let command: ControlCenterCommand;
-        try {
-            command = ControlCenterCommand.fromJSON(event.data.toString());
-        } catch (error: any) {
-            DeviceTracker.log.error(`Received message: ${event.data}. Error: ${error?.message}`);
-            return;
-        }
+        const command = ControlCenterCommand.fromJSON(event.data.toString());
         this.adt.runCommand(command).catch((e) => {
             DeviceTracker.log.error(`Received message: ${event.data}. Error: ${e.message}`);
         });
