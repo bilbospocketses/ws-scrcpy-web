@@ -21,6 +21,20 @@ const DEFAULT_COLS = 80;
 const DEFAULT_ROWS = 24;
 const MAX_TERMINAL_SIDE = 1000;
 
+/** How long, and how much of, what the user types is held for the device's first text. */
+const INPUT_HOLD_MS = 5_000;
+const INPUT_HOLD_LENGTH = 64 * 1024;
+
+/** An escape sequence, whole or cut off at the end: CSI, OSC (the window title), or a short one. */
+const ESCAPE_SEQUENCE =
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: ESC and BEL are what an escape sequence is made of
+    /\x1b(?:\[[0-?]*[ -/]*(?:[@-~]|$)|\][^\x07\x1b]*(?:\x07|\x1b\\|\x1b?$)|[ -/]*(?:[0-Z\\^-~]|$))/g;
+
+/** Whether terminal output holds text, and not only escape sequences and blanks. */
+function hasText(output: string): boolean {
+    return /[!-~\u0080-\uffff]/.test(output.replace(ESCAPE_SEQUENCE, ''));
+}
+
 /** Whether a value off the wire is a usable number of rows or columns. */
 function isTerminalSide(value: unknown): value is number {
     return Number.isInteger(value) && (value as number) >= 1 && (value as number) <= MAX_TERMINAL_SIDE;
@@ -114,6 +128,14 @@ export class RemoteShell extends Mw {
     // latest size waits here until that output has been handled.
     private awaitingFirstOutput = false;
     private heldSize: { cols: number; rows: number } | undefined;
+    // adb throws away input it finds when it switches its terminal to raw mode,
+    // so what is typed before that waits here. The device's first text is the
+    // sign that it is done; the first output of all is not, as on Windows that is
+    // the console's own. Undefined once the shell takes input.
+    private heldInput: Array<string | Buffer> | undefined;
+    private heldLength = 0;
+    private holdTimer: NodeJS.Timeout | undefined;
+    private outputDuringHold = '';
     private timeoutString: NodeJS.Timeout | null = null;
     private timeoutBuffer: NodeJS.Timeout | null = null;
     private terminated = false;
@@ -166,11 +188,20 @@ export class RemoteShell extends Mw {
         // @ts-expect-error node-pty docs are incorrect for `encoding: null` — data is actually a Buffer, not a string
         term.onData(send);
         this.awaitingFirstOutput = true;
-        term.onData(() => {
+        this.heldInput = [];
+        // A shell that prints nothing must still take input.
+        this.holdTimer = setTimeout(() => this.typeHeldInput(), INPUT_HOLD_MS);
+        // Both wait for a microtask: node-pty turns ready in a later listener of this same event.
+        term.onData((data) => {
             if (this.awaitingFirstOutput) {
                 this.awaitingFirstOutput = false;
-                // node-pty turns ready in a later listener of this same event.
                 queueMicrotask(() => this.applyHeldSize());
+            }
+            if (this.heldInput) {
+                this.outputDuringHold += data;
+                if (hasText(this.outputDuringHold)) {
+                    queueMicrotask(() => this.typeHeldInput());
+                }
             }
         });
         term.onExit(({ exitCode: code }) => {
@@ -244,11 +275,38 @@ export class RemoteShell extends Mw {
         return isControl ? (message as Message) : undefined;
     }
 
-    /** Give the terminal what the user typed. */
+    /** Give the terminal what the user typed, once the shell takes input. */
     private type(frame: WS.Data): void {
+        const input = toTerminalInput(frame);
+        if (!this.heldInput) {
+            this.writeInput(input);
+            return;
+        }
+        this.heldInput.push(input);
+        this.heldLength += input.length;
+        if (this.heldLength >= INPUT_HOLD_LENGTH) {
+            this.typeHeldInput();
+        }
+    }
+
+    private typeHeldInput(): void {
+        for (const input of this.takeHeldInput()) {
+            this.writeInput(input);
+        }
+    }
+
+    /** End the hold and hand over what it kept. */
+    private takeHeldInput(): Array<string | Buffer> {
+        const held = this.heldInput ?? [];
+        this.heldInput = undefined;
+        this.outputDuringHold = '';
+        clearTimeout(this.holdTimer);
+        return held;
+    }
+
+    private writeInput(input: string | Buffer): void {
         // Before the first output node-pty on Windows queues the write too, out of
         // reach of this catch, so the data must already be something it can write.
-        const input = toTerminalInput(frame);
         try {
             this.term?.write(input);
         } catch (error) {
@@ -363,6 +421,7 @@ export class RemoteShell extends Mw {
     private endTerminal(): void {
         const term = this.term;
         this.term = undefined;
+        this.takeHeldInput();
         if (!term) {
             return;
         }

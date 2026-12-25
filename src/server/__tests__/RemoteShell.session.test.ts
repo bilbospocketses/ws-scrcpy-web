@@ -242,12 +242,17 @@ async function firstOutput(terminal: FakePty): Promise<void> {
     await flushMicrotasks();
 }
 
-/** A started session whose device has printed its prompt. */
-async function startWithPrompt(): Promise<FakePty> {
-    const terminal = start();
+/** The device prints its prompt: from here on the shell takes input. */
+async function prompt(terminal: FakePty): Promise<void> {
     await terminal.consoleReady;
     terminal.output('$ ');
     await flushMicrotasks();
+}
+
+/** A started session whose device has printed its prompt. */
+async function startWithPrompt(): Promise<FakePty> {
+    const terminal = start();
+    await prompt(terminal);
     return terminal;
 }
 
@@ -437,6 +442,106 @@ describe.each(['linux', 'darwin'] as const)(
     },
 );
 
+describe.each(PLATFORMS)('RemoteShell holds what is typed before the device answers on %s', (platform) => {
+    const HOLD_MS = 5_000;
+    const HOLD_BYTES = 64 * 1024;
+
+    beforeEach(async () => {
+        await connect(platform);
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    });
+    afterEach(() => {
+        vi.useRealTimers();
+    });
+
+    it('and types it once, in order, at the first text', async () => {
+        const terminal = start();
+        channel.send('ec');
+        channel.send(new TextEncoder().encode('ho '));
+        channel.send('early');
+        await terminal.consoleReady;
+        expect(terminal.write).not.toHaveBeenCalled();
+
+        await prompt(terminal);
+        channel.send('\r');
+        vi.advanceTimersByTime(HOLD_MS);
+
+        expect(terminal.typed().toString()).toBe('echo early\r');
+    });
+
+    it('through output that is only escape sequences, even cut in two', async () => {
+        const terminal = start();
+        channel.send('ls\r');
+        await terminal.consoleReady;
+
+        // What the Windows console printed for a child that prints nothing, window title included.
+        for (const output of [
+            '\x1b[?25l\x1b[?9001l\x1b[?1004l\x1b[2J\x1b[m\x1b[H\x1b]0;C:\\adb\\adb.exe\x07\x1b[?25h',
+            '\x1b',
+            '[?90',
+            '01h\r\n',
+            '\x1b]0;adb',
+            '.exe\x1b\\\x1b(B ',
+        ]) {
+            terminal.output(output);
+            await flushMicrotasks();
+            expect(terminal.write, JSON.stringify(output)).not.toHaveBeenCalled();
+        }
+
+        terminal.output('\x1b[1mgeneric:/ $ ');
+        await flushMicrotasks();
+        expect(terminal.typed().toString()).toBe('ls\r');
+    });
+
+    it('for five seconds at most, so that a silent shell takes keys', async () => {
+        const terminal = start();
+        await terminal.consoleReady;
+        channel.send('a');
+        vi.advanceTimersByTime(HOLD_MS - 1);
+        expect(terminal.write).not.toHaveBeenCalled();
+
+        vi.advanceTimersByTime(1);
+        expect(terminal.typed().toString()).toBe('a');
+        channel.send('b');
+        expect(terminal.typed().toString()).toBe('ab');
+
+        await prompt(terminal);
+        expect(terminal.typed().toString()).toBe('ab');
+    });
+
+    it('up to 64 KiB, and then lets all of it through', async () => {
+        const terminal = start();
+        await terminal.consoleReady;
+        const almost = 'x'.repeat(HOLD_BYTES - 1);
+        channel.send(almost);
+        expect(terminal.write).not.toHaveBeenCalled();
+
+        channel.send('y');
+        channel.send('z');
+
+        expect(terminal.typed().toString()).toBe(`${almost}yz`);
+    });
+
+    it.each<[string, (terminal: FakePty) => void]>([
+        ['a stop', () => channel.send(control('stop'))],
+        ['a closed channel', () => channel.close()],
+        ['a lost connection', () => browserSocket.close()],
+        ['the exit of the process', (terminal) => terminal.exit(1)],
+    ])('and drops it on %s', async (_name, end) => {
+        const terminal = start();
+        await terminal.consoleReady;
+        channel.send('rm x\r');
+
+        end(terminal);
+        terminal.output('$ ');
+        await flushMicrotasks();
+        vi.advanceTimersByTime(2 * HOLD_MS);
+
+        expect(terminal.write).not.toHaveBeenCalled();
+        expect(vi.getTimerCount()).toBe(0);
+    });
+});
+
 describe('RemoteShell output on linux', () => {
     beforeEach(() => connect('linux'));
 
@@ -620,11 +725,10 @@ describe.each(PLATFORMS)('RemoteShell types what the user sent on %s', (platform
         const bytes = Uint8Array.of(0x1b, 0x5b, 0x4d, 0x20, 0xff, 0x00);
 
         channel.send(bytes);
-        // node-pty holds it back on Windows only.
-        expect(terminal.typed()).toHaveLength(platform === 'win32' ? 0 : bytes.length);
+        expect(terminal.typed()).toHaveLength(0);
 
         // On Windows a throw here is an uncaught exception, which exits the server.
-        await expect(firstOutput(terminal)).resolves.toBeUndefined();
+        await expect(prompt(terminal)).resolves.toBeUndefined();
         expect(terminal.typed()).toEqual(Buffer.from(bytes));
     });
 
@@ -641,7 +745,7 @@ describe.each(PLATFORMS)('RemoteShell types what the user sent on %s', (platform
         RemoteShell.processRequest(socket as unknown as WS, { action: ACTION.SHELL } as never);
         socket.dispatchEvent(new MessageEvent('message', { data: control('start') }));
         const terminal = terminals[0]!;
-        await firstOutput(terminal);
+        await prompt(terminal);
 
         socket.dispatchEvent(new MessageEvent('message', { data: frame() }));
 

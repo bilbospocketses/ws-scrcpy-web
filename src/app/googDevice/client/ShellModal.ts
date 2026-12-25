@@ -93,17 +93,9 @@ export class ShellModal extends Modal {
     }
 
     protected override onBeforeClose(): void {
-        // Send stop message
+        // The server ends the shell when its channel closes. A `stop` message first
+        // would make it close the channel too, and that answer finds none here.
         if (this.ws && this.ws.readyState === this.ws.OPEN) {
-            const message: MessageXtermClient = {
-                id: 1,
-                type: 'shell',
-                data: {
-                    type: 'stop',
-                    udid: this.udid,
-                },
-            };
-            this.ws.send(JSON.stringify(message));
             this.ws.close();
         }
         this.ws = undefined;

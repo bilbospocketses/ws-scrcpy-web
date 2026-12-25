@@ -825,7 +825,11 @@ In production (MSI/AppImage), the Rust launcher (`ws-scrcpy-web-launcher.exe`) s
      columns must be integers from 1 to 1000: a bad `resize` is ignored, a bad `start` value becomes 80 columns or 24
      rows, and a second `start` is ignored and logged. A `resize` that arrives before the terminal's first output is held
      until then (the latest wins), because node-pty on Windows would run it inside its own data event, where a throw ends
-     the server. The terminal is killed at most once, in any order of `stop`, closed connection and process exit. After
+     the server. Input is held until the device's first text, because adb discards what it finds when it switches its
+     terminal to raw mode. Output that is only escape sequences does not end the hold: on Windows the console prints some
+     of its own first. It ends after 5 s or 64 KiB at the latest, and what is held is dropped when the shell ends. The
+     shell window ends a shell by closing its channel; `stop` is still accepted, for a page loaded before that changed.
+     The terminal is killed at most once, in any order of `stop`, closed connection and process exit. After
      the process has exited it is killed on Windows only, where node-pty stops its output worker thread only in `kill()`.
      That `kill()` also signals the pid, up to 5 s later, when it may belong to another process; this is accepted, because
      nothing else stops the worker. Elsewhere `kill()` does nothing but signal the pid, so it is skipped. Measured on
