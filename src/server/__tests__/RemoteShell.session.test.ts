@@ -454,6 +454,16 @@ describe.each(PLATFORMS)('RemoteShell holds what is typed before the device answ
         vi.useRealTimers();
     });
 
+    /** Output goes to the browser 5 ms after it came; then only the hold can have a timer left. */
+    function flushOutput(): void {
+        vi.advanceTimersByTime(5);
+    }
+
+    /** The smallest pieces output can come in: bytes, or characters on Windows, where node-pty decodes it. */
+    function pieces(text: string): Array<string | Buffer> {
+        return platform === 'win32' ? [...text] : [...Buffer.from(text)].map((byte) => Buffer.from([byte]));
+    }
+
     it('and types it once, in order, at the first text', async () => {
         const terminal = start();
         channel.send('ec');
@@ -463,10 +473,37 @@ describe.each(PLATFORMS)('RemoteShell holds what is typed before the device answ
         expect(terminal.write).not.toHaveBeenCalled();
 
         await prompt(terminal);
+        flushOutput();
+        expect(vi.getTimerCount(), 'the timer of the hold').toBe(0);
         channel.send('\r');
         vi.advanceTimersByTime(HOLD_MS);
 
         expect(terminal.typed().toString()).toBe('echo early\r');
+    });
+
+    it('and starts typing once, however much text comes at the same moment', async () => {
+        const terminal = start();
+        await terminal.consoleReady;
+        terminal.output('\x1b[m');
+        await flushMicrotasks();
+        const microtasks = vi.spyOn(globalThis, 'queueMicrotask');
+
+        terminal.output('generic');
+        terminal.output(':/ $ ');
+
+        expect(microtasks).toHaveBeenCalledTimes(1);
+        microtasks.mockRestore();
+    });
+
+    it('and passes on nothing for an empty frame, held or not', async () => {
+        const terminal = start();
+        channel.send('');
+        channel.send(new Uint8Array(0));
+        channel.send('a');
+        await prompt(terminal);
+        channel.send('');
+
+        expect(terminal.write.mock.calls).toEqual([['a']]);
     });
 
     it('through output that is only escape sequences, even cut in two', async () => {
@@ -493,6 +530,94 @@ describe.each(PLATFORMS)('RemoteShell holds what is typed before the device answ
         expect(terminal.typed().toString()).toBe('ls\r');
     });
 
+    it.each<[string, string]>([
+        ['a DCS string', '\x1bP1$r0 q\x1b\\'],
+        ['an APC string', '\x1b_Gi=1;note\x1b\\'],
+        ['a PM string', '\x1b^note\x1b\\'],
+        ['an SOS string', '\x1bXnote\x1b\\'],
+        ['C1 codes', '\u0080\u0085\u0099'],
+        ['an 8-bit color', '\u009b31m'],
+        ['an 8-bit window title', '\u009d0;adb\u009c'],
+        ['8-bit DCS, SOS, PM and APC strings', '\u0090q\u009c\u0098s\u009c\u009ep\u009c\u009fa\u009c'],
+        ['a string cut off by the next sequence', '\x1b]0;adb\x1b[m'],
+        ['a sequence cut off by the next one', '\x1b[3\x1b[m'],
+        ['adb starting its server', '* daemon not running; starting now at tcp:5037\n* daemon started successfully\n'],
+        [
+            'the same drawn by a Windows console',
+            '\x1b[?25l* daemon\x1b[1Cnot running; \x1b[mstarting now at tcp:5037\x1b[K\r\n\x1b[?25h\x1b[2;1H* dae\x1b[mmon started successfully',
+        ],
+    ])('through %s, whole or in pieces', async (_name, output) => {
+        for (const chunks of [[output], pieces(output)]) {
+            await connect(platform);
+            const terminal = start();
+            channel.send('ls\r');
+            await terminal.consoleReady;
+
+            for (const chunk of chunks) terminal.output(chunk);
+            await flushMicrotasks();
+            expect(terminal.write).not.toHaveBeenCalled();
+
+            // On a line of its own, as after a line of adb's.
+            terminal.output('\x1b[3;1H$ ');
+            await flushMicrotasks();
+            expect(terminal.typed().toString()).toBe('ls\r');
+        }
+    });
+
+    it.each([
+        'the daemon is not running\r\n',
+        '*daemon\r\n',
+        '* dance\r\n',
+        '* \r\n',
+        '* daemon started successfully\r\ngeneric:/ $ ',
+        '\u00e9',
+        '\u20ac',
+    ])('until text such as %j, whole or in pieces', async (output) => {
+        for (const chunks of [[output], pieces(output)]) {
+            await connect(platform);
+            const terminal = start();
+            channel.send('ls\r');
+            await terminal.consoleReady;
+
+            for (const chunk of chunks) terminal.output(chunk);
+            await flushMicrotasks();
+
+            expect(terminal.typed().toString()).toBe('ls\r');
+        }
+    });
+
+    it('and gives up, typing all of it, on an escape sequence that does not end', async () => {
+        const terminal = start();
+        channel.send('ls\r');
+        await terminal.consoleReady;
+
+        terminal.output(`\x1b]0;${'x'.repeat(4_000)}`);
+        await flushMicrotasks();
+        expect(terminal.write).not.toHaveBeenCalled();
+
+        terminal.output('x'.repeat(200));
+        await flushMicrotasks();
+        expect(terminal.typed().toString()).toBe('ls\r');
+    });
+
+    it.each<[string, () => Uint8Array, () => void]>([
+        ['5 seconds', () => Uint8Array.of(0x1b, 0xff, 0x00), () => vi.advanceTimersByTime(HOLD_MS)],
+        ['64 KiB', () => new Uint8Array(HOLD_BYTES).fill(0xff), () => {}],
+    ])('up to %s, also before any output at all', async (_name, frame, reachLimit) => {
+        const terminal = start();
+        const bytes = frame();
+
+        channel.send(bytes);
+        reachLimit();
+        expect(terminal.write).toHaveBeenCalledTimes(1);
+        // On Windows node-pty queues it until the first output.
+        expect(terminal.typed()).toHaveLength(platform === 'win32' ? 0 : bytes.length);
+
+        // There the write runs in node-pty's own event: a throw is an uncaught exception, which ends the server.
+        await expect(firstOutput(terminal)).resolves.toBeUndefined();
+        expect(terminal.typed().equals(Buffer.from(bytes))).toBe(true);
+    });
+
     it('for five seconds at most, so that a silent shell takes keys', async () => {
         const terminal = start();
         await terminal.consoleReady;
@@ -512,11 +637,13 @@ describe.each(PLATFORMS)('RemoteShell holds what is typed before the device answ
     it('up to 64 KiB, and then lets all of it through', async () => {
         const terminal = start();
         await terminal.consoleReady;
+        flushOutput();
         const almost = 'x'.repeat(HOLD_BYTES - 1);
         channel.send(almost);
         expect(terminal.write).not.toHaveBeenCalled();
 
         channel.send('y');
+        expect(vi.getTimerCount(), 'the timer of the hold').toBe(0);
         channel.send('z');
 
         expect(terminal.typed().toString()).toBe(`${almost}yz`);
@@ -530,15 +657,33 @@ describe.each(PLATFORMS)('RemoteShell holds what is typed before the device answ
     ])('and drops it on %s', async (_name, end) => {
         const terminal = start();
         await terminal.consoleReady;
+        flushOutput();
         channel.send('rm x\r');
+        expect(vi.getTimerCount(), 'the timer of the hold').toBe(1);
 
         end(terminal);
+        expect(vi.getTimerCount()).toBe(0);
         terminal.output('$ ');
         await flushMicrotasks();
         vi.advanceTimersByTime(2 * HOLD_MS);
 
         expect(terminal.write).not.toHaveBeenCalled();
-        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('and drops it on an exit that still has output to send', async () => {
+        const terminal = start();
+        await terminal.consoleReady;
+        flushOutput();
+        channel.send('rm x\r');
+        terminal.output('\x1b[m');
+        expect(vi.getTimerCount(), 'the hold and the output').toBe(2);
+
+        terminal.exit(1);
+
+        expect(vi.getTimerCount(), 'only the output').toBe(1);
+        flushOutput();
+        expect(closed).toHaveBeenCalledWith(4500);
+        expect(terminal.write).not.toHaveBeenCalled();
     });
 });
 
@@ -727,8 +872,9 @@ describe.each(PLATFORMS)('RemoteShell types what the user sent on %s', (platform
         channel.send(bytes);
         expect(terminal.typed()).toHaveLength(0);
 
-        // On Windows a throw here is an uncaught exception, which exits the server.
-        await expect(prompt(terminal)).resolves.toBeUndefined();
+        // Held until the prompt. A hold that ends before any output is tested with the hold itself.
+        await prompt(terminal);
+        expect(terminal.write.mock.calls).toEqual([[Buffer.from(bytes)]]);
         expect(terminal.typed()).toEqual(Buffer.from(bytes));
     });
 

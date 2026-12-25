@@ -11,6 +11,7 @@ import { Logger } from '../../Logger';
 import { Mw, type RequestParameters } from '../../mw/Mw';
 import { getNodePty } from '../../NodePtyResolver';
 import { closeReason } from '../../util/closeReason';
+import { FirstText } from './FirstText';
 
 const OS_WINDOWS = os.platform() === 'win32';
 const USE_BINARY = !OS_WINDOWS;
@@ -24,16 +25,6 @@ const MAX_TERMINAL_SIDE = 1000;
 /** How long, and how much of, what the user types is held for the device's first text. */
 const INPUT_HOLD_MS = 5_000;
 const INPUT_HOLD_LENGTH = 64 * 1024;
-
-/** An escape sequence, whole or cut off at the end: CSI, OSC (the window title), or a short one. */
-const ESCAPE_SEQUENCE =
-    // biome-ignore lint/suspicious/noControlCharactersInRegex: ESC and BEL are what an escape sequence is made of
-    /\x1b(?:\[[0-?]*[ -/]*(?:[@-~]|$)|\][^\x07\x1b]*(?:\x07|\x1b\\|\x1b?$)|[ -/]*(?:[0-Z\\^-~]|$))/g;
-
-/** Whether terminal output holds text, and not only escape sequences and blanks. */
-function hasText(output: string): boolean {
-    return /[!-~\u0080-\uffff]/.test(output.replace(ESCAPE_SEQUENCE, ''));
-}
 
 /** Whether a value off the wire is a usable number of rows or columns. */
 function isTerminalSide(value: unknown): value is number {
@@ -135,7 +126,8 @@ export class RemoteShell extends Mw {
     private heldInput: Array<string | Buffer> | undefined;
     private heldLength = 0;
     private holdTimer: NodeJS.Timeout | undefined;
-    private outputDuringHold = '';
+    /** Looks for that text; undefined once it is found. */
+    private firstText: FirstText | undefined;
     private timeoutString: NodeJS.Timeout | null = null;
     private timeoutBuffer: NodeJS.Timeout | null = null;
     private terminated = false;
@@ -189,6 +181,7 @@ export class RemoteShell extends Mw {
         term.onData(send);
         this.awaitingFirstOutput = true;
         this.heldInput = [];
+        this.firstText = new FirstText();
         // A shell that prints nothing must still take input.
         this.holdTimer = setTimeout(() => this.typeHeldInput(), INPUT_HOLD_MS);
         // Both wait for a microtask: node-pty turns ready in a later listener of this same event.
@@ -197,11 +190,9 @@ export class RemoteShell extends Mw {
                 this.awaitingFirstOutput = false;
                 queueMicrotask(() => this.applyHeldSize());
             }
-            if (this.heldInput) {
-                this.outputDuringHold += data;
-                if (hasText(this.outputDuringHold)) {
-                    queueMicrotask(() => this.typeHeldInput());
-                }
+            if (this.firstText?.begunBy(data)) {
+                this.firstText = undefined;
+                queueMicrotask(() => this.typeHeldInput());
             }
         });
         term.onExit(({ exitCode: code }) => {
@@ -217,6 +208,7 @@ export class RemoteShell extends Mw {
                 // Here kill() does nothing but signal the pid, so the same risk
                 // would buy nothing.
                 this.term = undefined;
+                this.takeHeldInput();
             }
             if (code === 0) {
                 this.closeCode = 1000;
@@ -278,6 +270,9 @@ export class RemoteShell extends Mw {
     /** Give the terminal what the user typed, once the shell takes input. */
     private type(frame: WS.Data): void {
         const input = toTerminalInput(frame);
+        if (input.length === 0) {
+            return;
+        }
         if (!this.heldInput) {
             this.writeInput(input);
             return;
@@ -299,7 +294,7 @@ export class RemoteShell extends Mw {
     private takeHeldInput(): Array<string | Buffer> {
         const held = this.heldInput ?? [];
         this.heldInput = undefined;
-        this.outputDuringHold = '';
+        this.firstText = undefined;
         clearTimeout(this.holdTimer);
         return held;
     }
