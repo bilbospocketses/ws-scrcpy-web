@@ -1,4 +1,6 @@
+import { AdbDaemonManager } from './AdbDaemonManager';
 import { liveStreams } from './liveStreams';
+import { stayAwake } from './stayAwake';
 import { type ReapOwnAdbDeps, reapOwnAdbOnWindows } from './util/reapOwnAdb';
 
 /**
@@ -22,6 +24,54 @@ export async function reapStrayAdbOnWindows(adbPath: string, deps?: ReapOwnAdbDe
     return reapOwnAdbOnWindows(adbPath, deps);
 }
 
+/**
+ * How long a path that stops adb waits for the stay-awake restores. An adb
+ * round trip takes milliseconds, and an unreachable device would otherwise hold
+ * the stop for adb's own 30 s; this leaves the rest of the graceful teardown
+ * room inside index.ts's 10 s exit watchdog.
+ */
+const STAY_AWAKE_RESTORE_MS = 3000;
+
+/**
+ * What every path that is about to stop adb does first: the graceful shutdown,
+ * an update's pre-apply hygiene (UpdateService) and an adb update
+ * (DependencyManager).
+ *
+ * Closes the open streams as a deliberate stop. Killing adb kills each
+ * session's scrcpy-server, and a session still open then fails with 4005 (or
+ * 1006, once the WS server's release terminates the socket), so a viewer saw
+ * "stream failed" over a stop they asked for. Closed and released here with
+ * 1001, the exit kill-server causes finds the session already gone. See
+ * liveStreams.ts.
+ *
+ * Closing them queues the restore of each held device's stay-awake setting
+ * (#1020), which needs adb, so it waits for those, at most
+ * `STAY_AWAKE_RESTORE_MS`. A device not done by then keeps its saved value.
+ *
+ * Never throws. No new stream starts from here on; a caller whose process goes
+ * on running calls `liveStreams.cancelStop()`.
+ */
+export async function closeStreamsBeforeAdbStops(log: {
+    info(message: string): void;
+    warn(message: string): void;
+}): Promise<void> {
+    const streams = liveStreams.closeAllForShutdown();
+    if (streams > 0) {
+        log.info(`Closed ${streams} open stream(s) (1001 server shutting down)`);
+    }
+    try {
+        const unrestored = await stayAwake.drain(STAY_AWAKE_RESTORE_MS);
+        if (unrestored.length > 0) {
+            log.warn(
+                `stay awake not restored yet on ${unrestored.join(', ')}; the old value stays saved and goes back ` +
+                    'when the server next reaches the device',
+            );
+        }
+    } catch (err) {
+        log.warn(`waiting for the stay-awake restores failed (continuing): ${(err as Error).message}`);
+    }
+}
+
 /** What the graceful teardown acts on. index.ts passes the real ones; tests pass fakes. */
 export interface GracefulShutdownSteps {
     log: { info(message: string): void; warn(message: string): void };
@@ -39,23 +89,20 @@ export interface GracefulShutdownSteps {
 }
 
 /**
- * The teardown `gracefulShutdown` in index.ts runs: close the open streams,
- * stop the adb daemon we own and release the running services, then the store.
+ * The teardown `gracefulShutdown` in index.ts runs: close the open streams, put
+ * back the stay-awake settings they held, stop the adb daemon we own for good
+ * and release the running services, then the store.
  * Lives here rather than in index.ts so its ORDER can be tested; index.ts keeps
  * the run-once guard.
  */
 export async function runGracefulShutdown(steps: GracefulShutdownSteps): Promise<void> {
     const { log, adbPath } = steps;
     const platform = steps.platform ?? process.platform;
-    // FIRST, before kill-server: killing adb kills each session's scrcpy-server,
-    // and a session still open then fails with 4005 (or 1006, once the WS
-    // server's release terminates the socket), so a viewer saw "stream failed"
-    // over a stop they asked for. Closed and released here with 1001, the exit
-    // kill-server causes finds the session already gone. See liveStreams.ts.
-    const streams = liveStreams.closeAllForShutdown();
-    if (streams > 0) {
-        log.info(`Closed ${streams} open stream(s) (1001 server shutting down)`);
-    }
+    // FIRST, before kill-server.
+    await closeStreamsBeforeAdbStops(log);
+    // For the rest of this process: a device poll or any other call that comes
+    // late would start adb again and leave it behind.
+    AdbDaemonManager.keepStopped();
     log.info('Stopping adb daemon (kill-server) ...');
     try {
         await steps.killAdbServer();

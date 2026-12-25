@@ -25,6 +25,7 @@ import {
     createAudioDisabledSocket,
     expectedTunnelSocketCount,
 } from './scrcpyTunnelSockets';
+import { type StayAwakeHold, stayAwake } from './stayAwake';
 import { closeReason } from './util/closeReason';
 import { watchForStuckClosing } from './util/closingWatchdog';
 
@@ -53,6 +54,15 @@ function installedVersion(): string {
  */
 export const SESSION_FAILED_CLOSE_CODE = 4005;
 
+/**
+ * The codecs the browser's player can only configure from a config packet, so
+ * the ones a missing packet is asked for (`requestKeyframeIfConfigMissing`).
+ * The counterpart of `CONFIGLESS_CODECS` in `src/app/player/webCodecsConfig.ts`,
+ * which the server must not import; `scrcpyConnectionFirstPicture.test.ts` fails
+ * if the two disagree.
+ */
+export const CONFIG_PACKET_CODECS: readonly string[] = ['h264', 'h265', 'av1'];
+
 interface SessionMetadata {
     deviceName: string;
     videoCodec: string;
@@ -78,6 +88,11 @@ export class ScrcpyConnection extends Mw {
     private readonly diagnostics = new StreamDiagnostics();
     private stallTimer?: NodeJS.Timeout | undefined;
     private keyframeTimer?: NodeJS.Timeout | undefined;
+    private keyframeRequestStarted = false;
+    /** The codec the device negotiated, from the stream's own metadata. */
+    private videoCodec?: string;
+    /** This session's claim on the device staying awake, when it asked for one. */
+    private stayAwakeHold?: StayAwakeHold;
     /** Item 151: stops the stuck-CLOSING watch; see util/closingWatchdog.ts. */
     private stopClosingWatch?: () => void;
     /** Sheds media when the browser falls behind, so the server's buffer is bounded. */
@@ -233,6 +248,9 @@ export class ScrcpyConnection extends Mw {
         await ensureScrcpyServerPushed(this.adbClient, this.serial, serverFile());
         this.abandonIfReleased();
 
+        // Queued, not awaited: the picture does not wait for it.
+        this.applyStayAwake(options.stayAwake === true);
+
         // 2. Set up tunnel + launch scrcpy-server + collect 3 sockets.
         const sockets = useTunnelForward
             ? await this.startWithForwardTunnel(options)
@@ -246,6 +264,7 @@ export class ScrcpyConnection extends Mw {
         log.info(`Parsing stream metadata for ${this.serial}`);
         const metadata = await this.parseMetadata();
         this.abandonIfReleased();
+        this.videoCodec = metadata.videoCodec;
         if (options.videoEncoder) {
             metadata.videoEncoder = options.videoEncoder;
         }
@@ -300,6 +319,11 @@ export class ScrcpyConnection extends Mw {
      */
     private requestKeyframeIfConfigMissing(attempt: number): void {
         if (this.released) return;
+        if (this.keyframeTimer) return;
+        if (attempt === 1 && this.keyframeRequestStarted) return;
+        // VP8 and VP9 play without a config packet, so for them none is missing
+        // and each request would only restart a working encoder.
+        if (!this.videoCodec || !CONFIG_PACKET_CODECS.includes(this.videoCodec)) return;
         if (!this.diagnostics.canRecoverWithKeyframeRequest()) return;
         if (attempt > ScrcpyConnection.KEYFRAME_REQUEST_ATTEMPTS) {
             log.warn(
@@ -308,6 +332,7 @@ export class ScrcpyConnection extends Mw {
             );
             return;
         }
+        this.keyframeRequestStarted = true;
         const socket = this.controlSocket;
         if (!socket || socket.destroyed) {
             // control=false is a legitimate configuration, not a fault — say so
@@ -328,10 +353,10 @@ export class ScrcpyConnection extends Mw {
             log.warn(`${this.serial}: keyframe request failed: ${(err as Error).message}`);
             return;
         }
-        const timer = setTimeout(
-            () => this.requestKeyframeIfConfigMissing(attempt + 1),
-            ScrcpyConnection.KEYFRAME_RETRY_MS,
-        );
+        const timer = setTimeout(() => {
+            this.keyframeTimer = undefined;
+            this.requestKeyframeIfConfigMissing(attempt + 1);
+        }, ScrcpyConnection.KEYFRAME_RETRY_MS);
         timer.unref?.();
         this.keyframeTimer = timer;
     }
@@ -700,6 +725,30 @@ export class ScrcpyConnection extends Mw {
      */
     private static readonly KEYFRAME_RETRY_MS = 2000;
 
+    /**
+     * How long a stay-awake claim waits for the tracker to read which device
+     * answers at this address before it asks the device itself.
+     */
+    private static readonly STAY_AWAKE_SERIAL_WAIT_MS = 3000;
+
+    /**
+     * Claim the device staying awake for this session if it asked for that; see
+     * stayAwake.ts. A session that did not ask only retries a restore an
+     * earlier one could not finish, which leaves a device alone while another
+     * session holds it.
+     */
+    private applyStayAwake(wanted: boolean): void {
+        if (!wanted) {
+            stayAwake.recover(this.serial);
+            return;
+        }
+        const device = ControlCenter.hasInstance() ? ControlCenter.getInstance().getDevice(this.serial) : undefined;
+        this.stayAwakeHold = stayAwake.acquire(
+            this.serial,
+            device?.whenSighted(ScrcpyConnection.STAY_AWAKE_SERIAL_WAIT_MS),
+        );
+    }
+
     private startForwarding(): void {
         // Video: TCP → channel 0 → WS
         this.videoReader = new FrameReader(this.videoSocket!);
@@ -709,6 +758,17 @@ export class ScrcpyConnection extends Mw {
             // first paint, and per-frame logging would bury them.
             const line = this.diagnostics.noteFrame(frame.type, frame.data.length);
             if (line) log.info(line);
+            // Some encoders (the SM-A515F's Exynos ones, #1019) start with
+            // media frames and never send the config packet until asked. The
+            // first non-config frame says so at once: ask for a keyframe right
+            // away (the reset brings config with it). A healthy device, whose
+            // first packet IS config, never triggers this however slow it is
+            // to start, which is why it is not a timer: a reset restarts the
+            // encoder, and one that needs longer than the timer never gets
+            // there. A device that sends nothing is the 8 s check's.
+            if (frame.type !== 'config' && this.diagnostics.snapshot().config === 0) {
+                this.requestKeyframeIfConfigMissing(1);
+            }
             // Counted above as produced; gated here on what the browser can take.
             const decision = this.congestion.video(frame.type, this.ws.bufferedAmount);
             if (decision.event) this.logCongestion(decision.event);
@@ -881,6 +941,7 @@ export class ScrcpyConnection extends Mw {
             clearTimeout(this.keyframeTimer);
             this.keyframeTimer = undefined;
         }
+        this.stayAwakeHold?.release();
         log.info(`${this.serial}: ${this.diagnostics.summary()}`);
 
         this.releaseResources();

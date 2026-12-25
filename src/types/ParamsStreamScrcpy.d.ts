@@ -19,4 +19,6 @@ export interface ParamsStreamScrcpy extends ParamsStream {
      * its codec and encoder are used as far as the device still has them.
      */
     savedVideo?: SavedVideo | undefined;
+    /** Ask the server to keep the device awake during the stream, while it is plugged in to any charger. */
+    stayAwake?: boolean | undefined;
 }

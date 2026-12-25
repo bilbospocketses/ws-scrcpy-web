@@ -337,6 +337,7 @@ export class StreamClientScrcpy
                 audioEnabled: this.params.audioEnabled,
                 audioSource: this.params.audioSource,
                 encoderName: this.params.encoderName,
+                stayAwake: this.params.stayAwake,
             },
             vs
                 ? {

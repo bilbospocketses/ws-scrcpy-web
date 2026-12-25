@@ -29,6 +29,13 @@ export interface StartStreamOptions {
     /** Device display to capture (default 0, the main display). */
     displayId?: number | undefined;
 
+    /**
+     * Keep the device awake during the stream, while it is plugged in to any
+     * charger. Its own setting comes back when the stream ends. Off by default,
+     * like desktop scrcpy's `--stay-awake`.
+     */
+    stayAwake?: boolean | undefined;
+
     // Features
     audio?: boolean | undefined; // default true
     /**

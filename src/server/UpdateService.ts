@@ -6,6 +6,7 @@ import { defaultChannelForVersion, type UpdateChannel } from '../common/ConfigEv
 import { WS_SCRCPY_SERVICE_NAME } from '../common/ServiceEvents';
 import type { UpdateState } from '../common/UpdateEvents';
 import { AdbClient } from './AdbClient';
+import { AdbDaemonManager } from './AdbDaemonManager';
 import { getAppVersion } from './appVersion';
 import { Config } from './Config';
 import { CHANNEL_PINNED_KEY } from './db/constants';
@@ -25,6 +26,7 @@ import {
 } from './service/SystemdClient';
 import { stageSystemHelper } from './service/systemHelper';
 import { buildDetachedSpawn } from './service/systemTools';
+import { closeStreamsBeforeAdbStops } from './shutdownHelpers';
 import { GithubReleaseFeedResolver, type ReleaseFeedResolver, releaseFeedUrl } from './updateFeedResolver';
 import { reapOwnAdbOnWindows } from './util/reapOwnAdb';
 
@@ -219,6 +221,8 @@ export class UpdateService {
      * the stop; a throw before it has nothing to cancel.
      */
     private streamsStoppedForApply = false;
+    /** Lets adb start again; set by the hygiene, called when the apply fails after it. */
+    private allowAdb: (() => void) | undefined;
     /**
      * True while an applyUpdate is running. A second apply is refused: two at
      * once would race the swap and reset each other's streamsStoppedForApply.
@@ -921,6 +925,8 @@ export class UpdateService {
             // the streams as a stop, new streams must be accepted again. A throw
             // before it (a declined pkexec, a failed download, a bad checksum)
             // stopped nothing, so there is nothing to cancel. See liveStreams.ts.
+            this.allowAdb?.();
+            this.allowAdb = undefined;
             if (this.streamsStoppedForApply) liveStreams.cancelStop();
             const sameUpdate = this.generation === generation;
             // Kept in the status beside `ready`, so the reason can be shown even
@@ -1460,10 +1466,14 @@ export class UpdateService {
      * worst case we're back to v0.1.23-beta.12 behavior (apply still attempted,
      * Velopack's own retry loop catches what it can).
      *
-     *  0. Close the open streams with 1001 (`liveStreams`), before step 1
-     *     can end them as failures.
+     *  0. Close the open streams with 1001, before step 1 can end them as
+     *     failures, and wait up to 3 s for the stay-awake settings they held
+     *     to go back, which needs adb (`closeStreamsBeforeAdbStops`). Never
+     *     throws.
      *  1. `adb kill-server` via the bundled adb client. Clean shutdown of
      *     the daemon process; releases its CWD handle on the install dir.
+     *     From here nothing in the server starts adb (`keepStopped`), until an
+     *     apply that fails allows it again.
      *  2. Windows-only belt-and-braces reap of the app's OWN adb binary
      *     (`Config.adbPath`), matched by executable path, each match killed
      *     with its tree (`util/reapOwnAdb.ts`). Catches the daemon if it
@@ -1478,10 +1488,10 @@ export class UpdateService {
      */
     private async preApplyHygiene(): Promise<void> {
         const adbPath = Config.getInstance().adbPath;
-        // Before kill-server, which kills each open stream's scrcpy-server: an
-        // update is a deliberate stop, so its viewers get 1001, not "stream
-        // failed". See liveStreams.ts.
-        liveStreams.closeAllForShutdown();
+        await closeStreamsBeforeAdbStops(log);
+        // Until the process ends, or the apply fails (applyUpdate): a device
+        // poll would otherwise start adb again under the file swap.
+        this.allowAdb = AdbDaemonManager.keepStopped();
         try {
             const adb = new AdbClient(adbPath);
             await adb.killServer();

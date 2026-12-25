@@ -67,6 +67,16 @@ describe('applyStreamParams — passthrough of existing params', () => {
         expect(url.searchParams.get('videoEncoder')).toBe('c2.qti.hevc.encoder');
     });
 
+    it('serializes stayAwake only when enabled', () => {
+        const on = make();
+        applyStreamParams(on, { udid: 'x', stayAwake: true });
+        expect(on.searchParams.get('stayAwake')).toBe('true');
+
+        const off = make();
+        applyStreamParams(off, { udid: 'x', stayAwake: false });
+        expect(off.searchParams.has('stayAwake')).toBe(false);
+    });
+
     it('serializes video-settings when supplied', () => {
         const url = make();
         applyStreamParams(

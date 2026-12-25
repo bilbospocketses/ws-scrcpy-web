@@ -9,6 +9,7 @@ import { promisify } from 'util';
 import { SERVER_JAR_SHA256, SERVER_VERSION } from '../common/Constants';
 import type { DependencyInfo, LatestLookup, UpdateResult } from '../common/DependencyTypes';
 import { compareVersions, DependencyStatus } from '../common/DependencyTypes';
+import { AdbDaemonManager } from './AdbDaemonManager';
 import {
     type AuthenticodeChecker,
     defaultAuthenticodeChecker,
@@ -44,6 +45,7 @@ import {
     writeInstalledScrcpyServerVersion,
 } from './scrcpyServerVersion';
 import { resolveSystemTool } from './service/systemTools';
+import { closeStreamsBeforeAdbStops } from './shutdownHelpers';
 import { copyFileAtomic, copyFileAtomicSync, rmTreeSyncWithRetry, writeFileAtomicSync } from './util/atomicFile';
 import { fetchWithRetry, HttpStatusError, VERSION_CHECK_POLICY } from './util/fetchWithRetry';
 import { ensureRootOwnedTreeIfRoot } from './util/rootOwnedTree';
@@ -1300,15 +1302,42 @@ export class DependencyManager {
             await verifyPlatformToolsAuthenticode(platformToolsDir, this.checkAuthenticode);
         }
 
-        // Stop ADB server before replacing files
-        if (fs.existsSync(adbExe)) {
+        if (!fs.existsSync(adbExe)) {
+            // A first install: no adb runs yet, so no stream does either.
+            await this.replaceAdbFiles(platformToolsDir, destDir, adbExe, platform);
+            return;
+        }
+
+        // Stop ADB server before replacing files. That ends every open stream,
+        // so they are closed first, and none starts until adb is back. This
+        // server goes on running, so the stop is canceled afterwards, unless
+        // it was already under way for another reason.
+        const startsTheStop = !liveStreams.isStopping();
+        let allowAdb: (() => void) | undefined;
+        try {
+            await closeStreamsBeforeAdbStops(log);
+            // Until the files are replaced or that has failed, nothing in the
+            // server runs adb: the next device poll would start the old one
+            // again, and on Windows hold adb.exe under the swap.
+            allowAdb = AdbDaemonManager.keepStopped();
             try {
-                await execFileAsync(adbExe, ['kill-server'], { timeout: 5000 });
+                await AdbDaemonManager.stopServer(() => execFileAsync(adbExe, ['kill-server'], { timeout: 5000 }));
             } catch {
                 // ADB may not be running
             }
+            await this.replaceAdbFiles(platformToolsDir, destDir, adbExe, platform);
+        } finally {
+            allowAdb?.();
+            if (startsTheStop) liveStreams.cancelStop();
         }
+    }
 
+    private async replaceAdbFiles(
+        platformToolsDir: string,
+        destDir: string,
+        adbExe: string,
+        platform: 'win32' | 'linux',
+    ): Promise<void> {
         // 2. Destructive (Windows only): rename + copy with rollback.
         if (platform === 'win32') {
             const oldExe = path.join(destDir, 'adb.exe.old');

@@ -18,7 +18,8 @@ export interface MdnsDevice {
     port: number;
 }
 
-export type AdbExecErrorKind = 'timeout' | 'spawn' | 'exit' | 'unknown';
+/** `stopped`: not run, or ended early, because adb is kept stopped (`AdbDaemonManager.keepStopped`). */
+export type AdbExecErrorKind = 'timeout' | 'spawn' | 'exit' | 'stopped' | 'unknown';
 
 /**
  * Typed error thrown by AdbClient on any failure path. Carries the resolved
@@ -196,6 +197,8 @@ export class AdbClient {
         // block, the catch's err-classifier would unhelpfully rewrap an
         // already-classified error as ('unknown', args=<this method's args>).
         await this.daemon.ensureReady();
+        // Again, right before the process starts: a stop may have come meanwhile.
+        AdbDaemonManager.assertMayRun(this.adbPath, args);
         const execOpts: { maxBuffer: number; timeout?: number; killSignal?: NodeJS.Signals; cwd?: string } = {
             maxBuffer: 10 * 1024 * 1024,
             cwd: this.cwd,
@@ -205,10 +208,16 @@ export class AdbClient {
             execOpts.killSignal = 'SIGKILL';
         }
         try {
-            const { stdout } = await execFileAsync(this.adbPath, args, execOpts);
+            const running = execFileAsync(this.adbPath, args, execOpts);
+            AdbDaemonManager.trackChild(running.child);
+            const { stdout } = await running;
             return stdout;
         } catch (err) {
             const e = err as NodeJS.ErrnoException & { killed?: boolean; signal?: string; code?: string | number };
+            if (e?.killed && AdbDaemonManager.isKeptStopped()) {
+                // Ended by the stop (`stopServer`), not by its own time limit.
+                throw new AdbExecError('stopped', this.adbPath, args, err);
+            }
             if (e?.killed && (e.signal === 'SIGKILL' || e.signal === 'SIGTERM')) {
                 throw new AdbExecError('timeout', this.adbPath, args, err);
             }
@@ -303,13 +312,19 @@ export class AdbClient {
      * Device exists, which means `adbClient.devices()` already ran and
      * coordinated the daemon. If we ever add a code path that hits shellSpawn
      * pre-enumeration, this comment is the trip-wire to revisit the API.
+     *
+     * Throws `AdbExecError('stopped')` while adb is kept stopped.
      */
     shellSpawn(serial: string, command: string): ChildProcess {
         assertSerial(serial);
-        return spawn(this.adbPath, ['-s', serial, 'shell', command], {
+        const args = ['-s', serial, 'shell', command];
+        AdbDaemonManager.assertMayRun(this.adbPath, args);
+        const child = spawn(this.adbPath, args, {
             stdio: ['ignore', 'pipe', 'pipe'],
             cwd: this.cwd,
         });
+        AdbDaemonManager.trackChild(child);
+        return child;
     }
 
     /**

@@ -57,10 +57,11 @@ export class StreamRegistry {
     }
 
     /**
-     * Accept new sessions again after a stop that did not happen. The one case:
+     * Accept new sessions again after a stop this process outlived. Two cases:
      * an update apply that fails after its pre-apply step closed the streams
-     * leaves this process running (UpdateService.applyUpdate). Every other stop
-     * ends in process exit, and a restart is a new process.
+     * (UpdateService.applyUpdate), and an adb update, which stops adb and starts
+     * it again under a running server (DependencyManager.installAdb). Every
+     * other stop ends in process exit, and a restart is a new process.
      */
     cancelStop(): void {
         this.stopping = false;

@@ -33,6 +33,7 @@ export class Device extends TypedEmitter<DeviceEvents> {
     private static readonly INITIAL_UPDATE_TIMEOUT = 1500;
     private static readonly MAX_UPDATES_COUNT = 7;
     private connected = true;
+    private released = false;
     private pidDetectionVariant: PID_DETECTION = PID_DETECTION.UNKNOWN;
     private adbClient: AdbClient;
     private properties?: Record<string, string> | undefined;
@@ -114,13 +115,31 @@ export class Device extends TypedEmitter<DeviceEvents> {
     }
 
     /**
+     * The tracker is stopping. Ends what this device still has pending, above
+     * all the retries of a read, which go on for minutes on a phone with no
+     * network address and kept the process alive that long. Nothing is read or
+     * emitted afterwards.
+     */
+    public release(): void {
+        this.released = true;
+        this.connected = false;
+        this.stateGeneration++;
+        clearTimeout(this.updateTimeoutId);
+        this.updateTimeoutId = undefined;
+        clearTimeout(this.throttleTimeoutId);
+        this.throttleTimeoutId = undefined;
+        this.settleSightingWaiters(false);
+    }
+
+    /**
      * Resolves true once the tracker has read and recorded this transport's
      * properties (M11 fix 1), at once if it already has; false if the transport
      * is not a `device`, stops being one, or `timeoutMs` passes first. After
      * true, `serialReadOn(udid)` holds the device's serial, or nothing when it
-     * reported none that names one device (`isUniqueSerial`).
+     * reported none that names one device (`isUniqueSerial`). With no
+     * `timeoutMs` it waits for one of the others, and holds no timer.
      */
-    public whenSighted(timeoutMs: number): Promise<boolean> {
+    public whenSighted(timeoutMs?: number): Promise<boolean> {
         if (this.sighted) return Promise.resolve(true);
         if (!this.connected) return Promise.resolve(false);
         return new Promise((resolve) => {
@@ -129,7 +148,7 @@ export class Device extends TypedEmitter<DeviceEvents> {
                 this.sightingWaiters.delete(settle);
                 resolve(sighted);
             };
-            const timer = setTimeout(() => settle(false), timeoutMs);
+            const timer = timeoutMs === undefined ? undefined : setTimeout(() => settle(false), timeoutMs);
             this.sightingWaiters.add(settle);
         });
     }
@@ -475,6 +494,7 @@ export class Device extends TypedEmitter<DeviceEvents> {
     }
 
     private emitUpdate(setUpdateTime = true): void {
+        if (this.released) return;
         const THROTTLE = 300;
         const now = Date.now();
         const time = now - this.lastEmit;

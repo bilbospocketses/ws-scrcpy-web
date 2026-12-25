@@ -19,6 +19,7 @@ import { requireOperator } from '../auth/requireOperator';
 import { Config } from '../Config';
 import { detectInstallScope } from '../InstallScope';
 import { Logger } from '../Logger';
+import { liveStreams } from '../liveStreams';
 import { getServiceClient, type ServiceClientFactoryResult } from '../service';
 import { ServiceInstallError } from '../service/ServyClient';
 import {
@@ -35,6 +36,7 @@ import {
 import { stageSystemHelper } from '../service/systemHelper';
 import type { CommandRunner } from '../service/systemServiceCli';
 import { buildDetachedSpawn, type DetachedSpawnPlan, resolveSystemTool } from '../service/systemTools';
+import { closeStreamsBeforeAdbStops } from '../shutdownHelpers';
 import { copyFileAtomicSync, writeFileAtomicSync } from '../util/atomicFile';
 import { refuseInContainer } from './containerGuard';
 import { readJsonBody } from './utils';
@@ -618,8 +620,13 @@ export class ServiceApi {
             // success: the unit is enabled+started (or queued via Restart). Exit local
             // to free the port; the frontend's /api/service/status poll reconnects.
             this.scheduleExit(() => {
-                log.info('install-flow: local instance exiting (handoff to system service via pkexec)');
-                process.exit(0);
+                // The page has its answer by now. A phone kept awake by a stream
+                // gets its own setting back first: the service has another
+                // store, which does not know it.
+                void closeStreamsBeforeAdbStops(log).then(() => {
+                    log.info('install-flow: local instance exiting (handoff to system service via pkexec)');
+                    process.exit(0);
+                });
             }, 1_500);
             const disk = this.readDiskConfig();
             const body: ServiceActionSuccess = {
@@ -819,8 +826,8 @@ export class ServiceApi {
 
             // Revert installMode to local BEFORE the teardown so the relaunched
             // local instance reads local mode (mirrors the Windows revert-first ordering).
-            // The one exception is a teardown behind a prompt (system scope, not root):
-            // it reverts only once the prompt was authorised, below.
+            // The exception is the system scope, where nothing relaunches: it reverts only
+            // once the teardown has started, so one that did not leaves the config true.
             const newMode: InstallMode = scope === 'system' ? 'system' : 'user';
             const revertInstallMode = (): void => {
                 try {
@@ -871,6 +878,9 @@ export class ServiceApi {
                     // to local and tells the page the service is going away. A declined prompt
                     // leaves the unit installed and the config saying system-service, and
                     // answers 403 uac-declined, as the system-service install does.
+                    //
+                    // No stay-awake restore first: the teardown stops the service, another
+                    // process. This one goes on, with its own streams and its own store.
                     const r = await this.runElevated([resolveSystemTool('pkexec'), systemdRun, ...runArgs]);
                     if (r.code !== 0) {
                         if (pkexecDeclined(r.code, r.stderr)) {
@@ -917,8 +927,16 @@ export class ServiceApi {
                     WS_SCRCPY_SERVICE_NAME,
                 ];
             }
-            revertInstallMode();
-            this.spawnDetached(cmd, sdArgs);
+            if (scope === 'system') {
+                // This is the service itself, and the teardown deletes its store.
+                await this.startUninstallHelper('may fail', () => this.spawnDetached(cmd, sdArgs));
+                revertInstallMode();
+            } else {
+                // No stay-awake restore first: the local instance this relaunches uses
+                // the same store, and puts back what was left.
+                revertInstallMode();
+                this.spawnDetached(cmd, sdArgs);
+            }
             log.info(`uninstall(linux): spawned teardown helper via systemd-run (${scope} scope)`);
 
             const body: ServiceActionSuccess = { ok: true, status: 'shutting-down', installMode: newMode };
@@ -1261,14 +1279,16 @@ export class ServiceApi {
             // is delegated to Update.exe; this spawn stays unelevated, mirroring
             // the linux helper's pkexec self-elevation, and reuses the same
             // spawnDetached seam the linux teardown uses.
-            this.spawnDetached(helper, [
-                '--windows-app-uninstall',
-                keep ? '--keep' : '--wipe',
-                '--data-root',
-                dataRoot,
-                '--update-exe',
-                updateExe,
-            ]);
+            await this.startUninstallHelper('exit follows', () =>
+                this.spawnDetached(helper, [
+                    '--windows-app-uninstall',
+                    keep ? '--keep' : '--wipe',
+                    '--data-root',
+                    dataRoot,
+                    '--update-exe',
+                    updateExe,
+                ]),
+            );
             this.scheduleExit(() => {
                 log.info('app-uninstall(win32): local instance exiting → detached teardown');
                 process.exit(0);
@@ -1334,22 +1354,24 @@ export class ServiceApi {
 
         const systemdRun = resolveSystemTool('systemd-run');
         const unit = `--unit=wsscrcpy-uninstall-${Date.now()}`;
-        this.spawnDetached(
-            systemdRun,
-            buildUninstallHelperArgs({
-                isRoot,
-                unit,
-                // As root the helper runs as a SYSTEM unit, as init_t, which may
-                // not exec the var_lib_t data-root copy (FD1: the system-service
-                // uninstall died 203/EXEC); stage a bin_t copy under /opt first.
-                helper: isRoot ? stageSystemHelper(helper) : helper,
-                scope,
-                machineWide,
-                keep,
-                dataRoot,
-                relaunch,
-                serverPid: process.pid,
-            }),
+        await this.startUninstallHelper('exit follows', () =>
+            this.spawnDetached(
+                systemdRun,
+                buildUninstallHelperArgs({
+                    isRoot,
+                    unit,
+                    // As root the helper runs as a SYSTEM unit, as init_t, which may
+                    // not exec the var_lib_t data-root copy (FD1: the system-service
+                    // uninstall died 203/EXEC); stage a bin_t copy under /opt first.
+                    helper: isRoot ? stageSystemHelper(helper) : helper,
+                    scope,
+                    machineWide,
+                    keep,
+                    dataRoot,
+                    relaunch,
+                    serverPid: process.pid,
+                }),
+            ),
         );
         this.scheduleExit(() => {
             log.info('app-uninstall: local instance exiting → detached teardown');
@@ -1359,6 +1381,29 @@ export class ServiceApi {
         res.writeHead(200);
         res.end(JSON.stringify({ ok: true, status: 'uninstalling' }));
         return true;
+    }
+
+    /**
+     * Start the uninstall helper with `start`, after every phone kept awake by a
+     * stream has its own setting back: the helper may stop this server at once,
+     * and the store that knows the value goes with the app or the service. A
+     * phone that does not answer holds this up for 3 s at most.
+     *
+     * With 'exit follows' the caller ends this server itself, and no stream may
+     * start before that. With 'may fail' only the helper does. Should its
+     * teardown fail, this server lives on and must accept streams again.
+     */
+    private async startUninstallHelper(then: 'exit follows' | 'may fail', start: () => void): Promise<void> {
+        const startsTheStop = !liveStreams.isStopping();
+        await closeStreamsBeforeAdbStops(log);
+        let ending = false;
+        try {
+            start();
+            ending = then === 'exit follows';
+        } finally {
+            // A stop already under way for another reason is not ours to cancel.
+            if (!ending && startsTheStop) liveStreams.cancelStop();
+        }
     }
 
     /**

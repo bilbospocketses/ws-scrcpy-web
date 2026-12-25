@@ -60,6 +60,13 @@ describe('ConnectModal hands the dialog settings to startStream', () => {
         });
     });
 
+    it.each([true, false])('passes stay awake on as it was chosen (%s)', (stayAwake) => {
+        const videoSettings = new VideoSettings({ bitrate: 0, maxFps: 0, iFrameInterval: 2 });
+        new ConnectModal({ ...params, stayAwake }, {} as BasePlayer, true, videoSettings, 'Pixel');
+
+        expect(stream.options?.stayAwake).toBe(stayAwake);
+    });
+
     it('passes fit to screen on, and leaves blank fields to startStream defaults', () => {
         const videoSettings = new VideoSettings({ bitrate: 0, maxFps: 0, iFrameInterval: Number.NaN });
         new ConnectModal(params, {} as BasePlayer, true, videoSettings, 'Pixel');

@@ -6,15 +6,20 @@ import type { UpdateInfo, UpdateOptions, VelopackAsset } from 'velopack';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { waitFor } from '../../testSupport/waitFor';
 import { AdbClient } from '../AdbClient';
+import { AdbDaemonManager } from '../AdbDaemonManager';
+import { _resetPendingLabelsForTest, applyPendingLabels } from '../api/pendingLabels';
 import { getAppVersion } from '../appVersion';
 import { Config } from '../Config';
 import { EnvName } from '../EnvName';
+import { ControlCenter } from '../goog-device/services/ControlCenter';
 import { liveStreams } from '../liveStreams';
 import { PkexecDeclinedError } from '../service/SystemdClient';
 import { stageSystemHelper } from '../service/systemHelper';
+import { stayAwake, stayAwakeKey } from '../stayAwake';
 import { type UpdateManagerLike, UpdateService, type UpdateServiceOptions } from '../UpdateService';
 import { GithubReleaseFeedResolver, RELEASES_PER_PAGE, type ResolvedReleaseFeed } from '../updateFeedResolver';
 import { betas, type FakeGithubApi, fakeGithubApi, release } from './helpers/fakeGithubReleases';
+import { GET, isAboutSetting, ON } from './helpers/phoneSetting';
 
 // FD2: the system-service apply must spawn a bin_t copy under /opt, not the
 // var_lib_t data-root helper. The stager itself is unit-tested beside it; here
@@ -265,6 +270,8 @@ describe('UpdateService', () => {
         // next test.
         liveStreams.closeAllForShutdown();
         liveStreams.cancelStop();
+        // An apply that worked keeps adb stopped until the process exits.
+        AdbDaemonManager._resetForTest();
         vi.unstubAllGlobals();
         // Back to the real version (vi.fn's original implementation).
         vi.mocked(getAppVersion).mockReset();
@@ -2372,6 +2379,185 @@ describe('UpdateService', () => {
         liveStreams.cancelStop();
     });
 
+    /**
+     * An open stream that keeps its phone awake (#1020), closed as
+     * ScrcpyConnection is. `restore` stands for the write that puts the phone's
+     * own value back; it is pushed to `order` when it is done.
+     */
+    async function stayAwakeStream(order: string[], restore: () => Promise<void>) {
+        const serial = 'R58N336CRYD';
+        applyPendingLabels({} as never, serial, serial);
+        let on = false;
+        const shellSpy = vi.spyOn(AdbClient.prototype, 'shell').mockImplementation(async (_address, cmd) => {
+            if (!isAboutSetting(cmd)) return '';
+            if (cmd === GET) return '0';
+            if (cmd === ON) {
+                on = true;
+                return '';
+            }
+            await restore();
+            order.push('restore');
+            return '0\n';
+        });
+        const hold = stayAwake.acquire(serial);
+        await waitFor(() => expect(on).toBe(true));
+        const stream = {
+            closeForShutdown: () => {
+                hold.release();
+                liveStreams.remove(stream);
+            },
+        };
+        liveStreams.add(stream);
+        return {
+            saved: () => Config.getInstance().db.appSettings.get(stayAwakeKey(serial)),
+            async [Symbol.asyncDispose](): Promise<void> {
+                stream.closeForShutdown();
+                await stayAwake.drain(120_000);
+                shellSpy.mockRestore();
+                _resetPendingLabelsForTest();
+            },
+        };
+    }
+
+    async function readyToApply(
+        reapOwnAdbFn: (adbPath: string) => Promise<number>,
+        overrides: Partial<UpdateManagerLike> = {},
+    ): Promise<UpdateService> {
+        Config.getInstance().updateAppConfig({ autoUpdate: false });
+        const svc = new UpdateService({
+            platform: 'win32',
+            installRoot: '/fake',
+            existsSync: () => true,
+            updateManagerFactory: () =>
+                fakeMgr({ checkForUpdatesAsync: async () => fakeUpdateInfo('0.2.0'), ...overrides }),
+            setIntervalFn: () => 0 as unknown as NodeJS.Timeout,
+            clearIntervalFn: () => undefined,
+            reapOwnAdbFn,
+        });
+        svc.init();
+        await svc.checkForUpdates();
+        return svc;
+    }
+
+    it('applyUpdate: a phone kept awake by an open stream gets its setting back before adb kill-server', async () => {
+        const order: string[] = [];
+        // An adb round trip, so work that does not wait for it runs first.
+        await using phone = await stayAwakeStream(order, () => new Promise((resolve) => setImmediate(resolve)));
+        using probe = hygieneProbe(order);
+        const svc = await readyToApply(probe.reapOwnAdbFn);
+
+        await svc.applyUpdate();
+
+        expect(order).toEqual(['close stream', 'restore', 'kill-server', 'reap']);
+        expect(phone.saved()).toBeNull();
+    });
+
+    it('applyUpdate: a phone that does not answer holds the update up for a bounded time, and never fails it', async () => {
+        const order: string[] = [];
+        let answer!: () => void;
+        const answered = new Promise<void>((resolve) => (answer = resolve));
+        await using phone = await stayAwakeStream(order, () => answered);
+        using probe = hygieneProbe(order);
+        const svc = await readyToApply(probe.reapOwnAdbFn);
+        // Lets everything that needs no clock run to its end.
+        const flush = async () => {
+            for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+        };
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        try {
+            let applied = false;
+            const applying = svc.applyUpdate().then(() => (applied = true));
+            // The clock moves only here, so the wait ends by its own bound: 3 s
+            // after the streams are closed. A graceful shutdown shares it, and
+            // has to fit the rest of its work into a 10 s watchdog.
+            while (!order.includes('close stream')) await flush();
+            await vi.advanceTimersByTimeAsync(2999);
+            await flush();
+            expect(order).toEqual(['close stream']);
+            await vi.advanceTimersByTimeAsync(1);
+            await flush();
+            expect(order).toEqual(['close stream', 'kill-server', 'reap']);
+            while (!applied) {
+                await vi.advanceTimersByTimeAsync(100);
+                await new Promise((resolve) => setImmediate(resolve));
+            }
+            await applying;
+            expect(order).toEqual(['close stream', 'kill-server', 'reap']);
+            // Still saved, so a later poll or the next server puts it back.
+            expect(phone.saved()).toBe('0');
+        } finally {
+            vi.useRealTimers();
+            // Also when an assertion failed, or the cleanup would wait for it.
+            answer();
+        }
+    });
+
+    it('applyUpdate: after an apply that failed, a later device poll puts back what could not be before', async () => {
+        const serial = 'R58N336CRYD';
+        const connected = [{ serial, state: 'device' }];
+        const devicesSpy = vi.spyOn(AdbClient.prototype, 'devices').mockImplementation(async () => connected);
+        const propsSpy = vi
+            .spyOn(AdbClient.prototype, 'getProperties')
+            .mockImplementation(async () => ({ 'ro.serialno': serial }));
+        const center = ControlCenter.getInstance();
+        const order: string[] = [];
+        let reachable = false;
+        let tried = 0;
+        try {
+            await using phone = await stayAwakeStream(order, async () => {
+                tried++;
+                if (!reachable) throw new Error(`device '${serial}' not found`);
+            });
+            await center.init();
+            await center.getDevice(serial)!.whenSighted(120_000);
+            using probe = hygieneProbe(order);
+            const svc = await readyToApply(
+                async (adbPath) => {
+                    // The phone is back at once, and a poll runs while adb is
+                    // being stopped: it must not start a restore there.
+                    reachable = true;
+                    await center.refreshNow();
+                    return probe.reapOwnAdbFn(adbPath);
+                },
+                {
+                    waitExitThenApplyUpdate: () => {
+                        throw new Error('velopack apply failed');
+                    },
+                },
+            );
+            Config.getInstance().updateAppConfig({ installMode: 'user-service' });
+
+            await expect(svc.applyUpdate()).rejects.toThrow(/velopack apply failed/);
+            expect(order).toEqual(['close stream', 'kill-server', 'reap']);
+            expect(tried).toBe(1);
+            expect(phone.saved()).toBe('0');
+
+            await center.refreshNow();
+            await waitFor(() => expect(phone.saved()).toBeNull());
+            expect(order.at(-1)).toBe('restore');
+        } finally {
+            center.getDevice(serial)?.setState('disconnected');
+            center.release();
+            devicesSpy.mockRestore();
+            propsSpy.mockRestore();
+        }
+    });
+
+    it('applyUpdate: a failure while waiting for the phones does not fail the update', async () => {
+        const order: string[] = [];
+        using probe = hygieneProbe(order);
+        const svc = await readyToApply(probe.reapOwnAdbFn);
+        const drainSpy = vi.spyOn(stayAwake, 'drain').mockRejectedValue(new Error('boom'));
+        try {
+            await svc.applyUpdate();
+            expect(drainSpy).toHaveBeenCalledTimes(1);
+        } finally {
+            drainSpy.mockRestore();
+        }
+
+        expect(order).toEqual(['close stream', 'kill-server', 'reap']);
+    });
+
     it('applyUpdate: an apply that fails after its point of no return accepts new streams again', async () => {
         // The process keeps running after a failed apply (UpdatesApi answers
         // 500), so it must not go on refusing every stream as if it were stopping.
@@ -2388,6 +2574,7 @@ describe('UpdateService', () => {
         };
         liveStreams.add(stream);
         const killSpy = vi.spyOn(AdbClient.prototype, 'killServer').mockResolvedValue(undefined);
+        const adbKeptStopped: boolean[] = [];
         const svc = new UpdateService({
             platform: 'win32',
             installRoot: '/fake',
@@ -2396,6 +2583,7 @@ describe('UpdateService', () => {
                 fakeMgr({
                     checkForUpdatesAsync: async () => fakeUpdateInfo('0.2.0'),
                     waitExitThenApplyUpdate: () => {
+                        adbKeptStopped.push(AdbDaemonManager.isKeptStopped());
                         throw new Error('velopack apply failed');
                     },
                 }),
@@ -2413,6 +2601,9 @@ describe('UpdateService', () => {
 
         expect(closed).toBe(1);
         expect(liveStreams.isStopping()).toBe(false);
+        // Nothing could start adb up to the hand-off; now it may again.
+        expect(adbKeptStopped).toEqual([true]);
+        expect(AdbDaemonManager.isKeptStopped()).toBe(false);
         // The hand-off did not happen, so its markers are gone too.
         expect(fs.existsSync(Config.getInstance().applyUpdatePendingMarkerPath)).toBe(false);
         expect(fs.existsSync(Config.getInstance().suppressBrowserOpenMarkerPath)).toBe(false);

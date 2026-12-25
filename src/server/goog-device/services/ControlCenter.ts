@@ -3,6 +3,7 @@ import { AdbClient } from '../../AdbClient';
 import { Config } from '../../Config';
 import { Logger } from '../../Logger';
 import type { Service } from '../../services/Service';
+import { stayAwake } from '../../stayAwake';
 import { Device } from '../Device';
 import { dedupeByHardwareSerial, survivesDedupe } from '../dedupeDescriptors';
 
@@ -19,6 +20,10 @@ export class ControlCenter extends BaseControlCenter<GoogDeviceDescriptor> imple
     private static instance?: ControlCenter | undefined;
 
     private initialized = false;
+    /** The start under way, shared by everyone who calls `init` until it is done. */
+    private starting: Promise<void> | undefined;
+    /** Goes up on every release. A start or a poll from before it changes nothing afterwards. */
+    private epoch = 0;
     private adbClient = new AdbClient(Config.getInstance().adbPath);
     private knownDevices = new Map<string, string>(); // serial -> state
     private pollIntervalId?: Timeout | undefined;
@@ -44,8 +49,10 @@ export class ControlCenter extends BaseControlCenter<GoogDeviceDescriptor> imple
     }
 
     private pollDevices = async (): Promise<void> => {
+        const epoch = this.epoch;
         try {
             const devices = await this.adbClient.devices();
+            if (epoch !== this.epoch) return; // released meanwhile
             const currentSerials = new Set(devices.map((d) => d.serial));
 
             // Detect new or changed devices
@@ -67,6 +74,10 @@ export class ControlCenter extends BaseControlCenter<GoogDeviceDescriptor> imple
 
             // Poll screen state + device kind for all connected devices (concurrent)
             const connected = Array.from(this.deviceMap.values()).filter((d) => d.isConnected());
+            // A stay-awake restore that failed (#1020) is tried again here: the
+            // device can be back before a poll sees it gone, so waiting for a
+            // state change could wait forever. Queued, never awaited.
+            stayAwake.recoverAny(connected.map((d) => d.udid));
             const checks: Promise<void>[] = [];
             for (const d of connected) {
                 checks.push(d.checkScreenState());
@@ -110,12 +121,46 @@ export class ControlCenter extends BaseControlCenter<GoogDeviceDescriptor> imple
             device.on('update', this.onDeviceUpdate);
             this.deviceMap.set(udid, device);
         }
+        this.recoverStayAwake(device);
     }
 
+    /**
+     * A device that has come online may still hold the stay-awake setting of a
+     * session whose restore never ran: the server was killed, or the device
+     * dropped off mid-stream (#1020). Put its own value back as soon as its
+     * serial, which the value is saved under, has been read; `pollDevices` tries
+     * again if that fails. Not awaited: tracking the device never waits for it,
+     * and `recover` logs its own outcome.
+     */
+    private recoverStayAwake(device: Device): void {
+        void device.whenSighted().then((sighted) => {
+            if (sighted) stayAwake.recover(device.udid);
+        });
+    }
+
+    /**
+     * Start tracking, once. The service start and every device list a browser
+     * opens call this, and at a server's start they overlap: they share the one
+     * start under way. Each used to run its own and arm its own poll timer, of
+     * which a release cleared only the last. A start that failed can be tried
+     * again.
+     */
     public async init(): Promise<void> {
         if (this.initialized) {
             return;
         }
+        if (!this.starting) {
+            const starting = this.startTracking().finally(() => {
+                // A release may have let a newer start begin.
+                if (this.starting === starting) this.starting = undefined;
+            });
+            this.starting = starting;
+        }
+        await this.starting;
+    }
+
+    private async startTracking(): Promise<void> {
+        const epoch = this.epoch;
         // Daemon coordination is now automatic — `this.adbClient.devices()`
         // below internally awaits AdbDaemonManager.ensureReady() before any
         // adb invocation, so the cold-start race that used to break the
@@ -123,11 +168,13 @@ export class ControlCenter extends BaseControlCenter<GoogDeviceDescriptor> imple
         // Initial device enumeration
         try {
             const list = await this.adbClient.devices();
+            if (epoch !== this.epoch) return; // released meanwhile
             for (const device of list) {
                 this.knownDevices.set(device.serial, device.state);
                 this.handleConnected(device.serial, device.state);
             }
         } catch (e: any) {
+            if (epoch !== this.epoch) return;
             Logger.for('ControlCenter').error('Failed to list initial devices:', e.message);
         }
         // Start polling for changes
@@ -169,7 +216,15 @@ export class ControlCenter extends BaseControlCenter<GoogDeviceDescriptor> imple
             clearInterval(this.pollIntervalId);
             this.pollIntervalId = undefined;
         }
+        this.epoch++;
+        this.starting = undefined;
         this.knownDevices.clear();
+        for (const device of this.deviceMap.values()) {
+            device.off('update', this.onDeviceUpdate);
+            device.release();
+        }
+        this.deviceMap.clear();
+        this.descriptors.clear();
         this.initialized = false;
     }
 

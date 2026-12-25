@@ -549,6 +549,7 @@ export interface StartStreamOptions {
     iFrameInterval?: number;  // default 2
     codecOptions?: string;
     displayId?: number;       // default 0
+    stayAwake?: boolean;      // default false
 
     // Features
     audio?: boolean;      // default true
@@ -585,6 +586,24 @@ export interface StartStreamOptions {
 | `iFrameInterval` | Seconds between keyframes. Default `2`. |
 | `codecOptions` | Raw scrcpy `video_codec_options` (e.g. `profile:int=1`). An `i-frame-interval:int=…` entry here wins over `iFrameInterval`. |
 | `displayId` | Device display to capture. Default `0`, the main display. |
+| `stayAwake` | Keep the device awake during the stream, while it is plugged in to any charger. Default `false`. See below. |
+
+**How `stayAwake` works (#1020).** The app owns the device's global `stay_on_while_plugged_in` setting; it never passes `stay_awake` to scrcpy-server. scrcpy's own cleanup restores the setting when *its* session ends, which would undo it for a second viewer still watching, and that cleanup does not run at all below Android 9, where the app starts scrcpy-server with `cleanup=false`. `StayAwakeManager` (`src/server/stayAwake.ts`, one per server) counts the sessions that asked, per device:
+
+- The first one reads the device's value, saves it in `app_settings` (`stayAwakeOriginal:<serial>`), and only then sets `7` (AC, USB and wireless chargers). The last one to end puts the value back. A setting that was never set reads `null`, and goes back with `settings delete`. If the value cannot be read or saved, the setting is left alone for that session and the log says so. None of this holds up the picture.
+- **The value goes back only while the setting still reads the app's `7`**, because a second server, desktop scrcpy or the user can change the same setting. The look, the write and a second look are one command on the device, `[ "$(settings get global stay_on_while_plugged_in)" = 7 ] && settings put global stay_on_while_plugged_in <old value>; settings get global stay_on_while_plugged_in`, and the saved copy is cleared only when the last line of its answer is a value other than `7`. adb's own result is not enough: up to Android 6 it carries no exit code. An answer that was cut, or a device that still reads `7`, leaves the saved copy for the next try. A saved `7` is never written, only cleared.
+- A device's steps run one at a time, so a session ending while another starts cannot leave the setting half way. Each start reads the setting: a value already saved wins only while the device reads `7`; anything else was set since, and is saved instead. A `7` that is there already is not written again, because another server may be putting the real value back at that moment.
+- The key is the device's real serial, and nothing else, so one phone over USB and Wi-Fi is one device; the commands go to the address the session uses. The serial is the one the tracker read on the transport (`serialReadOn`); a session that starts before that read waits up to 3 s for it, then asks the device itself (`getprop ro.serialno`). **A device that reports no usable serial is left alone**: the stream runs, the setting is not touched, and the log says `stay awake not turned on for this session` with the reason. Usable means it names one device (`isUniqueSerial`), so an Android emulator, whose default serial every emulator of its version shares, is left alone too.
+- **After a killed server or a dropped device** the saved copy is still there. `ControlCenter` restores it when the device comes online, once its serial has been read, unless a live session holds the device; that covers devices already connected at startup. A session without the option tries the same at its start.
+- **A restore that fails is tried again on every device poll** (5 s) for as long as the device is connected (`StayAwakeManager.recoverAny`), because a device can drop and return between two polls, which then see no change. A phone connected over USB and Wi-Fi is tried at one address per poll, taking turns, so a dead transport does not block the other. A device with a step still running is passed over, so a slow adb piles nothing up. The log warns once per streak of failures. A device with nothing saved costs one settings lookup per poll and no adb command. Nothing is started while the streams are stopped, so no restore races adb being stopped or replaced; the first poll after a failed app update, or after an adb update, takes it up again.
+- A graceful shutdown, an app update and an adb update each wait up to 3 s for the restores before they stop adb (section 9.1). So do an app uninstall and a Linux system service that uninstalls itself, before their helper starts, and the hand-over to a new Linux system service, before the old instance exits: the saved copy would be gone with the app's or the service's data, or left in a store the service does not read.
+- **Known limits.**
+  - Two servers on one device: when the one that saved the device's own value puts it back, a viewer still open on the other loses stay awake.
+  - `systemctl stop` of a service ends adb together with the server, so a device added over Wi-Fi can be out of reach before its value is back. It keeps the setting until a server that has the saved copy reaches it again; its own value stays saved until then.
+  - A device that already reads `7` with nothing saved is taken at its word. One left there earlier by another program cannot be told from one whose owner wants it.
+  - Someone who sets exactly `7` themselves while a saved copy exists gets the saved value back: the app cannot tell their `7` from its own. The same goes for a second server's `7`. If the owner changes the setting while one server keeps the device awake and a second server starts to do so after that, the first one to end can put its older value back over the owner's.
+
+In the app the choice comes from **config stream** → **advanced** → **stay awake**, saved per device with the other stream settings. A `#!action=stream` link has no parameter for it but opens through the card's connect button, which applies the saved choice; `embed.html` has none either.
 
 **Features**
 
@@ -834,20 +853,49 @@ In production (MSI/AppImage), the Rust launcher (`ws-scrcpy-web-launcher.exe`) s
 **Graceful shutdown** (`gracefulShutdown()` in `index.ts`, its steps in `runGracefulShutdown()` in
 `src/server/shutdownHelpers.ts`: "stop server & exit", the tray's exit, SIGINT/SIGTERM; not the exit-75 restart) first
 closes every open stream with **1001 "server shutting down"** (`liveStreams.closeAllForShutdown()`,
-`src/server/liveStreams.ts`), then stops the adb daemon with `adb kill-server`, then on Windows reaps whatever is left of
+`src/server/liveStreams.ts`), then waits up to 3 s for the stay-awake settings those streams held to go back to the devices
+(`stayAwake.drain`, section 6.3; the value of a device that does not answer stays saved, and the server puts it back when it next reaches the device), then stops the
+adb daemon with `adb kill-server`, then on Windows reaps whatever is left of
 **the app's own adb only** (`reapStrayAdbOnWindows(config.adbPath)` in `src/server/shutdownHelpers.ts`, implemented in
 `src/server/util/reapOwnAdb.ts`), then releases the services and snapshots and closes the SQLite store.
 The streams go first because `kill-server` kills each session's scrcpy-server, and a session still open then took its
 failure path (§11.4) and the viewer saw `stream failed: scrcpy-server exited (...)` over a stop they asked for. Closing
 with 1001 (Going Away, a normal end to the browser) also releases the session, so the exit that `kill-server` causes
-finds it already released. The exit-75 restarts (`DependencyManager.requestRestart`, and `scheduleRestart` in
+finds it already released.
+
+**Once adb is stopped, it stays stopped.** While a shutdown, an app update or an adb update needs adb stopped, nothing in
+the server starts it: each holds `AdbDaemonManager.keepStopped()`, taken after the stay-awake restores and before
+`kill-server`. A shutdown never gives it back; an app update does when the apply fails, an adb update when the files are
+replaced or that has failed. Meanwhile every adb call is refused at once with `AdbExecError('stopped')`, the clients that run
+the binary themselves included (`shellSpawn`, a terminal, a file download), because an adb client that finds no server
+starts one. (`adb --version`, which the Dependencies panel reads, is not refused: it never contacts the server.) On Windows
+this also keeps `adb.exe` free during the file swap. A client that was just starting at that moment could still start a
+server, so `AdbDaemonManager.stopServer()` waits up to 1 s for the clients already running to end, terminals included, kills
+those that have not, waits for their exit, and then runs `kill-server` a second time. A client that does not end within a
+second of the kill is logged as an error with its pid, and the stop goes on. A shutdown does all this also when the server
+believes adb is down already, as long as one of its own adb clients is running: a terminal opened right after an adb update
+has started adb by itself, and the stop of an adb update may still be waiting for its clients. Closing the window of a
+terminal that has ended does not kill it again. Before `keepStopped()`, the next 5 s device poll could start adb again after a stop.
+
+**What ends with the process.** `ControlCenter.release()` clears its poll timer and releases its devices, whose retries of a
+failed read run for minutes. There is one start and one timer however many callers `init()` has: the service start and the
+first browser's device list used to run a start each, `release()` cleared one of the two timers, and the other kept the process
+alive until the 10 s exit watchdog. A signal stop now takes about 2 s, the pause `index.ts` makes on purpose. Work that
+is still running can make it longer, up to the watchdog: a dependency download or install, and a network scan.
+
+Every path that stops adb takes the first two steps, closing the streams and waiting for the restores, through one function,
+`closeStreamsBeforeAdbStops()`: this shutdown, an update's pre-apply hygiene, and an adb update from the Dependencies
+panel (`DependencyManager.installAdb`). Three paths in `ServiceApi` that end this instance use it as well: an app uninstall and
+a Linux system service that uninstalls itself, before their helper starts (`startUninstallHelper`), and the hand-over to a new Linux system service, after the page has its answer and before
+the exit. It never throws, so it cannot fail an update. The exit-75 restarts (`DependencyManager.requestRestart`, and `scheduleRestart` in
 `src/server/api/restartRequest.ts`, which both a port change (`scheduleRestartForPortChange`) and Settings → Server's
-**restart server** (`POST /api/server/restart`, `ServerRestartApi`, 0.5.9) go through) and an update's pre-apply hygiene (`UpdateService.preApplyHygiene`) close the open streams the same way before they
-exit or run `kill-server`. From that close on, the registry reports the server as stopping (`liveStreams.isStopping()`),
+**restart server** (`POST /api/server/restart`, `ServerRestartApi`, 0.5.9) go through) close the open streams the same way
+before they exit, but leave adb running and do not wait for the stay-awake restores: the restarted server puts back what
+was left. From that close on, the registry reports the server as stopping (`liveStreams.isStopping()`),
 and a stream opened in the window before the WebSocket server is released is closed at once with the same 1001,
-without starting scrcpy-server (`ScrcpyConnection.processRequest`). The one stop that can turn out not to happen is an
-update apply that throws after its hygiene step: the server keeps running, so `applyUpdate` calls
-`liveStreams.cancelStop()` and new streams are accepted again. A session released while its start is still in flight
+without starting scrcpy-server (`ScrcpyConnection.processRequest`). Three stops leave the server running, and all call
+`liveStreams.cancelStop()` so that new streams are accepted again: an update apply that throws after its hygiene step
+(`applyUpdate`), an adb update, once adb's files are replaced or that has failed, and an uninstall whose helper cannot be started. A system service that uninstalls itself calls it as soon as the helper has started: only the helper's `systemctl stop` ends it, and should that teardown fail, it must not refuse streams for good. A session released while its start is still in flight
 (by this close, or by the browser leaving) stops at its next step: `start()` checks after each await
 (`abandonIfReleased`), tears down what it created since the release (the listener, the adb reverse or forward, sockets
 in hand), launches nothing more, and logs `Start abandoned` at info rather than `Failed to start session` at error.
@@ -1136,7 +1184,7 @@ The dependency updater manages runtime dependencies (Node.js + node-pty, ADB, sc
 | `src/app/client/FirstRunBanner.ts` | Home-page banner shown when any managed dep is in `Error` state or `Unknown` with null `installedVersion` — **excluding `deferInstall` deps**, which are absent by design until first use rather than pending (the server reports them `not-installed` since 0.5.1, which the banner never matches; the `deferInstall` exclusion still covers a failed install, which reads `Error`). Offers a Retry button for offline-at-first-boot recovery. |
 | `start.cmd` / `start.sh` | Launcher scripts. Handle restart after Node.js updates (via `.restart` marker at `$DEPS_PATH/.restart` and/or exit code 75). Probe `dependencies/node/` first, fall back to `seed/node/` (Velopack-bundled location) before hard-failing. |
 
-**Every download is checked against its publisher's checksums before anything is installed** (since 2026-10-06; before that only mkcert was). `DependencyManager.update()` downloads into its private temp directory, then `verifyDownload` checks the file, and only then does `install()` run. adb's install starts by running `adb kill-server` on the installed binary, so a bad archive is refused before it can stop a working daemon. The checksum source is the publisher's own, fetched from the same host as the download with the short version-check retry policy:
+**Every download is checked against its publisher's checksums before anything is installed** (since 2026-10-06; before that only mkcert was). `DependencyManager.update()` downloads into its private temp directory, then `verifyDownload` checks the file, and only then does `install()` run. adb's install starts by closing the open streams as a deliberate stop (section 9.1) and running `adb kill-server` on the installed binary, so a bad archive is refused before it can stop a working daemon or a stream. The checksum source is the publisher's own, fetched from the same host as the download with the short version-check retry policy:
 
 | Dependency | Downloaded from | Checked against |
 |------------|-----------------|-----------------|
@@ -2271,13 +2319,13 @@ The in-app updater uses [Velopack](https://velopack.io/) to apply full-applicati
 - **Check:** Finds the release to read first (`src/server/updateFeedResolver.ts`). It pages this repo's GitHub releases (`api.github.com/repos/<githubOwner>/ws-scrcpy-web/releases?per_page=100`) and skips drafts and prereleases, so flagging a release as a prerelease is a rollback lever. From what is left it takes the highest version carrying the selected channel's Velopack feed, `releases.<channel>.json` (`releases.stable.json` or `releases.beta.json`). `channel` is resolved at load by `Config.ts` `resolveChannel`, in this order. (1) A valid `app_settings` `channel` row: if it is pinned (`channelPinned` is `true`) or says `beta`, that row; if it is an unpinned `stable`, the build's default (`defaultChannelForVersion`: beta on a `-beta` version), **without consulting `config.json`**. An unpinned `stable` cannot be told from one left behind by an earlier install whose data folder was kept (v0.1.30-beta.205 came up on stable that way, 2026-10-08). (2) No row, or an invalid one: `config.json`'s `channel` if it says `beta`; if it says `stable`, the build's default. The MSI install hook keeps an existing `config.json`, so a kept one is as stale as a kept row, and on a stable build `stable` is the default anyway. (3) Otherwise the build's default. Every channel write goes through `updateAppConfig` -- the Updates tab's Save, `PATCH /api/config`, `PATCH /api/updates/config` and `keepChannelAcrossApply` -- which stores the `channel` row and `channelPinned` in one SQLite savepoint, so neither lands without the other. `channelPinned` is not an `AppConfig` field and no API accepts it as a key; nothing is rewritten at boot. Velopack is then handed that release's download folder as an explicit `HttpSource`. The repo URL is never given to Velopack directly: it would become a `GithubSource`, which reads only the 10 newest releases, so a stable install went blind to its own release once ten betas followed it (#835). Each page is cached with its ETag, and a 403/429 is answered from the last good result. `HttpSource` adds `localVersion`, `id` and `stagingId` to each feed request; `PRIVACY.md` documents them.
 - **Download:** Downloads the update delta/full package with progress reporting to the browser via WebSocket events.
 - **Apply (Windows):** Calls `UpdateManager.waitExitThenApplyUpdate()`, which signals the launcher to exit, apply the update, and relaunch. **On Linux this Velopack path is inert** — its `UpdateNix apply` aborts before touching any file — so `applyUpdate()` branches to a download-and-swap flow instead (section 22.5).
-- **Pre-apply hygiene (`preApplyHygiene`, every platform, at the apply's point of no return):** closes every open stream with 1001 (section 9.1), then `adb kill-server` on `config.adbPath`; on Windows, the same own-adb reap graceful shutdown uses (section 9.1, `src/server/util/reapOwnAdb.ts`: only processes whose executable path is `config.adbPath`, each `taskkill /F /PID <pid> /T`), logged as `preApply: reaped N own adb process(es)`; then a 250 ms settle. It exists because the app's adb daemon once held a cwd handle on `<installRoot>\current\` and Velopack's swap gave up with "one or more running processes prevented it". Only the app's own daemon can hold that handle, so only it is stopped: through beta.181 this step was `taskkill /F /IM adb.exe /T`, and every update also killed Android Studio's adb and any other install's.
+- **Pre-apply hygiene (`preApplyHygiene`, every platform, at the apply's point of no return):** closes every open stream with 1001 and waits up to 3 s for the stay-awake settings they held to go back (`closeStreamsBeforeAdbStops`, section 9.1), then `adb kill-server` on `config.adbPath`; on Windows, the same own-adb reap graceful shutdown uses (section 9.1, `src/server/util/reapOwnAdb.ts`: only processes whose executable path is `config.adbPath`, each `taskkill /F /PID <pid> /T`), logged as `preApply: reaped N own adb process(es)`; then a 250 ms settle. It exists because the app's adb daemon once held a cwd handle on `<installRoot>\current\` and Velopack's swap gave up with "one or more running processes prevented it". Only the app's own daemon can hold that handle, so only it is stopped: through beta.181 this step was `taskkill /F /IM adb.exe /T`, and every update also killed Android Studio's adb and any other install's.
 - **When the hygiene and the hand-off markers run (2026-10-06).** `enterPointOfNoReturn` runs the hygiene, then writes the two hand-off markers (`control/apply-update-pending`, `control/suppress-browser-open`), immediately before each path hands the swap over:
   - Windows service mode: just before `waitExitThenApplyUpdate`.
   - Windows local mode: after `apply-update-verify.json` is written, just before the operation-server is spawned. A manifest that cannot be written fails the apply before this point: `applyUpdate` throws, the API answers 500 and the server keeps running with its streams and adb untouched. (Until the U1 merge that failure was answered like a hand-off, so the server exited without an update.)
   - Linux, every mode: after the AppImage download and its `SHA256SUMS` check and, on a machine-wide install, after the `pkexec` swap, just before the `--linux-apply` helper is spawned (section 22.5).
 
-  Until then it ran first thing in `applyUpdate`. So a canceled password prompt, a failed download or a bad checksum left the server running with adb stopped and every stream closed, and with markers telling the next start an update was under way. One failure can still follow the hygiene and leave the server up: `waitExitThenApplyUpdate` throwing in Windows service mode. Its hand-off markers are removed, as on the other failed paths, and a second apply started while one is running is refused (`apply already in progress`). adb then comes back by itself, because `kill-server` leaves `AdbDaemonManager` in `killed` and the next adb call (the device poll included) restarts the daemon. New streams are accepted, but the streams that were closed stay closed.
+  Until then it ran first thing in `applyUpdate`. So a canceled password prompt, a failed download or a bad checksum left the server running with adb stopped and every stream closed, and with markers telling the next start an update was under way. One failure can still follow the hygiene and leave the server up: `waitExitThenApplyUpdate` throwing in Windows service mode. Its hand-off markers are removed, as on the other failed paths, and a second apply started while one is running is refused (`apply already in progress`). adb then comes back by itself: the failed apply lets it start again (section 9.1), and the next adb call, at the latest the next device poll, starts the daemon. New streams are accepted, but the streams that were closed stay closed.
 - **A settings change reaches the running service (beta.179).** `channel`, `githubOwner` and
   `updateCheckIntervalMinutes` live in `config.json`, but the timer and the feed belong to the running
   `UpdateService`, so every route that writes them also calls `applyUpdaterConfigChange(svc, before, after)`
@@ -2592,11 +2640,13 @@ started.** The decode watchdog in the browser (`WebCodecsPlayer`,
 `DECODE_WATCHDOG_MS` = 5 s) is armed at **session start**, not only after
 `configure()` (finding 8.14), and its `decoder.state !== 'configured'` branch
 exists for exactly the no-config case: "video is arriving but the decoder was
-never configured". `ScrcpyConnection` asks as well, on the server side, when no
-config packet has arrived after `STALL_AFTER_MS` = 8 s. With a player on screen
-the browser fires first, and on a redroid Codec2 device it is the one that
-recovered every stalled session (25.9). The server request is the fallback for
-a session no browser is decoding.
+never configured". `ScrcpyConnection` asks as well, on the server side, for
+the codecs the player configures from a config packet (H.264, H.265 and AV1): at
+once when the first media frame arrives with no config packet before it (#1019), and otherwise when no config packet has arrived after
+`STALL_AFTER_MS` = 8 s. So for a stream that starts with frames and no config
+the server now asks first; the browser's watchdog is the second line. Before
+#1019 the server had only the 8 s check, and on a redroid Codec2 device it was
+the browser that recovered every stalled session (25.9).
 
 This section used to say the browser watchdog "cannot handle a decoder that
 never started" because an unconfigured decoder never trips a watchdog keyed on
@@ -2761,16 +2811,35 @@ payload genuinely contains none. That rules out mis-flagging in `FrameReader`,
 which was the leading suspicion for months.
 
 Recovered by a `TYPE_RESET_VIDEO` request, which either side can send (25.2).
-**On the Codec2 fixture the browser always sent it.** Its 5 s decode watchdog fires
-before the server's 8 s stall check, `video-stalled` makes `StreamClientScrcpy` send
-the reset, scrcpy-server logs `Video capture reset`, and config arrives about 30 ms
-later. No stalled session logged the server's `no config packet yet — requested a
-keyframe` line. The server-side request is bounded to 3 attempts and gated
-strictly on *no config seen*, because a session that has config and is merely
-starved has a working decoder that a reset would throw away. It is the recovery
-for a session with no browser decoding it. Measured after #721 on the OMX
-fixture: 8 of 8 healthy on x86_64, 3 of 3 on arm64, with config arriving 1.5-3.0 s
-after the request on hardware-accelerated guests.
+**The server asks on the first media frame that has no config packet before it**
+(#1019: an SM-A515F, whose Exynos encoders start this way, showed its first
+picture only after five to seven seconds). It logs `no config packet yet —
+requested a keyframe`, scrcpy-server logs `Video capture reset`, and config
+arrives with the keyframe. The request is bounded to 3 attempts, 2 s apart, and
+gated twice:
+
+- *No config seen.* A session that has config and is merely starved has a
+  working decoder that a reset would throw away.
+- *H.264, H.265 or AV1*, by the codec in the stream's own metadata, not the one
+  requested: the codecs the player configures from a config packet (3.3). VP8 and
+  VP9 are configured without one, so a missing one is no fault and a reset only
+  restarts a working encoder. The server's list, `CONFIG_PACKET_CODECS`, is the
+  counterpart of the player's `CONFIGLESS_CODECS`; a unit test fails if the two
+  disagree.
+
+**The trigger is the frame, not a timer, on purpose.** A reset restarts the
+encoder. In a simulation, a timer that asked after 1 s of silence kept
+restarting an encoder that needed 2.5 s for its first packet, and its picture
+came after 7.5 s. A device that sends nothing at all is asked once the 8 s stall
+check runs.
+
+**Before #1019 the browser always sent it on the Codec2 fixture.** Its 5 s decode
+watchdog fired before the server's 8 s stall check, then the server's only
+trigger; `video-stalled` made `StreamClientScrcpy` send the reset, and config
+arrived about 30 ms after scrcpy-server's `Video capture reset`. The watchdog is
+still there as the second line. Measured after #721 on the OMX fixture: 8 of 8
+healthy on x86_64, 3 of 3 on arm64, with config arriving 1.5-3.0 s after the
+request on hardware-accelerated guests.
 
 ### 25.10 An audio codec the device cannot encode
 
