@@ -23,8 +23,9 @@ import { liveStreams } from './liveStreams';
  * (ControlCenter calls it).
  *
  * WE ARE NOT ALONE. A second server, desktop scrcpy or the user can change the
- * same setting. So it is put back only while it still reads our 7, and a saved 7
- * is never written, only forgotten. Whoever saved the device's real value puts
+ * same setting. So every stream that asks looks at it when it starts, it is put
+ * back only while it still reads our 7, and a saved 7 is never written, only
+ * forgotten. Whoever saved the device's real value puts
  * it back, in whatever order the programs end.
  *
  * Everything is keyed by the device's real serial, and only by it, because one
@@ -61,8 +62,6 @@ export interface StayAwakeHold {
 interface DeviceState {
     readonly key: string;
     readonly holders: Set<StayAwakeHold>;
-    /** The setting has been turned on for the current holders. */
-    on: boolean;
     /** The end of this device's queue: its steps run strictly one at a time. */
     tail: Promise<void>;
     /** Steps queued or running. */
@@ -247,7 +246,6 @@ export class StayAwakeManager {
         const device: DeviceState = {
             key: serial,
             holders: new Set(),
-            on: false,
             tail: Promise.resolve(),
             pending: 0,
             failedAt: undefined,
@@ -279,7 +277,7 @@ export class StayAwakeManager {
     }
 
     private async turnOn(device: DeviceState, hold: StayAwakeHold, udid: string): Promise<void> {
-        if (device.on || !device.holders.has(hold)) return;
+        if (!device.holders.has(hold)) return;
         let original: string;
         let alreadyOn: boolean;
         try {
@@ -289,9 +287,10 @@ export class StayAwakeManager {
             // Everyone left while it was being read, so nothing is to be changed.
             if (device.holders.size === 0) return;
             alreadyOn = now === ON_ANY_CHARGER;
-            // A value already saved is from a session whose restore never
-            // happened. It wins only while the device answers with our 7;
-            // anything else has been set since, and is the one to put back.
+            // A value already saved is from a stream still open here, or from a
+            // session whose restore never happened. It wins only while the
+            // device answers with our 7; anything else has been set since, and
+            // is the one to put back.
             const saved = this.savedOriginal(settings, device.key);
             original = alreadyOn && saved !== undefined ? saved : now;
             if (original !== saved) settings.set(stayAwakeKey(device.key), original);
@@ -309,9 +308,9 @@ export class StayAwakeManager {
         // server's, which puts the device's own value back between our read and
         // our write, and a 7 written after that would stay for good.
         if (!alreadyOn) await this.deps.adb().shell(udid, `settings put global ${SETTING} ${ON_ANY_CHARGER}`);
-        device.on = true;
         device.failedAt = undefined;
-        this.log.info(`${device.key}: stay awake turned on (${SETTING} was ${original})`);
+        const what = alreadyOn ? 'is on already' : 'turned on';
+        this.log.info(`${device.key}: stay awake ${what} (${SETTING} was ${original})`);
     }
 
     private async readOriginal(udid: string): Promise<string> {
@@ -322,7 +321,6 @@ export class StayAwakeManager {
 
     private async restoreIfUnheld(device: DeviceState, udid: string): Promise<void> {
         if (device.holders.size > 0) return;
-        device.on = false;
         const settings = this.deps.settings();
         const original = settings && this.savedOriginal(settings, device.key);
         if (!settings || original === undefined) return;
