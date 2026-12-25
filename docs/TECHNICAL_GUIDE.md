@@ -411,7 +411,9 @@ A limit on the queue's length would not do. On a connection that stalls every fe
 
 ### 4.4 Autoplay Policy
 
-Browsers block audio playback until a user gesture. `StreamClientScrcpy` registers one-shot `click` and `keydown` listeners on `document` to call `AudioPlayer.resume()` (which resumes a suspended `AudioContext`). What happens to the sound until then is in 4.3.
+Browsers block audio playback until a user gesture, and may pause it again later: a tab in the background, or a phone call (Safari's state `interrupted`). `AudioPlayer` therefore listens on `document` for `click`, `keydown` and `touchend` from `start()` to `stop()` and calls `resume()`, which does nothing while the `AudioContext` runs. Every end of a stream calls `stop()`, and Refresh builds a new player, so each stream resumes only its own sound and leaves no listener behind. The listeners capture, because the interaction handler cancels touches on the picture and stops them at the body.
+
+`resume()` does not touch the volume. There is no mute control today: `setVolume()` sets the gain, not the context, so sound at volume 0 stays silent whatever is clicked, and with **enable audio** cleared there is no `AudioPlayer` at all. What happens to the sound until then is in 4.3.
 
 ---
 

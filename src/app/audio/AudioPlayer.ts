@@ -13,6 +13,9 @@ const SAMPLE_RATE = 48000;
 /** How much sound is kept while the browser has the AudioContext suspended: the newest 0.2 s. */
 const KEPT_WHILE_SUSPENDED = 0.2 * SAMPLE_RATE;
 
+/** What a browser takes as the user's consent to sound. A touch may never become a click; see listenForGestures(). */
+const GESTURES = ['click', 'keydown', 'touchend'];
+
 /** Decoded sound on its way to the worklet. */
 interface PcmBlock {
     channels: Float32Array[];
@@ -53,7 +56,18 @@ export class AudioPlayer {
         context.onstatechange = () => {
             if (this.audioContext === context) this.followContextState();
         };
+        this.listenForGestures();
+        try {
+            await this.build(context);
+        } catch (err) {
+            // There is nothing a click could bring back.
+            this.stopListening();
+            throw err;
+        }
+    }
 
+    /** Everything between the packets and the loudspeaker. */
+    private async build(context: AudioContext): Promise<void> {
         // Load worklet via Blob URL
         const blob = new Blob([PCM_WORKLET_SOURCE], { type: 'application/javascript' });
         const url = URL.createObjectURL(blob);
@@ -302,10 +316,38 @@ export class AudioPlayer {
         this.playBlock({ channels, numFrames: framesPerChannel });
     }
 
+    /**
+     * Ask the browser to play, in every state in which it could: `suspended`, and
+     * Safari's `interrupted`. The volume is not touched.
+     */
     async resume(): Promise<void> {
-        if (this.audioContext?.state === 'suspended') {
-            await this.audioContext.resume();
+        const context = this.audioContext;
+        if (!context || context.state === 'running' || context.state === 'closed') return;
+        try {
+            await context.resume();
+        } catch {
+            // Refused for now, or closed meanwhile. The next click asks again.
         }
+    }
+
+    private readonly onGesture = (): void => {
+        void this.resume();
+    };
+
+    /**
+     * A browser plays nothing before the first click or key in the page, and may
+     * pause the sound again later, so these stay until stop(), which every end of
+     * a stream calls. Captured, on the document: FeaturedInteractionHandler cancels
+     * touches on the picture, so that no click follows, and stops them at the body.
+     */
+    private listenForGestures(): void {
+        for (const type of GESTURES) {
+            document.addEventListener(type, this.onGesture, { capture: true, passive: true });
+        }
+    }
+
+    private stopListening(): void {
+        for (const type of GESTURES) document.removeEventListener(type, this.onGesture, { capture: true });
     }
 
     setVolume(volume: number): void {
@@ -329,6 +371,7 @@ export class AudioPlayer {
      * promise in case the browser closed the context out from under us.
      */
     stop(): void {
+        this.stopListening();
         if (this.decoder && this.decoder.state !== 'closed') {
             this.decoder.close();
         }
