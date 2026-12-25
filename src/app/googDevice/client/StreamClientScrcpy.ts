@@ -441,7 +441,7 @@ export class StreamClientScrcpy
      */
     private hasEnded = false;
     /** What the toolbar's controls ask for, for when a connection takes input again. */
-    private keyboardWanted = true;
+    public keyboardWanted = true;
     private dpadMode = true;
     /** UHID was switched on and not off again, though the end of a connection ends its devices. */
     private uhidOn = false;
@@ -572,7 +572,7 @@ export class StreamClientScrcpy
         // Only now that a stop can take it down again
         this.setTouchListeners(player);
 
-        const googToolBox = GoogToolBox.createToolBox(udid, player, this, deviceKind, this.keyboardWanted);
+        const googToolBox = GoogToolBox.createToolBox(udid, player, this, deviceKind);
         this.controlButtons = googToolBox.getHolderElement();
         deviceView.appendChild(this.controlButtons);
         const video = document.createElement('div');

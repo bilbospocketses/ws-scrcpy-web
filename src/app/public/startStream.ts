@@ -109,13 +109,13 @@ export function startStream(container: HTMLElement, deviceId: string, options: S
         secure: options.secure ?? false,
         pathname: options.pathname ?? '',
         fitToScreen,
+        ...(options.keyboard !== undefined ? { keyboard: options.keyboard } : {}),
         ...(videoCodec !== undefined ? { videoCodec } : {}),
         ...(options.encoder !== undefined ? { encoderName: options.encoder } : {}),
         ...(savedVideo !== undefined ? { savedVideo } : {}),
         ...(typeof options.audio === 'boolean' ? { audioEnabled: options.audio } : {}),
         ...(options.audioSource !== undefined ? { audioSource: options.audioSource } : {}),
         ...(options.audioCodec !== undefined ? { audioCodec: options.audioCodec } : {}),
-        ...(options.keyboard !== undefined ? { keyboard: options.keyboard } : {}),
     };
 
     // Only build a VideoSettings when the caller actually provided one of the
