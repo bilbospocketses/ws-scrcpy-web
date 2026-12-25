@@ -498,6 +498,7 @@ describe('the reset button', () => {
                 encoderName: VP8,
             },
             fit: true,
+            stayAwake: true,
         },
         audio: { enabled: false, source: 'mic', codec: 'aac' },
     });

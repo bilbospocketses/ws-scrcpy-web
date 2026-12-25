@@ -155,6 +155,7 @@ export class AdbUtils {
             const running = execFileAsync(adbPath, args, {
                 maxBuffer: 50 * 1024 * 1024,
                 encoding: 'buffer',
+                windowsHide: true,
             });
             AdbDaemonManager.trackChild(running.child);
             const { stdout } = await running;

@@ -423,6 +423,7 @@ export class AdbDaemonManager {
                 cwd: this.cwd,
                 timeout: KILL_SERVER_TIMEOUT_MS,
                 killSignal: 'SIGKILL',
+                windowsHide: true,
             });
         } catch (err) {
             const e = err as NodeJS.ErrnoException & { killed?: boolean; signal?: string; code?: string | number };

@@ -8,6 +8,7 @@ import type { ToolBoxElement } from '../../toolbox/ToolBoxElement';
 import SvgImage from '../../ui/SvgImage';
 import KeyEvent from '../android/KeyEvent';
 import type { StreamClientScrcpy } from '../client/StreamClientScrcpy';
+import { captureFullResolutionScreenshot } from './fullResScreenshot';
 
 const BUTTONS = [
     {
@@ -89,9 +90,39 @@ export class GoogToolBox extends ToolBox {
             return button;
         });
         if (player.supportsScreenshot) {
-            const screenshot = new ToolBoxButton('Take screenshot', SvgImage.Icon.CAMERA);
+            const SCREENSHOT_TITLE = 'Take screenshot (right-click: full resolution)';
+            const screenshot = new ToolBoxButton(SCREENSHOT_TITLE, SvgImage.Icon.CAMERA);
             screenshot.addEventListener('click', () => {
                 player.createScreenshot(client.getDeviceName());
+            });
+            const button = screenshot.getElement();
+            let failureTimer: ReturnType<typeof setTimeout> | undefined;
+            button.addEventListener('contextmenu', (event) => {
+                event.preventDefault();
+                if (button.disabled) return;
+                clearTimeout(failureTimer);
+                button.disabled = true;
+                button.title = 'capturing full-resolution screenshot…';
+                captureFullResolutionScreenshot(
+                    udid,
+                    client.getDeviceName() || 'device',
+                    // Where the stream's own URL takes its display from. The
+                    // player's display info is always the default display's.
+                    player.getVideoSettings().displayId,
+                )
+                    .then(() => {
+                        button.title = SCREENSHOT_TITLE;
+                    })
+                    .catch((err: Error) => {
+                        console.error('[GoogToolBox] full-resolution screenshot failed:', err);
+                        button.title = `full-resolution screenshot failed: ${err.message}`;
+                        failureTimer = setTimeout(() => {
+                            button.title = SCREENSHOT_TITLE;
+                        }, 5000);
+                    })
+                    .finally(() => {
+                        button.disabled = false;
+                    });
             });
             elements.push(screenshot);
         }

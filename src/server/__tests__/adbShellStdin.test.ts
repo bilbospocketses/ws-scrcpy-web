@@ -18,6 +18,7 @@ const PASSWORD = 'correct Horse 7 battery';
 /** The arguments and options adb is started with to type PASSWORD, and what it gets on its standard input. */
 async function start(sdkInt: number) {
     const child = Object.assign(new EventEmitter(), {
+        pid: 4242,
         stdin: new PassThrough(),
         stdout: new PassThrough(),
         stderr: new PassThrough(),
@@ -42,7 +43,7 @@ describe('adb, started to type a text', () => {
         const { file, args, options, child } = await start(24);
         expect(file).toBe('/deps/adb');
         expect(args).toEqual(['-s', 'device-24', 'shell', 'exec sh']);
-        expect(options).toEqual({ stdio: ['pipe', 'pipe', 'pipe'], cwd: '/deps' });
+        expect(options).toEqual({ stdio: ['pipe', 'pipe', 'pipe'], cwd: '/deps', windowsHide: true });
         expect(JSON.stringify(h.spawn.mock.calls)).not.toContain('Horse');
         expect(child.stdin.writableEnded, 'the shell ends when its input does').toBe(true);
         expect(child.stdin.read().toString()).toBe(`{ input text '${PASSWORD}'\n} </dev/null\n`);

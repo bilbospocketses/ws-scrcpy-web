@@ -1321,7 +1321,9 @@ export class DependencyManager {
             // again, and on Windows hold adb.exe under the swap.
             allowAdb = AdbDaemonManager.keepStopped();
             try {
-                await AdbDaemonManager.stopServer(() => execFileAsync(adbExe, ['kill-server'], { timeout: 5000 }));
+                await AdbDaemonManager.stopServer(() =>
+                    execFileAsync(adbExe, ['kill-server'], { timeout: 5000, windowsHide: true }),
+                );
             } catch {
                 // ADB may not be running
             }

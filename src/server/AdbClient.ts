@@ -2,8 +2,10 @@ import { type ChildProcess, execFile, spawn } from 'child_process';
 import * as path from 'path';
 import { promisify } from 'util';
 import { AdbDaemonManager } from './AdbDaemonManager';
+import { Logger } from './Logger';
 import { assertSerial } from './security/deviceInput';
 
+const log = Logger.for('AdbClient');
 const execFileAsync = promisify(execFile);
 
 export interface AdbDevice {
@@ -19,7 +21,7 @@ export interface MdnsDevice {
 }
 
 /** `stopped`: not run, or ended early, because adb is kept stopped (`AdbDaemonManager.keepStopped`). */
-export type AdbExecErrorKind = 'timeout' | 'spawn' | 'exit' | 'stopped' | 'unknown';
+export type AdbExecErrorKind = 'timeout' | 'spawn' | 'exit' | 'aborted' | 'stopped' | 'unknown';
 
 /**
  * Typed error thrown by AdbClient on any failure path. Carries the resolved
@@ -32,6 +34,12 @@ export class AdbExecError extends Error {
         public readonly adbPath: string,
         public readonly args: readonly string[],
         public override readonly cause?: unknown,
+        /**
+         * Set by `execOut` when it had to stop a running adb: the kill was
+         * requested, which does not mean the process has gone. Resolves true
+         * once it has, or false when that could not be proven. Never rejects.
+         */
+        public readonly childEnded?: Promise<boolean>,
     ) {
         const argsPreview = args.join(' ');
         const causeMsg = cause instanceof Error ? cause.message : cause !== undefined ? String(cause) : '';
@@ -199,9 +207,16 @@ export class AdbClient {
         await this.daemon.ensureReady();
         // Again, right before the process starts: a stop may have come meanwhile.
         AdbDaemonManager.assertMayRun(this.adbPath, args);
-        const execOpts: { maxBuffer: number; timeout?: number; killSignal?: NodeJS.Signals; cwd?: string } = {
+        const execOpts: {
+            maxBuffer: number;
+            timeout?: number;
+            killSignal?: NodeJS.Signals;
+            cwd?: string;
+            windowsHide: boolean;
+        } = {
             maxBuffer: 10 * 1024 * 1024,
             cwd: this.cwd,
+            windowsHide: true,
         };
         if (opts.timeoutMs && opts.timeoutMs > 0) {
             execOpts.timeout = opts.timeoutMs;
@@ -249,6 +264,155 @@ export class AdbClient {
         // default timeout — it must not be able to hang the server forever (#23).
         const output = await this.exec(['-s', serial, 'shell', command], { timeoutMs });
         return output.trim();
+    }
+
+    /**
+     * Run `adb exec-out <args>` and return stdout as raw bytes. `exec-out`
+     * avoids the device shell's PTY/newline mangling, which is exactly what a
+     * binary payload such as `screencap -p` needs. The output is capped at
+     * 32 MiB so a misbehaving command cannot exhaust the server's memory.
+     *
+     * `noProgressMs` is how long adb may produce NOTHING, on stdout or stderr,
+     * before it is killed (AdbExecError 'timeout'). It is not a limit on the
+     * whole transfer: a slow link that still delivers bytes is left alone.
+     *
+     * Aborting `signal` rejects with AdbExecError 'aborted', also while the
+     * daemon is still starting, and kills adb if it is running.
+     *
+     * A failure is reported at once, not when the killed adb has gone: a caller
+     * that must not overlap two of them waits for the error's `childEnded`.
+     */
+    async execOut(serial: string, args: string[], noProgressMs: number, signal?: AbortSignal): Promise<Buffer> {
+        assertSerial(serial);
+        const adbArgs = ['-s', serial, 'exec-out', ...args];
+        await this.daemonReady(adbArgs, signal);
+        return this.spawnBuffer(adbArgs, noProgressMs, signal);
+    }
+
+    /**
+     * `ensureReady` for a caller that may leave. Only this caller's wait ends:
+     * the startup is shared, and goes on for the others.
+     */
+    private async daemonReady(args: string[], signal?: AbortSignal): Promise<void> {
+        if (!signal) return this.daemon.ensureReady();
+        const aborted = (): AdbExecError => new AdbExecError('aborted', this.adbPath, args);
+        if (signal.aborted) throw aborted();
+        let onAbort = (): void => undefined;
+        const left = new Promise<never>((_resolve, reject) => {
+            onAbort = () => reject(aborted());
+        });
+        signal.addEventListener('abort', onAbort, { once: true });
+        try {
+            // The race handles both promises, so a startup that fails after the
+            // caller has left is not an unhandled rejection.
+            await Promise.race([this.daemon.ensureReady(), left]);
+        } finally {
+            signal.removeEventListener('abort', onAbort);
+        }
+    }
+
+    private spawnBuffer(args: string[], noProgressMs: number, signal?: AbortSignal): Promise<Buffer> {
+        const MAX_BUFFER = 32 * 1024 * 1024;
+        return new Promise((resolve, reject) => {
+            if (signal?.aborted) {
+                reject(new AdbExecError('aborted', this.adbPath, args));
+                return;
+            }
+            // Again, right before the process starts, as in `exec`.
+            AdbDaemonManager.assertMayRun(this.adbPath, args);
+            const child: ChildProcess = spawn(this.adbPath, args, {
+                cwd: this.cwd,
+                stdio: ['ignore', 'pipe', 'pipe'],
+                windowsHide: true,
+            });
+            AdbDaemonManager.trackChild(child);
+            const chunks: Buffer[] = [];
+            let size = 0;
+            let stderr = '';
+            let settled = false;
+            const finish = (fn: () => void): void => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(noProgressTimer);
+                signal?.removeEventListener('abort', onAbort);
+                fn();
+            };
+            let exited = false;
+            const exit = new Promise<true>((resolveExit) => {
+                const onEnd = (): void => {
+                    exited = true;
+                    resolveExit(true);
+                };
+                child.once('exit', onEnd);
+                child.once('close', onEnd);
+            });
+            // Called at most once, by the one `fail` that settles.
+            const stop = (): Promise<boolean> => {
+                // The exit event can come a little after the exit itself.
+                if (exited || child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
+                try {
+                    child.kill('SIGKILL');
+                } catch {
+                    // Neither this nor a false result says whether adb is still
+                    // running: on Windows, kill fails for a process that has
+                    // just ended. Only its exit does, so wait for that.
+                }
+                return new Promise((resolveStop) => {
+                    const unproven = setTimeout(() => resolveStop(false), noProgressMs);
+                    unproven.unref();
+                    void exit.then(() => {
+                        clearTimeout(unproven);
+                        resolveStop(true);
+                    });
+                });
+            };
+            const fail = (kind: AdbExecErrorKind, cause?: unknown): void => {
+                finish(() => {
+                    // No pid: it never started, so there is nothing to stop.
+                    const childEnded = child.pid === undefined ? undefined : stop();
+                    reject(new AdbExecError(kind, this.adbPath, args, cause, childEnded));
+                });
+            };
+            const onAbort = (): void => fail('aborted');
+            signal?.addEventListener('abort', onAbort, { once: true });
+            const noProgressTimer = setTimeout(
+                () => fail('timeout', new Error(`no output for ${noProgressMs} ms`)),
+                noProgressMs,
+            );
+            noProgressTimer.unref();
+            // Before anything touches the streams: a spawn that fails with no
+            // file descriptor left returns a child that has none.
+            child.on('error', (err) => fail(child.pid === undefined ? 'spawn' : 'unknown', err));
+            child.on('close', (code, killedBy) => {
+                // Our own kills settle in `fail`, so a signal seen here came
+                // from something else and is not a timeout.
+                finish(() => {
+                    if (code === 0) {
+                        resolve(Buffer.concat(chunks));
+                        return;
+                    }
+                    const ending = killedBy ? `adb was killed by ${killedBy}` : `adb exited with code ${code}`;
+                    // Cut off by the stop (`stopServer`): its kill, or the server going away under it.
+                    const kind = AdbDaemonManager.isKeptStopped() ? 'stopped' : 'exit';
+                    reject(new AdbExecError(kind, this.adbPath, args, new Error(stderr.trim() || ending)));
+                });
+            });
+            child.stdout?.on('data', (chunk: Buffer) => {
+                if (settled) return;
+                noProgressTimer.refresh();
+                size += chunk.length;
+                if (size > MAX_BUFFER) {
+                    fail('unknown', new Error(`adb output exceeded ${MAX_BUFFER} bytes`));
+                    return;
+                }
+                chunks.push(chunk);
+            });
+            child.stderr?.on('data', (chunk: Buffer) => {
+                if (settled) return;
+                noProgressTimer.refresh();
+                if (stderr.length < 8192) stderr += chunk.toString();
+            });
+        });
     }
 
     async push(serial: string, local: string, remote: string): Promise<void> {
@@ -313,7 +477,9 @@ export class AdbClient {
      * coordinated the daemon. If we ever add a code path that hits shellSpawn
      * pre-enumeration, this comment is the trip-wire to revisit the API.
      *
-     * Throws `AdbExecError('stopped')` while adb is kept stopped.
+     * Throws `AdbExecError('stopped')` while adb is kept stopped, and an error
+     * when adb cannot be started. Node reports the reason for that only later,
+     * as an 'error' event, so that goes to the log.
      *
      * What must not show in this machine's process list goes to the command's
      * standard input, with `stdin` set to `pipe`; the caller then handles that
@@ -326,8 +492,13 @@ export class AdbClient {
         const child = spawn(this.adbPath, args, {
             stdio: [stdin, 'pipe', 'pipe'],
             cwd: this.cwd,
+            windowsHide: true,
         });
         AdbDaemonManager.trackChild(child);
+        // With no listener, an 'error' event is an uncaught exception, and
+        // index.ts exits the server on one.
+        child.on('error', (err) => log.warn(`${serial}: adb shell: ${err.message}`));
+        if (child.pid === undefined) throw new Error('adb could not be started');
         return child;
     }
 
