@@ -148,6 +148,15 @@ describe('StreamDiagnostics', () => {
         expect(b).toContain('first keyframe never');
     });
 
+    it('reports 0ms, not the clock, for a session that ended before it started', () => {
+        const d = new StreamDiagnostics(() => 1_800_000_000_000);
+
+        expect(d.noteFrame('config', 37)).toBe('first CONFIG packet after 0ms (37 B)');
+        expect(d.noteAudio('config', 19)).toBe('first audio CONFIG packet after 0ms (19 B)');
+        expect(d.summary()).toMatch(/^stream summary after 0ms: /);
+        expect(d.audioSummary()).toMatch(/^audio summary after 0ms: /);
+    });
+
     it('includes the drop count in the summary only when something was dropped', () => {
         const clean = new StreamDiagnostics(() => 0);
         clean.start();
@@ -157,6 +166,60 @@ describe('StreamDiagnostics', () => {
         lossy.start();
         lossy.noteDropped(3);
         expect(lossy.summary()).toContain('dropped=1');
+    });
+});
+
+describe('StreamDiagnostics audio counters', () => {
+    it('reports the first audio config and the first audio packet once each', () => {
+        const d = new StreamDiagnostics(atTimes(1000, 1200, 1220));
+        d.start();
+
+        expect(d.noteAudio('config', 19)).toBe('first audio CONFIG packet after 200ms (19 B)');
+        // scrcpy flags audio packets as key frames or not depending on the
+        // encoder; both are simply sound packets here.
+        expect(d.noteAudio('keyframe', 320)).toBe('first audio packet after 220ms (320 B)');
+        expect(d.noteAudio('frame', 320)).toBeUndefined();
+        expect(d.noteAudio('config', 19)).toBeUndefined();
+    });
+
+    it('sums up the audio with the codec, the config and the packet count', () => {
+        const d = new StreamDiagnostics(atTimes(0, 100, 120, 5000));
+        d.start();
+        d.noteMetadata(META);
+        d.noteAudio('config', 24);
+        d.noteAudio('frame', 1000);
+        d.noteAudio('frame', 1000);
+
+        expect(d.audioSummary()).toBe(
+            'audio summary after 5000ms: codec=opus config=1 packets=2 total=2.0 kB (first config 100ms, first packet 120ms)',
+        );
+    });
+
+    it('tells packets without a config from no packets at all', () => {
+        const noConfig = new StreamDiagnostics(() => 0);
+        noConfig.start();
+        noConfig.noteAudio('frame', 10);
+        expect(noConfig.audioSummary()).toContain('config=0 packets=1');
+        expect(noConfig.audioSummary()).toContain('first config never, first packet 0ms');
+
+        const silent = new StreamDiagnostics(() => 0);
+        silent.start();
+        expect(silent.audioSummary()).toContain(
+            'config=0 packets=0 total=0 B (first config never, first packet never)',
+        );
+    });
+
+    it('leaves the video counters and the parsed stream summary alone', () => {
+        const d = new StreamDiagnostics(() => 0);
+        d.start();
+        const before = d.summary();
+        d.noteAudio('config', 19);
+        d.noteAudio('frame', 500);
+
+        expect(d.summary()).toBe(before);
+        // Audio must not make a stream with no picture look healthy.
+        expect(d.stallReport(8000)).toContain('NO VIDEO DATA');
+        expect(d.canRecoverWithKeyframeRequest()).toBe(true);
     });
 });
 

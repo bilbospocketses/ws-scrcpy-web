@@ -581,14 +581,6 @@ export class StreamClientScrcpy
             videoSettings = player.getVideoSettings();
         }
 
-        // Resume audio on first user interaction (autoplay policy). Declared
-        // ahead of stop(), which removes it however far the start has come.
-        const resumeAudio = () => {
-            this.audioPlayer?.resume();
-            document.removeEventListener('click', resumeAudio);
-            document.removeEventListener('keydown', resumeAudio);
-        };
-
         const deviceView = document.createElement('div');
         deviceView.className = 'device-view';
         const stop = (ev?: string | Event) => {
@@ -607,8 +599,6 @@ export class StreamClientScrcpy
             // the close event would also leave the page's keyboard taken until
             // then.
             this.applyInput('none');
-            document.removeEventListener('click', resumeAudio);
-            document.removeEventListener('keydown', resumeAudio);
             this.demuxer?.close();
             this.audioPlayer?.stop();
             this.audioPlayer = undefined;
@@ -652,9 +642,6 @@ export class StreamClientScrcpy
             }
         }
         player.setVideoSettings(videoSettings, !!fitToScreen, false);
-
-        document.addEventListener('click', resumeAudio, { once: true });
-        document.addEventListener('keydown', resumeAudio, { once: true });
 
         if (this.params.videoCodec) {
             // Caller supplied a codec — verify the browser can actually decode it

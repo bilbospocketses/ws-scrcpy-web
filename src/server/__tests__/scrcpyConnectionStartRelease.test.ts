@@ -223,6 +223,22 @@ describe('ScrcpyConnection — released before scrcpy-server is launched', () =>
         expectNoFailureReported();
     });
 
+    it('released during the start-up probes: the summaries say 0ms, not the time since 1970', async () => {
+        const sdk = deferred<string>();
+        deviceSdk(sdk.promise);
+        open();
+        await waitFor(() => expect(h.shell).toHaveBeenCalled());
+
+        browserLeaves();
+        sdk.resolve('34');
+        await abandoned();
+
+        expect(h.infos.filter((line) => line.includes(' summary after '))).toEqual([
+            'device-1: stream summary after 0ms: config=0 keyframe=0 frame=0 total=0 B (first config never, first keyframe never, first frame never)',
+            'device-1: audio summary after 0ms: config=0 packets=0 total=0 B (first config never, first packet never)',
+        ]);
+    });
+
     it('released while scrcpy-server is being pushed: no tunnel and no launch', async () => {
         const push = deferred<void>();
         h.push.mockReturnValue(push.promise);

@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { own, stopOwnedPlayers } from './ownedPlayers';
 
 /**
  * `AudioPlayer.stop()` has to be safe to call more than once.
@@ -104,13 +105,14 @@ describe('AudioPlayer.stop() idempotency', () => {
     });
 
     afterEach(() => {
+        stopOwnedPlayers();
         vi.unstubAllGlobals();
         vi.restoreAllMocks();
     });
 
     it('closes the AudioContext exactly once across repeated stop() calls', async () => {
         const { AudioPlayer } = await import('../AudioPlayer');
-        const player = new AudioPlayer('opus');
+        const player = own(new AudioPlayer('opus'));
         await player.start();
 
         player.stop();
@@ -122,7 +124,7 @@ describe('AudioPlayer.stop() idempotency', () => {
 
     it('does not throw when stop() runs after the context is already closed', async () => {
         const { AudioPlayer } = await import('../AudioPlayer');
-        const player = new AudioPlayer('opus');
+        const player = own(new AudioPlayer('opus'));
         await player.start();
 
         player.stop();
@@ -131,7 +133,7 @@ describe('AudioPlayer.stop() idempotency', () => {
 
     it('skips close() entirely when the context is already closed', async () => {
         const { AudioPlayer } = await import('../AudioPlayer');
-        const player = new AudioPlayer('opus');
+        const player = own(new AudioPlayer('opus'));
         await player.start();
 
         // The browser can close a context out from under us (page hidden,
@@ -144,7 +146,7 @@ describe('AudioPlayer.stop() idempotency', () => {
 
     it('swallows a close() that rejects anyway', async () => {
         const { AudioPlayer } = await import('../AudioPlayer');
-        const player = new AudioPlayer('opus');
+        const player = own(new AudioPlayer('opus'));
         await player.start();
 
         // State says open, close() rejects regardless — the state guard cannot
@@ -159,7 +161,7 @@ describe('AudioPlayer.stop() idempotency', () => {
 
     it('is safe to stop a player that was never started', async () => {
         const { AudioPlayer } = await import('../AudioPlayer');
-        const player = new AudioPlayer('opus');
+        const player = own(new AudioPlayer('opus'));
 
         expect(() => player.stop()).not.toThrow();
         expect(lastContext).toBeUndefined();
@@ -167,7 +169,7 @@ describe('AudioPlayer.stop() idempotency', () => {
 
     it('closes the decoder once and leaves it closed', async () => {
         const { AudioPlayer } = await import('../AudioPlayer');
-        const player = new AudioPlayer('opus');
+        const player = own(new AudioPlayer('opus'));
         await player.start();
 
         player.stop();

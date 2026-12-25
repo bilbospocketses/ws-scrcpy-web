@@ -383,12 +383,17 @@ See [8.3](#83-codec-support-probing-and-the-firefox-quirk) for the check that ru
 ```
 ScrcpyDemuxer (channel 1)
     -> AudioPlayer.pushFrame(data, pts, isConfig)
-        -> isConfig? Store configData, (re)configure decoder
+        -> empty? Drop it, unless it is the first config packet
         -> raw? pushRawPcm() -> convert S16LE -> Float32 -> worklet
+        -> isConfig? Store configData, (re)configure decoder
         -> else: AudioDecoder.decode() -> postDecodedAudio() -> worklet
 ```
 
 The `AudioContext` is created with `latencyHint: 'interactive'` and `sampleRate: 48000`. A `GainNode` between the worklet and destination provides volume control.
+
+**Decoder errors.** WebCodecs closes an `AudioDecoder` that reports an error, and a closed decoder never decodes again. `AudioPlayer` therefore replaces it with a new one, configured with the same codec and the stored config packet, so the sound goes on; packets already queued behind the rejected one are lost with the old decoder. A `decode()` or `configure()` that throws is handled the same way. The console gets one `[AudioPlayer] Decoder error` line per run of errors. After `MAX_DECODER_ERRORS_IN_A_ROW` (10) errors with no decoded frame in between, the player stops rebuilding and logs once that sound is off and why. Nothing in the UI reports it. Whether the device sent any sound at all is in the server log's `audio summary` line (25.6).
+
+**Empty packets** are dropped, with one `[AudioPlayer] dropped an empty audio packet` warning per session. The exception is an empty first config packet: AAC is configured with it and plays in Chrome, while for FLAC Chrome rejects it and the decoder-error lines say so.
 
 ### 4.3 PcmWorklet Ring Buffer
 
@@ -399,9 +404,21 @@ The `PcmWorklet` is loaded via Blob URL (the source code is an inline string in 
 - On underrun, remaining samples are filled with silence (zeros)
 - Transferable arrays are used for zero-copy message passing
 
+**Catching up after a stall.** Sound that a stall held back arrives in a burst, and played at normal speed it would leave everything after it late until the stream ends. The worklet therefore drops delay that is not in use, and decides that by the **lowest** length of the queue, taken for every second played:
+
+- Above 0.2 s in each of 10 seconds in a row: what the queue never went below is surplus. It is dropped once, oldest blocks first, down to 0.1 s and never the last block. The user hears one skip.
+- A second whose lowest length is higher than that of any second before it, by more than 0.1 s: the burst is still arriving, so the 10 seconds start again. This gives one skip instead of several.
+- A second at or below 0.2 s: the queue is in use, and nothing is dropped.
+
+A limit on the queue's length would not do. On a connection that stalls every few seconds, the queue left by the first stall is what bridges the next ones, and cutting it makes every stall audible. In a simulation with 0.6 s stalls at random moments about 3 s apart, 5 minutes had 2 gaps without any limit, 35 with a 5 s window, 5 with 8 s and 2 with 10 s. Stalls that come more than about 10 s apart are treated as single ones: each costs its gap and, 10 s later, a skip.
+
+**While the `AudioContext` is suspended** (4.4) the worklet plays nothing, so `AudioPlayer` sends it only the first 0.2 s, then keeps the newest 0.2 s itself and drops the rest. (The first 0.2 s goes out because a context that may play at once still reads `suspended` for a moment after it runs; holding sound back then would make every normal start late.) When the context runs again it sends those blocks, followed by a `keepNewest` message that makes the worklet drop what it still had from before. The sound is then the present one at once, and the 10 seconds above play no part. This covers a context that waits for the first click and one the browser suspends again later, for example for a tab in the background. A restart builds a new worklet with an empty queue. Lengths are counted in samples at the context's rate, which `AudioPlayer` sets to 48 kHz, the rate scrcpy sends.
+
 ### 4.4 Autoplay Policy
 
-Browsers block audio playback until a user gesture. `StreamClientScrcpy` registers one-shot `click` and `keydown` listeners on `document` to call `AudioPlayer.resume()` (which resumes a suspended `AudioContext`).
+Browsers block audio playback until a user gesture, and may pause it again later: a tab in the background, or a phone call (Safari's state `interrupted`). `AudioPlayer` therefore listens on `document` for `pointerup`, `touchend`, `click` and `keydown` from `start()` to `stop()` and calls `resume()`, which does nothing while the `AudioContext` runs. Every end of a stream calls `stop()`, and Refresh builds a new player, so each stream resumes only its own sound and leaves no listener behind. The listeners capture, because the interaction handler cancels touches on the picture, so that no click follows them, and stops them at the body. Up to 0.5.13 only `click` and `keydown` counted, so a tap on the picture did not start the sound. The listeners are passive and stop nothing.
+
+`resume()` does not touch the volume. There is no mute control today: `setVolume()` sets the gain, not the context, so sound at volume 0 stays silent whatever is clicked, and with **enable audio** cleared there is no `AudioPlayer` at all. What happens to the sound until then is in 4.3.
 
 ---
 
@@ -2767,6 +2784,26 @@ handed to the device, so it can be diffed directly against a working
 `scrcpy --verbosity=debug` run on the same hardware — `serializeOptions` alone
 cannot be, since it omits anything left at its default.
 
+A second line does the same for a stream with a picture and no sound. It counts
+what the device sent, before anything is shed for a slow browser (25.12):
+
+```
+audio summary after 15005ms: codec=opus config=1 packets=702
+  total=214.6 kB (first config 2391ms, first packet 2402ms)
+```
+
+`packets=0` means the device sent no sound; with audio off the line also reads
+`codec=disabled`. When packets are counted and nothing is heard, look here:
+
+| Cause | Where it shows |
+|---|---|
+| The browser rejects the packets | Console: the `[AudioPlayer]` decoder-error lines of 4.2 |
+| The device sends only empty packets | Server log: `total` is no more than the config packet's size. Console: one `[AudioPlayer] dropped an empty audio packet` warning |
+| AAC or FLAC without a config packet, so the decoder is never configured | Server log: `config=0`. **No console line.** (Opus does not need the packet, and raw audio has none) |
+| The browser keeps the `AudioContext` suspended: autoplay rule, or paused again later (4.4) | **No line from the app.** Click, tap or press a key in the page |
+| The player could not start (no `AudioDecoder` in this browser, or the worklet did not load) | Console: `[StreamClientScrcpy] Failed to start audio` |
+| The browser is too slow and audio is shed (25.12) | Server log: `the browser is not keeping up` |
+
 ### 25.7 `TypedEmitter` and Node's reserved `'error'` event
 
 Not a black-screen cause, but it lives in the same failure neighborhood and is
@@ -2820,7 +2857,7 @@ its type map says.
 | `src/app/player/WebCodecsPlayer.ts` | Keyframe gate, decode watchdog, `recoverDecoder` |
 | `src/app/player/webCodecsConfig.ts` | `CONFIGLESS_CODECS`, decode-support probe |
 | `src/common/StreamUrlParams.ts` | `buildVideoCodecOptions` and why the interval is not a lever |
-| `src/server/StreamDiagnostics.ts` | Server-side frame-path counters; names which of these causes is in play |
+| `src/server/StreamDiagnostics.ts` | Server-side frame-path counters; names which of these causes is in play, and counts the audio packets the device sent |
 | `src/server/audioCodecFallback.ts` | `chooseAudioCodec` — 25.10; empty encoder list means unknown, not none |
 | `src/server/util/closingWatchdog.ts` | `watchForStuckClosing` — 25.11; terminates a stream socket stuck in CLOSING so the device is released |
 | `src/server/StreamCongestion.ts` | Sheds video and audio past 4 MiB unsent and resumes at a keyframe — 25.12 |
@@ -2967,21 +3004,33 @@ reading made the server buffer the stream in memory without limit. A raw client
 that stopped reading reached about 12.5 MB unsent in 3 s, and it kept growing for
 as long as the socket stayed OPEN.
 
-`StreamCongestion` (a pure state machine, called per packet with the socket's
-current `bufferedAmount`) now gates video and audio:
+`StreamCongestion` (a pure state machine, called with the socket's current
+`bufferedAmount` per packet, and on a timer while congested) now gates video and audio:
 
 | state | video | audio | leaves when |
 |---|---|---|---|
 | flowing | sent | sent | unsent > **4 MiB** → congested |
-| congested | shed | shed | unsent ≤ **1 MiB** → awaiting-keyframe, and one `TYPE_RESET_VIDEO` is sent |
+| congested | shed | shed | unsent ≤ **1 MiB** → awaiting-keyframe, and one `TYPE_RESET_VIDEO` is sent; if no video is missing, → flowing and nothing is sent |
 | awaiting-keyframe | delta frames shed, the keyframe resumes | sent | a keyframe arrives → flowing; unsent > 4 MiB → congested |
 
 Config packets are never shed, because they are tiny and a decoder cannot start
 without one. Device messages and session packets never pass through the gate.
 
+**Who notices that the backlog is gone.** Whichever comes first: a video packet, an
+audio packet, or a timer that looks every 250 ms. The timer runs only while the state
+is congested and the websocket is open, one per session, and is needed because a
+device with a still screen and no sound sends no packets.
+`ScrcpyConnection.passesCongestion` handles the answer for all three, so a backlog
+gives one log line and at most one keyframe request. Up to 0.5.13 only a video packet
+led to the request. With sound on, an audio packet often came first, and the picture
+stayed frozen until the device sent a keyframe for another reason. With no packets at
+all, the page kept the old picture until something moved on the device.
+
 **Why shed rather than pause the device socket.** Pausing pushes the backlog back
 into scrcpy-server and delivers it later, so a live mirror would show a picture
-seconds or minutes old. Shedding keeps it live, at the cost of a visible skip.
+seconds or minutes old. Shedding keeps the picture live, at the cost of a visible skip.
+Sound below the 4 MiB mark is not shed, so a stall can still deliver seconds of it at
+once; the browser drops that surplus about 10 s after the burst (4.3).
 
 **Why resume at a keyframe.** After a gap, the next delta frame refers to frames
 the browser never received and decodes as garbage. `TYPE_RESET_VIDEO` is the same
@@ -2991,7 +3040,8 @@ no control socket the video resumes at the device's own periodic keyframe
 
 **What the log says.** `the browser is not keeping up (<n> bytes unsent); shedding
 video and audio …` when shedding starts, `backlog drained after <ms>ms (shed <v> video
-and <a> audio packets, peak <n> bytes unsent)` when it drains, and `video resumed at a
+and <a> audio packets, peak <n> bytes unsent); resuming at the next keyframe` when it
+drains (or `; no video was shed` when only sound was), and `video resumed at a
 keyframe after <ms>ms (<d> delta frames skipped while waiting)`. These are separate
 lines: the `stream summary` line's format is parsed by qa-harness (row 8.15) and is
 unchanged.
