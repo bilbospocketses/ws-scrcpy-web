@@ -108,6 +108,10 @@ export class AdbkitFilePushStream extends FilePushStream {
         channel.send(CommandControlMessage.createPushFileCommand(startParams).toUint8Array());
     }
 
+    public cancel({ id }: { id: number }): void {
+        this.channels.get(id)?.close();
+    }
+
     public release(): void {
         this.channels.forEach((channel) => {
             channel.close();

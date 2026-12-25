@@ -99,7 +99,8 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
     private wsUrl = '';
     private channels: Set<Multiplexer> = new Set();
     private downloads: Map<Multiplexer, Download> = new Map();
-    private uploads: Map<string, Upload> = new Map();
+    /** By the number of the upload, not by its name: two at once can have the same. */
+    private uploads: Map<number, Upload> = new Map();
     private activeDownloads = 0;
     private activeUploads = 0;
     private reloadTimeout?: number | undefined;
@@ -1359,14 +1360,14 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
     }
 
     public onFilePushUpdate(data: PushUpdateParams): void {
-        const { fileName, progress, error, message, finished } = data;
-        let upload = this.uploads.get(fileName);
+        const { upload: number, fileName, progress, error, message, finished } = data;
+        let upload = this.uploads.get(number);
 
         if (!upload) {
             // Create an upload row in the file list
             const row = document.createElement('div');
             row.className = 'list-files-row';
-            row.id = `upload-${fileName}`;
+            row.id = `upload-${number}`;
 
             const spacer = document.createElement('input');
             spacer.type = 'checkbox';
@@ -1387,7 +1388,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
             row.appendChild(progressEl);
 
             upload = { row, progressEl, timeout: null };
-            this.uploads.set(fileName, upload);
+            this.uploads.set(number, upload);
             this.activeUploads++;
 
             // Insert at top of file list (rows container, not the scroll body,
@@ -1401,7 +1402,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         const nameSpan = row.querySelector('.list-files-row-name');
 
         if (error) {
-            this.uploads.delete(fileName);
+            this.uploads.delete(number);
             this.activeUploads--;
             progressEl.style.width = '100%';
             progressEl.classList.add('error');
@@ -1421,7 +1422,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         }
 
         if (finished && !error) {
-            this.uploads.delete(fileName);
+            this.uploads.delete(number);
             this.activeUploads--;
             // Debounce reload — multiple files finishing rapidly should trigger one reload
             if (this.reloadTimeout) clearTimeout(this.reloadTimeout);

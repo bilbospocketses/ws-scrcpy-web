@@ -8,6 +8,8 @@ type Waiter = {
 };
 
 export type PushUpdateParams = {
+    /** Which upload this is about. Two at once can have one name, and `pushId` is there only once the server gave it. */
+    upload: number;
     pushId: number;
     fileName: string;
     message: string;
@@ -28,6 +30,9 @@ const TAG = '[FilePushHandler]';
 
 export default class FilePushHandler implements DragEventListener {
     public static readonly REQUEST_NEW_PUSH_ID = 0; // ignored on server, when state is `NEW_PUSH_ID`
+
+    /** Of the page, not of a handler: the dialog gets a new one with each connection. */
+    private static lastUpload = 0;
 
     /** By push id, oldest first: the pushes that have no id yet all wait under REQUEST_NEW_PUSH_ID. */
     private responseWaiter: Map<number, Waiter[]> = new Map();
@@ -70,10 +75,12 @@ export default class FilePushHandler implements DragEventListener {
             });
             return;
         }
+        const upload = ++FilePushHandler.lastUpload;
         try {
-            await this.sendFile(file);
+            await this.sendFile(file, upload);
         } catch (error) {
             this.sendUpdate({
+                upload,
                 pushId: FilePushHandler.REQUEST_NEW_PUSH_ID,
                 fileName: file.name,
                 message: error instanceof Error ? error.message : String(error),
@@ -84,15 +91,32 @@ export default class FilePushHandler implements DragEventListener {
         }
     }
 
-    private async sendFile(file: File): Promise<void> {
-        const start = Date.now();
-        const { name: fileName, size: fileSize } = file;
+    private async sendFile(file: File, upload: number): Promise<void> {
         const id = FilePushHandler.REQUEST_NEW_PUSH_ID;
-        this.sendUpdate({ pushId: id, fileName, message: 'begins...', progress: 0, error: false, finished: false });
+        this.sendUpdate({
+            upload,
+            pushId: id,
+            fileName: file.name,
+            message: 'begins...',
+            progress: 0,
+            error: false,
+            finished: false,
+        });
         this.filePushStream.sendEventNew({ id });
         const { code: pushId } = await this.waitForResponse(id);
         if (pushId <= 0) throw FilePushHandler.refusal(pushId);
+        try {
+            await this.sendContent(file, upload, pushId);
+        } catch (error) {
+            // The server waits for the rest, with what it has in a temporary file, until its channel closes.
+            this.filePushStream.cancel({ id: pushId });
+            throw error;
+        }
+    }
 
+    private async sendContent(file: File, upload: number, pushId: number): Promise<void> {
+        const start = Date.now();
+        const { name: fileName, size: fileSize } = file;
         const waitPromise = this.waitForResponse(pushId);
         this.filePushStream.sendEventStart({ id: pushId, fileName, fileSize });
         const [{ code: startResponseCode }, { reader, result }] = await Promise.all([
@@ -114,6 +138,7 @@ export default class FilePushHandler implements DragEventListener {
                 const { code: finishResponseCode } = await this.waitForResponse(pushId);
                 if (finishResponseCode !== 0) throw FilePushHandler.refusal(finishResponseCode);
                 this.sendUpdate({
+                    upload,
                     pushId,
                     fileName,
                     message: 'success!',
@@ -135,7 +160,7 @@ export default class FilePushHandler implements DragEventListener {
             if (appendResponseCode !== 0) throw FilePushHandler.refusal(appendResponseCode);
             const progress = (receivedBytes * 100) / fileSize;
             const message = `${progress.toFixed(2)}%`;
-            this.sendUpdate({ pushId, fileName, message, progress, error: false, finished: false });
+            this.sendUpdate({ upload, pushId, fileName, message, progress, error: false, finished: false });
             return processData(result);
         };
         return processData(result);
@@ -191,6 +216,7 @@ export default class FilePushHandler implements DragEventListener {
                 this.pushFile(file);
             } else {
                 const errorParams: PushUpdateParams = {
+                    upload: ++FilePushHandler.lastUpload,
                     pushId: FilePushHandler.REQUEST_NEW_PUSH_ID,
                     fileName: name,
                     message: `unsupported type "${type}"`,

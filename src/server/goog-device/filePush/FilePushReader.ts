@@ -203,11 +203,6 @@ export class FilePushReader {
                     return;
                 }
                 this.state = State.CANCEL;
-                if (this.writeStream) {
-                    this.writeStream.end();
-                    this.writeStream = undefined;
-                }
-                this.cleanupTempFile();
                 this.sendResponse(FilePushResponseStatus.NO_ERROR);
                 this.release();
                 break;
@@ -220,13 +215,24 @@ export class FilePushReader {
     };
 
     private cleanupTempFile(): void {
-        if (this.tempFilePath) {
+        const { tempFilePath, writeStream } = this;
+        this.tempFilePath = '';
+        this.writeStream = undefined;
+        if (!tempFilePath) return;
+        const unlink = (): void => {
             try {
-                fs.unlinkSync(this.tempFilePath);
+                fs.unlinkSync(tempFilePath);
             } catch {
                 // ignore
             }
-            this.tempFilePath = '';
+        };
+        // A stream just made has not made its file yet: removed before the stream
+        // is closed, the file would come after that, and stay.
+        if (writeStream && !writeStream.closed) {
+            writeStream.once('close', unlink);
+            writeStream.destroy();
+        } else {
+            unlink();
         }
     }
 
@@ -239,10 +245,6 @@ export class FilePushReader {
             return;
         }
         this.disposed = true;
-        if (this.writeStream) {
-            this.writeStream.end();
-            this.writeStream = undefined;
-        }
         this.cleanupTempFile();
         this.channel.removeEventListener('message', this.onMessage);
         this.channel.removeEventListener('close', this.onClose);

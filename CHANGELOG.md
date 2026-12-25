@@ -45,6 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A double click on a folder no longer closes the file browser.** The window shrank to one line while the folder loaded, so the second click landed beside it, which closes it. Its height is now fixed.
 - **The file browser gives the device's own reason.** `could not open this folder`, `download failed`, `upload failed` and `delete failed` showed the whole adb command, with paths on the server. They now say, for example, `ls: /data: Permission denied`, or `the device did not answer in time`; the full command is in the server's log.
 - **An upload no longer lands inside a folder of the same name.** adb put such a file into the folder, or the folder a link of that name leads to, under a temporary name, and the upload counted as done. It is now refused: `upload failed: <file>: a folder has this name`.
+- **Two uploads of one name at the same time are counted as two.** They shared one row, and when the first was done the file browser could close without asking `transfers in progress — close anyway?` while the second still ran. Each has its own row now.
+- **An upload whose file can no longer be read leaves nothing behind.** The server kept waiting for the rest, with a temporary file, until the file browser was closed, and an upload stopped right at its start could leave its temporary file for good.
 
 ### Security
 - **Three npm packages with known advisories are updated:** `minimatch` 11.0.19 (GHSA-g3hv-75wg-m249, GHSA-c859-jr93-m5j4), `parse5` 8.1.1 (GHSA-wp8c-jm64-5g84) and `semver` 7.8.6 (GHSA-rfgr-cjwv-66j6). `npm audit` reports none.
