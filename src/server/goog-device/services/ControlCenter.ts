@@ -203,7 +203,8 @@ export class ControlCenter extends BaseControlCenter<GoogDeviceDescriptor> imple
         const udid = command.getUdid();
         const device = this.getDevice(udid);
         if (!device) {
-            Logger.for('ControlCenter').error(`Device with udid:"${udid}" not found`);
+            // Not the id: nothing says that it names a device.
+            Logger.for('ControlCenter').error('a command names a device that is not connected');
             return;
         }
         const type = command.getType();

@@ -523,6 +523,7 @@ describe.each(PLATFORMS)('RemoteShell holds what is typed before the device answ
     it.each<[string, () => string | Uint8Array]>([
         ['in a longer paste', () => 'x\x1b[?1;2c'],
         ['followed by a key', () => '\x1b[?1;2c\r'],
+        ['followed by a line feed', () => '\x1b[?1;2c\n'],
         ['twice in one frame', () => '\x1b[?1;2c\x1b[?1;2c'],
         ['as a binary frame', () => new TextEncoder().encode('\x1b[?1;2c')],
         ['without its digits', () => '\x1b[?c'],

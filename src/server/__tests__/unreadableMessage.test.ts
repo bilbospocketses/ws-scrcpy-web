@@ -285,7 +285,7 @@ describe('what stays as it was', () => {
 
         expect(client.closed).toBeUndefined();
         expect(lines().join()).toContain('node-pty not available');
-        expect(lines().join()).toContain('the device did not answer');
+        expect(lines().join()).toMatch(/a command of \d+ bytes failed/);
     });
 
     it('an error outside a message is not caught here', () => {

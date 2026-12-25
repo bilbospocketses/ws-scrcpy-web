@@ -8,6 +8,7 @@ import type { DeviceTrackerEventList } from '../../../types/DeviceTrackerEventLi
 import type GoogDeviceDescriptor from '../../../types/GoogDeviceDescriptor';
 import { Logger } from '../../Logger';
 import { Mw, type RequestParameters } from '../../mw/Mw';
+import { describeError, messageBytes } from '../../services/connectionGuard';
 import { ControlCenter } from '../services/ControlCenter';
 
 export class DeviceTracker extends Mw {
@@ -16,6 +17,8 @@ export class DeviceTracker extends Mw {
     public static readonly type = 'android';
     private adt: ControlCenter = ControlCenter.getInstance();
     private readonly id: string;
+    /** The connection can close before the center is ready. */
+    private released = false;
 
     public static override processChannel(ws: Multiplexer, code: string): Mw | undefined {
         if (code !== ChannelCode.GTRC) {
@@ -38,6 +41,9 @@ export class DeviceTracker extends Mw {
         this.adt
             .init()
             .then(() => {
+                if (this.released) {
+                    return;
+                }
                 this.adt.on('device', this.sendDeviceMessage);
                 this.buildAndSendMessage(this.adt.getDevices());
             })
@@ -74,12 +80,14 @@ export class DeviceTracker extends Mw {
 
     protected onSocketMessage(event: WS.MessageEvent): void {
         const command = ControlCenterCommand.fromJSON(event.data.toString());
-        this.adt.runCommand(command).catch((e) => {
-            DeviceTracker.log.error(`Received message: ${event.data}. Error: ${e.message}`);
+        this.adt.runCommand(command).catch((error) => {
+            // Neither the message nor the text of the error, which can quote it.
+            DeviceTracker.log.error(`a command of ${messageBytes(event.data)} bytes failed (${describeError(error)})`);
         });
     }
 
     public override release(): void {
+        this.released = true;
         super.release();
         this.adt.off('device', this.sendDeviceMessage);
     }

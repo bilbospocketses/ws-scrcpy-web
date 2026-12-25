@@ -7,7 +7,7 @@ import { AdbClient } from '../../AdbClient';
 import { Config } from '../../Config';
 import { Logger } from '../../Logger';
 import { assertSafeRemotePath } from '../../security/deviceInput';
-import { giveUpConnection, messageBytes } from '../../services/connectionGuard';
+import { describeError, giveUpConnection, messageBytes } from '../../services/connectionGuard';
 import { closeReason } from '../../util/closeReason';
 
 enum State {
@@ -182,10 +182,8 @@ export class FilePushReader {
                         await this.adbClient.push(this.serial, this.tempFilePath, this.fileName);
                         this.sendResponse(FilePushResponseStatus.NO_ERROR);
                     } catch (error: any) {
-                        Logger.for('FilePushReader').error(
-                            `Push error (${this.serial} | ${this.fileName}):`,
-                            error.message,
-                        );
+                        // Not the file's name, nor the text of the error, which quotes it.
+                        Logger.for('FilePushReader').error(`Push error (${this.serial}):`, describeError(error));
                         this.closeWithError(FilePushResponseStatus.ERROR_OTHER, error.message);
                         return;
                     }
