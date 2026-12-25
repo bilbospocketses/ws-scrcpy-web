@@ -35,7 +35,10 @@ async function connect(stayAwake: boolean | undefined) {
     vi.spyOn(settingsService, 'getDeviceVideo').mockReturnValue(stayAwake === undefined ? undefined : { stayAwake });
     // The method without the tracker's constructor, which opens a socket.
     const tracker = Object.create(DeviceTracker.prototype) as ConnectButton;
-    Object.assign(tracker, { params: { hostname: 'localhost', port: 8000, secure: false, pathname: '/' } });
+    Object.assign(tracker, {
+        params: { hostname: 'localhost', port: 8000, secure: false, pathname: '/' },
+        descriptors: [descriptor],
+    });
     const link = document.createElement('a');
     link.setAttribute('href', `#!action=stream&udid=${UDID}&player=webcodecs`);
     await tracker.openConnectModal(descriptor, link);
