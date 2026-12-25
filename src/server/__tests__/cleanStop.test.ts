@@ -645,10 +645,7 @@ describe('adb stays stopped after a graceful shutdown', () => {
         expect(spawn).not.toHaveBeenCalled();
         // The window shows the reason as it is, so it holds neither the command nor a path of this server.
         expect(ws.close.mock.calls).toEqual([
-            [
-                SHELL_FAILED,
-                'the shell cannot start: adb is stopped while the server shuts down or an update replaces files',
-            ],
+            [SHELL_FAILED, 'adb is stopped while the server shuts down or an update replaces files'],
         ]);
     });
 

@@ -180,9 +180,7 @@ describe('the shell window, once the server has closed its shell', () => {
         }
 
         expect(fake.spawn).not.toHaveBeenCalled();
-        expect(messages()).toEqual([
-            'the shell cannot start: adb is stopped while the server shuts down or an update replaces files',
-        ]);
+        expect(messages()).toEqual(['adb is stopped while the server shuts down or an update replaces files']);
     });
 
     // A shell ends with the code of its last command, so an ordinary `exit` can bring any code.

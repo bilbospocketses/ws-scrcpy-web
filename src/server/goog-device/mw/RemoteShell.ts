@@ -209,7 +209,7 @@ export class RemoteShell extends Mw {
             AdbDaemonManager.assertMayRun(file, args);
         } catch (err) {
             // The window shows this. The error's own message is not for the user: it holds the command and a path.
-            this.ws.close(SHELL_FAILED, closeReason(`the shell cannot start: ${adbFailureReason(err)}`));
+            this.ws.close(SHELL_FAILED, closeReason(adbFailureReason(err)));
             throw err;
         }
         const term = handle.pty.spawn(file, args, {
