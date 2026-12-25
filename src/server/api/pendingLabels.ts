@@ -231,7 +231,12 @@ export function holdName(
     now: number = Date.now(),
 ): PendingLabel {
     for (const [key, byUser] of [...pending]) {
-        for (const [user, e] of [...byUser]) if (e.expiresAt <= now) leave(db, key, user, e, 'dropped');
+        for (const [user, e] of [...byUser]) {
+            // The user connects the device again whose connect failed: the scan
+            // offered them that name, and the device may be about to confirm it.
+            const again = user === userId && e.failed && e.advertised && e.advertised === typed.advertised;
+            if (e.expiresAt <= now && !again) leave(db, key, user, e, 'dropped');
+        }
     }
     const key = transportKey(address);
     const held = pending.get(key)?.get(userId);

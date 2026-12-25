@@ -142,10 +142,14 @@ const nameOf = (serial: string, user = IMPLICIT_ADMIN_ID) => Config.getInstance(
 const saveName = (serial: string, label: string): void =>
     Config.getInstance().db.devices.setLabel(IMPLICIT_ADMIN_ID, serial, label);
 
-/** More than ten minutes pass, and the user connects something else with a name. */
-async function elevenMinutes(): Promise<void> {
+function elevenMinutesLater(): void {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(Date.now() + 11 * 60 * 1000);
+}
+
+/** More than ten minutes pass, and the user connects something else with a name. */
+async function elevenMinutes(): Promise<void> {
+    elevenMinutesLater();
     expect(await connect({ address: B, label: 'tv' })).toBe(200);
 }
 
@@ -255,6 +259,71 @@ describe('a failed connect from a hit, and the phone it advertised is read on an
         unplug(A);
         await poll();
         expect(nameOf(SERIAL)).toBe('old');
+    });
+});
+
+describe('a failed connect from a hit, connected again from it eleven minutes later with the box untouched', () => {
+    const NEW_PORT = '10.0.0.5:41234';
+
+    /** The first try, with the typed name; then the time passes. */
+    async function failedLongAgo(advertised: string, old?: string): Promise<void> {
+        setup();
+        if (old) saveName(advertised, old);
+        await connectFails({ address: A, serial: advertised, label: 'typed' });
+        expect(nameOf(advertised)).toBe('typed');
+        elevenMinutesLater();
+    }
+
+    /** The second try: the card sends no name, since the offered one was not touched. */
+    async function connectUntouched(address: string, advertised: string, answers: string): Promise<void> {
+        plug(address, answers);
+        expect(await connect({ address, serial: advertised })).toBe(200);
+        await poll();
+        await waitFor(() => expect(serialReadOn(address)).toBe(answers));
+    }
+
+    for (const [port, address] of [
+        ['the same port', A],
+        ['a new port', NEW_PORT],
+    ] as const) {
+        for (const old of ['old', undefined]) {
+            it(`${port}, ${old ? 'over an old name' : 'no name before'}: the typed name stays`, async () => {
+                await failedLongAgo(SERIAL, old);
+                await connectUntouched(address, SERIAL, SERIAL);
+                expect(nameOf(SERIAL)).toBe('typed');
+                await connect({ address: B, label: 'tv' });
+                expect(nameOf(SERIAL)).toBe('typed');
+            });
+        }
+    }
+
+    it('another device answers at the same port: it gets no name, and the old one is back', async () => {
+        await failedLongAgo(OTHER, 'old');
+        await connectUntouched(A, OTHER, SERIAL);
+        expect([nameOf(OTHER), nameOf(SERIAL)]).toEqual(['old', undefined]);
+    });
+
+    it('another device answers at a new port: it gets no name, and the old one is back with the next named connect', async () => {
+        await failedLongAgo(OTHER, 'old');
+        await connectUntouched(NEW_PORT, OTHER, SERIAL);
+        expect(nameOf(SERIAL)).toBeUndefined();
+        await connect({ address: B, label: 'tv' });
+        expect([nameOf(OTHER), nameOf(SERIAL)]).toEqual(['old', undefined]);
+    });
+
+    it('a hit of another device ends the wait', async () => {
+        await failedLongAgo(OTHER, 'old');
+        await connectUntouched(B, SERIAL, SERIAL);
+        expect([nameOf(OTHER), nameOf(SERIAL)]).toEqual(['old', undefined]);
+    });
+
+    it("another user's connect from the same hit ends the wait", async () => {
+        await failedLongAgo(SERIAL, 'old');
+        const db = Config.getInstance().db;
+        const second = db.users.create({ username: 'second', role: 'user', passwordHash: null }).id;
+        currentUser.id = second;
+        await connectUntouched(A, SERIAL, SERIAL);
+        expect([nameOf(SERIAL), nameOf(SERIAL, second)]).toEqual(['old', undefined]);
     });
 });
 
