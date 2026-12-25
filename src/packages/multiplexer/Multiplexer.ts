@@ -1,7 +1,6 @@
 import Util from '../../app/Util';
 import { closeReason } from '../../common/closeReason';
 import { TypedEmitter } from '../../common/TypedEmitter';
-import { ErrorEventClass } from './ErrorEventClass';
 import { Message } from './Message';
 import { MessageType } from './MessageType';
 
@@ -81,6 +80,10 @@ export class Multiplexer extends TypedEmitter<MultiplexerEvents> implements WebS
             this.channels.clear();
         };
 
+        // Throws for a message it cannot read. The server closes the connection
+        // then (services/connectionGuard.ts). In a page the browser logs the error
+        // and the message is skipped: each message stands alone, so the next one
+        // is read as usual, and closing would end the user's shells and listings.
         const onMessageHandler = (event: MessageEvent) => {
             const { data } = event;
             const message = Message.parse(data);
@@ -164,10 +167,8 @@ export class Multiplexer extends TypedEmitter<MultiplexerEvents> implements WebS
                     }
                     break;
                 }
-                default: {
-                    const error = new Error(`Unsupported message type: ${message.type}`);
-                    this.dispatchEvent(new ErrorEventClass('error', { error }));
-                }
+                default:
+                    throw new Error(`Unsupported message type: ${message.type}`);
             }
         };
 

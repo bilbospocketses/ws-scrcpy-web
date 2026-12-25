@@ -871,7 +871,28 @@ In production (MSI/AppImage), the Rust launcher (`ws-scrcpy-web-launcher.exe`) s
 3. **Multiplexed middleware** (registered on `WebsocketMultiplexer`):
    - `HostTracker` -- announces the local device tracker (this server only; there are no remote hosts)
    - `DeviceTracker` -- ADB device list broadcast
-   - `RemoteShell` -- terminal access via node-pty (messages: `start`, `resize`, `stop`)
+   - `RemoteShell` -- terminal access via node-pty (messages: `start`, `resize`, `stop`). Keystrokes share the channel
+     with these messages, so after `start` only a text frame with a control message's whole shape (a numeric `id`,
+     `type: "shell"` and a known `data.type`) is acted on; everything else is typed into the terminal as sent, a binary
+     frame as a `Buffer` (node-pty on Windows cannot write the `ArrayBuffer` a multiplexed channel delivers). Rows and
+     columns must be integers from 1 to 1000: a bad `resize` is ignored, a bad `start` value becomes 80 columns or 24
+     rows, and a second `start` is ignored and logged. A `resize` that arrives before the terminal's first output is held
+     until then (the latest wins), because node-pty on Windows would run it inside its own data event, where a throw ends
+     the server. Input is held until the device's first text, because adb discards what it finds when it switches its
+     terminal to raw mode. `FirstText.ts` finds that text. Blanks, control codes and escape sequences are not text (on
+     Windows the console prints some of its own first), nor are adb's own lines that start with `* daemon` or
+     `adb server version (`, which it prints when it has to start its server or replace one of another version. Output
+     can be cut anywhere, so an unfinished sequence or line is kept for the next piece; a sequence that has not ended
+     after 4 KiB ends the hold. The hold ends after 5 s or 64 KiB of input at the latest. Every one of these ends types
+     what is held; only the end of the shell drops it. One frame is never held: the terminal's own answer to a device
+     attributes question (`ESC [ ? digits c`), as a console host may wait for it. The shell window ends a shell by
+     closing its channel; `stop` is still accepted, for a page loaded before that changed. The terminal is killed at most once, in any order of `stop`, closed connection and process exit. After
+     the process has exited it is killed on Windows only, where node-pty stops its output worker thread only in `kill()`.
+     That `kill()` also signals the pid, up to 5 s later, when it may belong to another process; this is accepted, because
+     nothing else stops the worker. Elsewhere `kill()` does nothing but signal the pid, so it is skipped. Measured on
+     Windows 11 build 26300 with node-pty 1.1.0: the console writes 16 bytes of its own even for a program that prints
+     nothing, so a `kill()` that node-pty queued for the first output still runs, and leaves no process or worker behind;
+     a `kill()` after a natural exit ends the worker, but the console host (`conhost.exe`) stays until the server stops
    - `FileListing` -- file manager operations
 
 **Graceful shutdown** (`gracefulShutdown()` in `index.ts`, its steps in `runGracefulShutdown()` in
@@ -943,12 +964,14 @@ All middleware extends `Mw` (base class):
 ```typescript
 export abstract class Mw {
     static processRequest(ws: WS, params: RequestParameters): Mw | undefined;
-    protected abstract onSocketMessage(event: WS.MessageEvent): void;
+    protected abstract onSocketMessage(event: WS.MessageEvent): void | Promise<void>;
     public release(): void;
 }
 ```
 
 The `WebSocketServer` iterates registered `MwFactory` objects and calls `processRequest()` for each incoming WebSocket. The first factory that returns a non-undefined `Mw` instance claims the connection.
+
+A connection that sends an unreadable message is closed with code 4400 (`src/server/services/connectionGuard.ts`): a handler throws or rejects for such a message, and nothing else. The log gets one line per connection, with the size of the message and never its content. A handler catches its own failures on a message it could read, such as a shell that cannot start, because a multiplexed connection carries other channels too. In a page the multiplexer skips a message it cannot read, and the browser logs the error.
 
 ### 9.3 ScrcpyConnection Lifecycle
 
@@ -1424,7 +1447,7 @@ Rendered by `DeviceTracker` via WebSocket updates from `ControlCenter`. The serv
 
 2. **"opens in overlay" section** -- all action buttons in a single section. All modals use native `<dialog>` with `.showModal()` via the `Modal` base class (`src/app/ui/Modal.ts`):
    - `configure stream` -- codec/encoder selection modal (own line). Escape, backdrop click, and X all dismiss.
-   - `shell` -- ADB shell terminal modal (xterm.js + node-pty). Escape and backdrop click blocked (both are valid terminal actions). X button shows "End the shell session?" confirmation when a session is active. Wider sizing (`clamp(500px, 90vw, 1600px)`) and taller (`min-height: 600px`). Red resize warning between header and terminal. Server supports `resize` message type for PTY dimension updates via `ResizeObserver`.
+   - `shell` -- ADB shell terminal modal (xterm.js + node-pty). Escape and backdrop click blocked (both are valid terminal actions). X button shows "End the shell session?" confirmation when a session is active. Wider sizing (`clamp(500px, 90vw, 1600px)`) and taller (`min-height: 600px`). A `ResizeObserver` on the terminal's container fits xterm to it and sends a `resize` message when the rows or columns changed; the server resizes the PTY to match (`RemoteShell`, §9.1). The body's height is fixed for now, so in practice only the columns change.
    - `list files` -- opens ListFilesModal: modern file browser inside a native `<dialog>`. Breadcrumb path navigation with clickable segments, sortable columns (name/size/date, dirs always first), selection with checkboxes and select-all, bulk operations in footer (upload/delete/download), single-file actions on hover (download/delete), drag-and-drop upload with progress rows, configurable icon sizes (16-32px via localStorage preference with picker on first open), 6 SVG file type icons (folder/file/image/video/audio/text), client-side filename filter, delete via `POST /api/devices/files/delete` REST endpoint with always-confirm. Uses two-level multiplexing: root mux → FSLS channel → command sub-channels (STAT/LIST/RECV). Escape, backdrop, and X all dismiss; confirm if transfers active. Header includes a size-picker button (via `Modal.addHeaderButton()`) alongside the theme toggle. Row layout: `[check][icon][name][actions][size][date]` — the actions column is a reserved-width container (`calc(var(--file-icon-size) * 2 + 20px)`) with `visibility: hidden`/`visible` children so size/date never shift on hover or between file rows (2 buttons) and folder rows (1 button). Action buttons are SVGs sized via `--file-icon-size`, matching the file-type icons. The column header is `position: sticky; top: 0` inside the scrollable `.list-files-body` (with a matching inner `.list-files-rows` container) so the header and rows share the same scroll viewport width — prevents column mis-alignment when a scrollbar appears.
    - `connect` -- opens ConnectModal: full stream experience (video + toolbar + audio + UHID + touch) inside a native `<dialog>`. Uses the codec, encoder and audio settings saved for the device in the configure stream modal, checked against a fresh device probe (8.2); with no saved codec, or one the device can no longer encode, it auto-detects the best codec/encoder. Escape and backdrop blocked (UHID keyboard capture). X button disconnects. Home page stays visible behind dimmed backdrop. `StreamClientScrcpy` renders into the modal body via a `container` parameter instead of `document.body`. Two entry paths: "configure stream" → pick settings → "connect" opens ConnectModal; or "connect" directly with the saved or auto-detected settings.
 
@@ -1664,11 +1687,12 @@ All 12 server-side files use the Logger. No raw `console.log` or `console.error`
 | `DeviceProbe.ts` | `DeviceProbe` | Encoder/display probing |
 | `Utils.ts` | `Server` | Network interface listing |
 | `WebSocketServer.ts` | `WebSocket Server {tcp:PORT}` | WS server stop |
+| `connectionGuard.ts` | `Connection` | A connection closed for an unreadable message |
 | `WebsocketMultiplexer.ts` | `WebsocketMultiplexer` | Service init failures |
 | `ControlCenter.ts` | `ControlCenter` | Device list errors, init failures |
 | `Device.ts` | Per-device tag | Max update attempts reached |
-| `DeviceTracker.ts` | `DeviceTracker` | Command parse errors |
-| `RemoteShell.ts` | `RemoteShell` | Shell message parse errors |
+| `DeviceTracker.ts` | `DeviceTracker` | Commands that fail |
+| `RemoteShell.ts` | `RemoteShell` | A shell that cannot start, an ignored second `start`, a failed write, resize or kill |
 | `FileListing.ts` | `FileListing` | Invalid messages, wrong commands |
 | `FilePushReader.ts` | `FilePushReader` | Push errors |
 

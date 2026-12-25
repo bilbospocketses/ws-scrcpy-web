@@ -500,14 +500,6 @@ dialog.modal.shell-modal .modal-frame {
     max-height: 90vh;
 }
 
-dialog.modal .shell-warning {
-    padding: 4px 1rem;
-    font-size: 11px;
-    color: var(--danger-color);
-    border-bottom: 1px solid var(--modal-divider);
-    flex-shrink: 0;
-}
-
 dialog.modal.shell-modal .modal-body {
     padding: 0;
     background: #000;

@@ -12,10 +12,52 @@ import { Logger } from '../../Logger';
 import { Mw, type RequestParameters } from '../../mw/Mw';
 import { getNodePty } from '../../NodePtyResolver';
 import { closeReason } from '../../util/closeReason';
+import { FirstText } from './FirstText';
 
 const OS_WINDOWS = os.platform() === 'win32';
 const USE_BINARY = !OS_WINDOWS;
 const EVENT_TYPE_SHELL = 'shell';
+const CONTROL_TYPES: ReadonlySet<unknown> = new Set<XtermClientMessage['type']>(['start', 'resize', 'stop']);
+
+const DEFAULT_COLS = 80;
+const DEFAULT_ROWS = 24;
+const MAX_TERMINAL_SIDE = 1000;
+
+/** How long, and how much of, what the user types is held for the device's first text. */
+const INPUT_HOLD_MS = 5_000;
+const INPUT_HOLD_LENGTH = 64 * 1024;
+
+/**
+ * The terminal's own answer when it is asked for its device attributes
+ * (`ESC [ c`). No key sends it. It is never held: newer Windows console hosts
+ * are said to ask at their start and to wait for it before they start adb.
+ * Unproven: the host measured here, Windows 11 build 26300, does not ask.
+ */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: the answer starts with ESC
+const DEVICE_ATTRIBUTES = /^\x1b\[\?\d+(?:;\d+)*c$/;
+
+/** Whether a value off the wire is a usable number of rows or columns. */
+function isTerminalSide(value: unknown): value is number {
+    return Number.isInteger(value) && (value as number) >= 1 && (value as number) <= MAX_TERMINAL_SIDE;
+}
+
+/**
+ * A frame as node-pty can write it. On Windows it hands the data to
+ * net.Socket.write as it is, which throws for a bare ArrayBuffer, the type every
+ * binary frame of a multiplexed channel has.
+ */
+function toTerminalInput(frame: WS.Data | ArrayBufferView): string | Buffer {
+    if (typeof frame === 'string') {
+        return frame;
+    }
+    if (Array.isArray(frame)) {
+        return Buffer.concat(frame);
+    }
+    if (ArrayBuffer.isView(frame)) {
+        return Buffer.from(frame.buffer, frame.byteOffset, frame.byteLength);
+    }
+    return Buffer.from(frame);
+}
 
 // #29 — allowlist of environment variables the device-shell PTY (the adb client
 // + the terminal) legitimately needs. Everything else in the server's
@@ -81,6 +123,21 @@ export class RemoteShell extends Mw {
     private static readonly log = Logger.for('RemoteShell');
     private term?: IPty | undefined;
     private initialized = false;
+    // node-pty on Windows queues a resize made before the first output and runs
+    // it later, inside its own data event, where a throw (the process has
+    // already exited) is an uncaught exception and ends the server. So the
+    // latest size waits here until that output has been handled.
+    private awaitingFirstOutput = false;
+    private heldSize: { cols: number; rows: number } | undefined;
+    // adb throws away input it finds when it switches its terminal to raw mode,
+    // so what is typed before that waits here. The device's first text is the
+    // sign that it is done; the first output of all is not, as on Windows that is
+    // the console's own. Undefined once the shell takes input.
+    private heldInput: Array<string | Buffer> | undefined;
+    private heldLength = 0;
+    private holdTimer: NodeJS.Timeout | undefined;
+    /** Looks for that text; undefined once it is found. */
+    private firstText: FirstText | undefined;
     private timeoutString: NodeJS.Timeout | null = null;
     private timeoutBuffer: NodeJS.Timeout | null = null;
     private terminated = false;
@@ -111,7 +168,8 @@ export class RemoteShell extends Mw {
             throw new Error(`node-pty not available: ${handle?.reason ?? 'resolver did not run'}`);
         }
         const env = buildShellEnv();
-        const { cols = 80, rows = 24 } = params;
+        const cols = isTerminalSide(params.cols) ? params.cols : DEFAULT_COLS;
+        const rows = isTerminalSide(params.rows) ? params.rows : DEFAULT_ROWS;
         const cwd = process.cwd();
         // v0.1.12: resolve adb via Config.adbPath instead of bare 'adb.exe'.
         // Same family of bug as the v0.1.4 AdbClient bare-'adb' issue and
@@ -136,14 +194,46 @@ export class RemoteShell extends Mw {
             env,
             encoding: null,
         });
-        AdbDaemonManager.track(term, new Promise<void>((resolve) => term.onExit(() => resolve())));
+        // Through endTerminal, so that the stop of adb, a release and the exit end it once
+        // between them: on Windows a second kill can close the same console twice.
+        AdbDaemonManager.track(
+            { pid: term.pid, kill: () => this.endTerminal() },
+            new Promise<void>((resolve) => term.onExit(() => resolve())),
+        );
         const send = USE_BINARY ? this.bufferUtf8(5) : this.buffer(5);
         // @ts-expect-error node-pty docs are incorrect for `encoding: null` — data is actually a Buffer, not a string
         term.onData(send);
+        this.awaitingFirstOutput = true;
+        this.heldInput = [];
+        this.firstText = new FirstText();
+        // A shell that prints nothing must still take input.
+        this.holdTimer = setTimeout(() => this.typeHeldInput(), INPUT_HOLD_MS);
+        // Both wait for a microtask: node-pty turns ready in a later listener of this same event.
+        term.onData((data) => {
+            if (this.awaitingFirstOutput) {
+                this.awaitingFirstOutput = false;
+                queueMicrotask(() => this.applyHeldSize());
+            }
+            if (this.firstText?.begunBy(data)) {
+                this.firstText = undefined;
+                queueMicrotask(() => this.typeHeldInput());
+            }
+        });
         term.onExit(({ exitCode: code }) => {
-            // First, so that no release kills it now: its pid may belong to
-            // another process by then.
-            this.term = undefined;
+            if (OS_WINDOWS) {
+                // Only kill() makes node-pty stop the worker thread that reads the
+                // console's output; an exit by itself leaves it running (measured
+                // on Windows 11 build 26300, node-pty 1.1.0). The console host
+                // process stays either way, until this server ends. kill() also
+                // signals the pid here, up to 5 s later, when it may belong to
+                // another process: accepted, as nothing else stops the worker.
+                this.endTerminal();
+            } else {
+                // Here kill() does nothing but signal the pid, so the same risk
+                // would buy nothing.
+                this.term = undefined;
+                this.takeHeldInput();
+            }
             if (code === 0) {
                 this.closeCode = 1000;
             } else {
@@ -159,24 +249,79 @@ export class RemoteShell extends Mw {
         return term;
     }
 
-    protected onSocketMessage(event: WS.MessageEvent): void {
-        if (this.initialized) {
-            if (!this.term) {
-                return;
-            }
-            this.term.write(event.data as string);
-            return;
+    protected onSocketMessage(event: WS.MessageEvent): void | Promise<void> {
+        if (!this.initialized) {
+            return this.handleMessage(JSON.parse(event.data.toString()) as Message);
         }
-        let data;
+        const control = RemoteShell.parseControl(event.data);
+        if (control) {
+            return this.handleMessage(control);
+        }
+        this.type(event.data);
+    }
+
+    /**
+     * Once the shell runs, the user's keystrokes and pastes share the channel
+     * with the client's control messages. Only a text frame with the whole shape
+     * of a control message is one; any other JSON is something the user typed.
+     */
+    private static parseControl(frame: WS.Data): Message | undefined {
+        if (typeof frame !== 'string' || !frame.startsWith('{') || !frame.endsWith('}')) {
+            return undefined;
+        }
+        let message: Partial<Message>;
         try {
-            data = JSON.parse(event.data.toString());
-        } catch (error: any) {
-            RemoteShell.log.error(error?.message);
+            message = JSON.parse(frame);
+        } catch {
+            return undefined;
+        }
+        const isControl =
+            typeof message.id === 'number' &&
+            message.type === EVENT_TYPE_SHELL &&
+            CONTROL_TYPES.has(message.data?.type);
+        return isControl ? (message as Message) : undefined;
+    }
+
+    /** Give the terminal what the user typed, once the shell takes input. */
+    private type(frame: WS.Data): void {
+        const input = toTerminalInput(frame);
+        if (input.length === 0) {
             return;
         }
-        this.handleMessage(data as Message).catch((error: Error) => {
-            RemoteShell.log.error(error.message);
-        });
+        if (!this.heldInput || (typeof input === 'string' && DEVICE_ATTRIBUTES.test(input))) {
+            this.writeInput(input);
+            return;
+        }
+        this.heldInput.push(input);
+        this.heldLength += input.length;
+        if (this.heldLength >= INPUT_HOLD_LENGTH) {
+            this.typeHeldInput();
+        }
+    }
+
+    private typeHeldInput(): void {
+        for (const input of this.takeHeldInput()) {
+            this.writeInput(input);
+        }
+    }
+
+    /** End the hold and hand over what it kept. */
+    private takeHeldInput(): Array<string | Buffer> {
+        const held = this.heldInput ?? [];
+        this.heldInput = undefined;
+        this.firstText = undefined;
+        clearTimeout(this.holdTimer);
+        return held;
+    }
+
+    private writeInput(input: string | Buffer): void {
+        // Before the first output node-pty on Windows queues the write too, out of
+        // reach of this catch, so the data must already be something it can write.
+        try {
+            this.term?.write(input);
+        } catch (error) {
+            RemoteShell.log.error(`write to the terminal failed: ${(error as Error).message}`);
+        }
     }
 
     private handleMessage = async (message: Message): Promise<void> => {
@@ -186,18 +331,52 @@ export class RemoteShell extends Mw {
         const data: XtermClientMessage = message.data as XtermClientMessage;
         const { type } = data;
         if (type === 'start') {
-            this.term = this.createTerminal(data);
+            if (this.initialized) {
+                RemoteShell.log.warn('ignoring a start message: the shell has already started');
+                return;
+            }
+            try {
+                this.term = this.createTerminal(data);
+            } catch (error) {
+                // The message was fine: only this shell fails, not the connection it shares.
+                RemoteShell.log.error((error as Error).message);
+                return;
+            }
             this.initialized = true;
         }
         if (type === 'resize') {
-            if (this.term && data.cols && data.rows) {
-                this.term.resize(data.cols, data.rows);
+            const { cols, rows } = data;
+            if (isTerminalSide(cols) && isTerminalSide(rows)) {
+                this.applySize(cols, rows);
             }
         }
         if (type === 'stop') {
             this.release();
         }
     };
+
+    private applySize(cols: number, rows: number): void {
+        if (!this.term) {
+            return;
+        }
+        if (this.awaitingFirstOutput) {
+            this.heldSize = { cols, rows };
+            return;
+        }
+        try {
+            this.term.resize(cols, rows);
+        } catch (error) {
+            RemoteShell.log.error(`resize to ${cols}x${rows} failed: ${(error as Error).message}`);
+        }
+    }
+
+    private applyHeldSize(): void {
+        const held = this.heldSize;
+        this.heldSize = undefined;
+        if (held) {
+            this.applySize(held.cols, held.rows);
+        }
+    }
 
     // string message buffering
     private buffer(timeout: number): (data: string) => void {
@@ -241,16 +420,41 @@ export class RemoteShell extends Mw {
         };
     }
 
+    /**
+     * Kill the terminal, once however often this runs. A second kill can close
+     * the same Windows console handle twice, so the terminal is taken first.
+     *
+     * node-pty on Windows queues a kill made before the first output. The console
+     * writes some bytes of its own even for a process that prints nothing, so
+     * that kill still runs: measured on Windows 11 build 26300, node-pty 1.1.0.
+     */
+    private endTerminal(): void {
+        const term = this.term;
+        this.term = undefined;
+        this.takeHeldInput();
+        if (!term) {
+            return;
+        }
+        try {
+            term.kill();
+        } catch (error) {
+            RemoteShell.log.error(`failed to end the terminal: ${(error as Error).message}`);
+        }
+    }
+
+    /**
+     * Runs more than once per session: closing a multiplexed channel emits its
+     * close event at once, which releases again, and a socket's own close can
+     * follow a `stop`.
+     */
     public override release(): void {
+        this.endTerminal();
         super.release();
         if (this.timeoutBuffer) {
             clearTimeout(this.timeoutBuffer);
         }
         if (this.timeoutString) {
             clearTimeout(this.timeoutString);
-        }
-        if (this.term) {
-            this.term.kill();
         }
     }
 }

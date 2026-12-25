@@ -7,6 +7,7 @@ import { AdbClient } from '../../AdbClient';
 import { Config } from '../../Config';
 import { Logger } from '../../Logger';
 import { assertSafeRemotePath } from '../../security/deviceInput';
+import { describeError, giveUpConnection, messageBytes } from '../../services/connectionGuard';
 import { closeReason } from '../../util/closeReason';
 
 enum State {
@@ -80,7 +81,11 @@ export class FilePushReader {
         this.release();
     }
 
-    private onMessage = async (event: MessageEvent): Promise<void> => {
+    private onMessage = (event: MessageEvent): void => {
+        this.handleMessage(event).catch((error) => giveUpConnection(this.channel, error, messageBytes(event.data)));
+    };
+
+    private handleMessage = async (event: MessageEvent): Promise<void> => {
         const command = CommandControlMessage.pushFileCommandFromData(new Uint8Array(event.data as ArrayBuffer));
 
         const { id, state } = command;
@@ -177,10 +182,8 @@ export class FilePushReader {
                         await this.adbClient.push(this.serial, this.tempFilePath, this.fileName);
                         this.sendResponse(FilePushResponseStatus.NO_ERROR);
                     } catch (error: any) {
-                        Logger.for('FilePushReader').error(
-                            `Push error (${this.serial} | ${this.fileName}):`,
-                            error.message,
-                        );
+                        // Not the file's name, nor the text of the error, which quotes it.
+                        Logger.for('FilePushReader').error(`Push error (${this.serial}):`, describeError(error));
                         this.closeWithError(FilePushResponseStatus.ERROR_OTHER, error.message);
                         return;
                     }

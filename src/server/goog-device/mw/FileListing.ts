@@ -3,6 +3,7 @@ import { ChannelCode } from '../../../common/ChannelCode';
 import type { Multiplexer } from '../../../packages/multiplexer/Multiplexer';
 import { Logger } from '../../Logger';
 import { Mw } from '../../mw/Mw';
+import { describeError } from '../../services/connectionGuard';
 import { closeReason } from '../../util/closeReason';
 import { AdbUtils } from '../AdbUtils';
 import { FilePushReader } from '../filePush/FilePushReader';
@@ -67,8 +68,9 @@ export class FileListing extends Mw {
                 offset += 4;
                 const pathBuffer = data.slice(offset, offset + length);
                 const pathString = new TextDecoder().decode(pathBuffer);
-                FileListing.handle(cmd, serial, pathString, channel).catch((error: Error) => {
-                    FileListing.log.error(error.message);
+                FileListing.handle(cmd, serial, pathString, channel).catch((error) => {
+                    // Not the text of the error: it quotes the path.
+                    FileListing.log.error(`${cmd} on ${serial} failed (${describeError(error)})`);
                 });
                 break;
             }
@@ -76,7 +78,7 @@ export class FileListing extends Mw {
                 FilePushReader.handle(serial, channel);
                 break;
             default:
-                FileListing.log.error(`Invalid message. Wrong command (${cmd})`);
+                FileListing.log.error(`Invalid message. Wrong command (${data.length} bytes)`);
                 channel.close(4001, closeReason(`Invalid message. Wrong command (${cmd})`));
                 break;
         }
