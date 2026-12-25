@@ -910,7 +910,17 @@ In production (MSI/AppImage), the Rust launcher (`ws-scrcpy-web-launcher.exe`) s
      nothing else stops the worker. Elsewhere `kill()` does nothing but signal the pid, so it is skipped. Measured on
      Windows 11 build 26300 with node-pty 1.1.0: the console writes 16 bytes of its own even for a program that prints
      nothing, so a `kill()` that node-pty queued for the first output still runs, and leaves no process or worker behind;
-     a `kill()` after a natural exit ends the worker, but the console host (`conhost.exe`) stays until the server stops
+     a `kill()` after a natural exit ends the worker, but the console host (`conhost.exe`) stays until the server stops.
+     `RemoteShell` also listens for errors where node-pty leaves them unheard, from right after the spawn: on the output
+     socket, through the terminal's own `on('error')`, and on Windows on the input socket and on the worker that reads the
+     console's output. Measured, with the same versions: a large input still on its way when a shell was closed failed
+     with `EOF`. The output and its worker are covered from reading node-pty's source; no run has shown them to fail. The
+     log gets the code of the error, once per shell. `EIO` and `EAGAIN` of the output are left alone, as `EIO` comes with
+     every ordinary exit on Linux. If the shell still runs (our own end has not taken the terminal, and no exit event is
+     on its way), it is closed with code 4501, and its window shows the reason; of the measured rounds only the one in
+     which the probe itself ended the console host had that. What is read on Windows is private (`_agent.inSocket`,
+     `_agent._conoutSocketWorker._worker`, `_agent.exitCode`); a node-pty without one of the first two gets a warning in
+     the log and a shell that works without that listener
    - `FileListing` -- file manager operations. `AdbUtils.pipeReadDirToStream` takes the names from `AdbClient.shellRaw`, not `shell`, which trims: a name may start or end with a space. `stat` is asked about each name itself; for a link, `statTarget` asks where it leads (`stat -L`, or the device's shell where `stat` has no `-L`), and the `DENT` carries that mode, size and mtime after the name, where a browser that does not know of them does not look. `ls` exits non-zero when one name cannot be read: if everything on its stderr is an `ls:` line and there are names, they are sent, then a `PART` frame (ours, not adb's; laid out as a `FAIL`) with the first reason. Any other failure is a `FAIL`. Its text comes from `adbFailureReason` (`src/server/adbFailure.ts`), which takes the command's stderr; an `AdbExecError`'s message holds the command and the server's paths and goes to the log only. `FilePushReader` refuses an upload whose name is a folder on the device. It answers `START` when its temporary file is open and each `APPEND` when the piece is written; an error of that file fails this upload once (`onTempError`), and `FINISH` pushes only what `end()` reports as whole. A `RECV` first asks the device to open the file and for its size (`askFile`), because `adb exec-out` has neither a second stream nor an exit code: what `cat` complains about would pass for the file. `readFile` then has the command write `cat`'s exit code behind a random mark after the content, and compares the bytes with the size: more is a file being written, fewer fails, except for a file without blocks, which the kernel makes up as it is read (`/proc`, `/sys`). Over 50 MB is refused before it is read, since the server holds the whole file
 
 **Graceful shutdown** (`gracefulShutdown()` in `index.ts`, its steps in `runGracefulShutdown()` in
@@ -1711,7 +1721,7 @@ All 12 server-side files use the Logger. No raw `console.log` or `console.error`
 | `ControlCenter.ts` | `ControlCenter` | Device list errors, init failures |
 | `Device.ts` | Per-device tag | Max update attempts reached |
 | `DeviceTracker.ts` | `DeviceTracker` | Commands that fail |
-| `RemoteShell.ts` | `RemoteShell` | A shell that cannot start, an ignored second `start`, a failed write, resize or kill |
+| `RemoteShell.ts` | `RemoteShell` | A shell that cannot start, an ignored second `start`, a failed terminal, write, resize or kill |
 | `FileListing.ts` | `FileListing` | Invalid messages, wrong commands |
 | `FilePushReader.ts` | `FilePushReader` | Push errors |
 

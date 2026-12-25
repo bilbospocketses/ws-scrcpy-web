@@ -3,6 +3,7 @@ import { AttachAddon } from '@xterm/addon-attach';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
 import { ChannelCode } from '../../../common/ChannelCode';
+import { SHELL_FAILED } from '../../../common/ShellCloseCode';
 import { Multiplexer } from '../../../packages/multiplexer/Multiplexer';
 import type { MessageXtermClient } from '../../../types/MessageXtermClient';
 import { ManagerClient } from '../../client/ManagerClient';
@@ -122,15 +123,20 @@ export class ShellModal extends Modal {
     // modal open with an uncaught error. Mirrors ConnectModal's onError UI.
     private showConnectError(err: unknown): void {
         console.error('[ShellModal]', err);
+        this.showMessage(`connection failed: ${err instanceof Error ? err.message : String(err)}`);
+        // Close after 4s (long enough to read, short enough not to feel stuck).
+        this.closeAfter(4000);
+    }
+
+    /** Text in the place of the terminal. */
+    private showMessage(text: string): void {
         const errorEl = document.createElement('div');
         errorEl.className = 'shell-modal-error';
-        errorEl.textContent = `connection failed: ${err instanceof Error ? err.message : String(err)}`;
+        errorEl.textContent = text;
         errorEl.style.cssText =
             'padding: 24px; color: #f06c75; font-family: monospace; font-size: 14px; text-align: center;';
         this.bodyEl.innerHTML = '';
         this.bodyEl.appendChild(errorEl);
-        // Close after 4s (long enough to read, short enough not to feel stuck).
-        this.closeAfter(4000);
     }
 
     private connect(terminalContainer: HTMLElement): void {
@@ -195,9 +201,18 @@ export class ShellModal extends Modal {
                 failBeforeOpen(event);
                 return;
             }
+            // Nothing runs any more, so × has nothing to ask. The observer goes
+            // first: for a shell that has not started, a resize starts one.
+            this.resizeObserver?.disconnect();
+            this.resizeObserver = undefined;
+            this.fitAddon = undefined;
+            this.shellStarted = false;
             if (this.term) {
                 this.term.dispose();
                 this.term = undefined;
+            }
+            if (event.code === SHELL_FAILED) {
+                this.showMessage(event.reason);
             }
         });
     }

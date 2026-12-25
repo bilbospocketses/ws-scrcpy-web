@@ -19,7 +19,7 @@ import {
     resolveHitIdentity,
     scanAddressFor,
 } from '../network/scanIdentity';
-import { assertDeletablePaths, isConnectAddress } from '../security/deviceInput';
+import { assertDeletablePaths, isConnectAddress, serialInLog } from '../security/deviceInput';
 import { describeError } from '../services/connectionGuard';
 import { inContainer } from './containerGuard';
 import { deviceKeyFor, SERIAL_RETRY_AFTER_S, SERIAL_WAIT_MS } from './deviceKeyFor';
@@ -474,10 +474,10 @@ export class DeviceDiscoveryApi {
                         const failure = deleteFailure(filePath, answer);
                         if (failure === undefined) continue;
                         // Neither the path nor the answer, which quotes it.
-                        log.error(`delete failed (${udid}): the device did not delete it`);
+                        log.error(`delete failed (${serialInLog(udid)}): the device did not delete it`);
                         errors.push({ path: filePath, error: failure });
                     } catch (err) {
-                        log.error(`delete failed (${udid}): ${describeError(err)}`);
+                        log.error(`delete failed (${serialInLog(udid)}): ${describeError(err)}`);
                         errors.push({ path: filePath, error: adbFailureReason(err) });
                     }
                 }

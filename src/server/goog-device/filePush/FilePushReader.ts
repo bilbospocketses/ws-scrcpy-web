@@ -7,7 +7,7 @@ import { AdbClient } from '../../AdbClient';
 import { adbFailureReason } from '../../adbFailure';
 import { Config } from '../../Config';
 import { Logger } from '../../Logger';
-import { assertSafeRemotePath, shArg } from '../../security/deviceInput';
+import { assertSafeRemotePath, serialInLog, shArg } from '../../security/deviceInput';
 import { describeError, giveUpConnection, messageBytes } from '../../services/connectionGuard';
 import { closeReason } from '../../util/closeReason';
 
@@ -204,7 +204,10 @@ export class FilePushReader {
                         this.sendResponse(FilePushResponseStatus.NO_ERROR);
                     } catch (error: any) {
                         // Not the file's name, nor the text of the error, which quotes it.
-                        Logger.for('FilePushReader').error(`Push error (${this.serial}):`, describeError(error));
+                        Logger.for('FilePushReader').error(
+                            `Push error (${serialInLog(this.serial)}):`,
+                            describeError(error),
+                        );
                         this.closeWithError(FilePushResponseStatus.ERROR_OTHER, adbFailureReason(error));
                         return;
                     }
@@ -236,7 +239,7 @@ export class FilePushReader {
     /** The temp folder is full, not writable, or gone: this upload fails, once, and nothing else does. */
     private onTempError = (error: NodeJS.ErrnoException): void => {
         if (this.disposed) return;
-        Logger.for('FilePushReader').error(`Temp file error (${this.serial}):`, describeError(error));
+        Logger.for('FilePushReader').error(`Temp file error (${serialInLog(this.serial)}):`, describeError(error));
         // `ENOSPC: no space left on device, write`, or with the server's own path at the end.
         const [, reason = 'it could not be written'] = /^E[A-Z0-9]+: ([^,]+)/.exec(error.message) ?? [];
         this.closeWithError(

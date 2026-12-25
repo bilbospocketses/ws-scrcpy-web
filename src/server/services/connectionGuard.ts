@@ -27,7 +27,7 @@ export function describeError(error: unknown): string {
         return typeof error;
     }
     const { code, kind } = error as NodeJS.ErrnoException & { kind?: unknown };
-    // How a call of adb ended: `timeout`, `spawn`, `exit` or `unknown`.
+    // How a call of adb ended: its `AdbExecErrorKind`.
     const adb = error.name === 'AdbExecError' ? String(kind) : undefined;
     const place = error.stack?.replace(error.message, () => '').match(/^\s+at .*$/m)?.[0];
     return [error.name, adb, code, place?.trim()].filter(Boolean).join(' ');

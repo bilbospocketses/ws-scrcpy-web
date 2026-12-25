@@ -83,7 +83,7 @@ class SocketEnd extends EventTarget {
 
 let browser: SocketEnd;
 let modal: ShellModal;
-let exit: (event: { exitCode: number }) => void;
+let exitListeners: Array<(event: { exitCode: number }) => void>;
 const kill = vi.fn();
 let consoleError: ReturnType<typeof vi.spyOn>;
 
@@ -104,13 +104,14 @@ beforeEach(async () => {
         },
     );
     kill.mockReset();
+    exitListeners = [];
     fake.spawn.mockReset().mockReturnValue({
         kill,
         write() {},
         resize() {},
         onData() {},
-        onExit(listener: typeof exit) {
-            exit = listener;
+        onExit(listener: (typeof exitListeners)[number]) {
+            exitListeners.push(listener);
         },
     });
 
@@ -164,7 +165,7 @@ describe('closing the shell window', () => {
     });
 
     it('stays quiet after the shell has ended by itself', async () => {
-        exit({ exitCode: 0 });
+        for (const listener of exitListeners) listener({ exitCode: 0 });
         await settle();
         kill.mockClear();
 

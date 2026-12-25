@@ -24,6 +24,12 @@ export function isValidSerial(serial: unknown): serial is string {
     return typeof serial === 'string' && serial.length > 0 && !serial.startsWith('-') && SERIAL_RE.test(serial);
 }
 
+/** A serial as it may stand in a log: itself when it can be one, else only its length. */
+export function serialInLog(serial: string): string {
+    const { length } = serial;
+    return isValidSerial(serial) ? serial : `(no serial: ${length} characters)`;
+}
+
 /** Return the serial when valid, otherwise throw. */
 export function assertSerial(serial: unknown): string {
     if (!isValidSerial(serial)) {

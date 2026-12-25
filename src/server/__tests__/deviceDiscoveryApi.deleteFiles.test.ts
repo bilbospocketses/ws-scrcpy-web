@@ -8,6 +8,7 @@ import { DeviceDiscoveryApi } from '../api/DeviceDiscoveryApi';
 import { Config } from '../Config';
 import { EnvName } from '../EnvName';
 import { deleteCommand } from '../goog-device/deleteOnDevice';
+import { Logger } from '../Logger';
 import { makeReqRes } from './helpers/httpMock';
 
 // The CONFIG_PATH + DEPS_PATH harness of deviceDiscoveryApi.connect.test.ts.
@@ -47,6 +48,25 @@ describe('DeviceDiscoveryApi /api/devices/files/delete', () => {
             success: false,
             errors: [{ path: '/system/a', error: 'rm: /system/a: Read-only file system' }],
         });
+    });
+
+    it.each<[string, () => Promise<string>]>([
+        ['is not confirmed', async () => 'rm: /sdcard/private: no'],
+        ['fails', () => Promise.reject(new Error('rm /sdcard/private'))],
+    ])('a delete that %s: the log has neither the path nor a serial that cannot be one', async (_what, answer) => {
+        setup();
+        vi.spyOn(AdbClient.prototype, 'shell').mockImplementation(answer);
+        const logged = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => {});
+        for (const udid of ['serial-1', 'no\nserial']) {
+            const r = makeReqRes('POST', '/api/devices/files/delete', { udid, paths: ['/sdcard/private'] });
+            await new DeviceDiscoveryApi().handle(r.req, r.res);
+        }
+        const lines = logged.mock.calls.map((args) => args.join(' '));
+        expect(lines).toEqual([
+            expect.stringContaining('delete failed (serial-1)'),
+            expect.stringContaining('delete failed ((no serial: 9 characters))'),
+        ]);
+        expect(lines.join()).not.toContain('private');
     });
 
     it('deletes the very names it was given, a space at either end included', async () => {
