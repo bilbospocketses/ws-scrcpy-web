@@ -856,7 +856,10 @@ starts one. (`adb --version`, which the Dependencies panel reads, is not refused
 this also keeps `adb.exe` free during the file swap. A client that was just starting at that moment could still start a
 server, so `AdbDaemonManager.stopServer()` waits up to 1 s for the clients already running to end, terminals included, kills
 those that have not, waits for their exit, and then runs `kill-server` a second time. A client that does not end within a
-second of the kill is logged as an error with its pid, and the stop goes on. Before this, the next 5 s device poll started adb again after every stop.
+second of the kill is logged as an error with its pid, and the stop goes on. A shutdown does all this also when the server
+believes adb is down already, as long as one of its own adb clients is running: a terminal opened right after an adb update
+has started adb by itself, and the stop of an adb update may still be waiting for its clients. Closing the window of a
+terminal that has ended does not kill it again. Before `keepStopped()`, the next 5 s device poll could start adb again after a stop.
 
 **What ends with the process.** `ControlCenter.release()` clears its poll timer and releases its devices, whose retries of a
 failed read run for minutes. There is one start and one timer however many callers `init()` has: the service start and the

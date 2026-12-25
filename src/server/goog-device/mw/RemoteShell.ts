@@ -79,7 +79,7 @@ export function buildShellEnv(source: NodeJS.ProcessEnv = process.env): Record<s
 export class RemoteShell extends Mw {
     public static readonly TAG = 'RemoteShell';
     private static readonly log = Logger.for('RemoteShell');
-    private term?: IPty;
+    private term?: IPty | undefined;
     private initialized = false;
     private timeoutString: NodeJS.Timeout | null = null;
     private timeoutBuffer: NodeJS.Timeout | null = null;
@@ -141,6 +141,9 @@ export class RemoteShell extends Mw {
         // @ts-expect-error node-pty docs are incorrect for `encoding: null` — data is actually a Buffer, not a string
         term.onData(send);
         term.onExit(({ exitCode: code }) => {
+            // First, so that no release kills it now: its pid may belong to
+            // another process by then.
+            this.term = undefined;
             if (code === 0) {
                 this.closeCode = 1000;
             } else {

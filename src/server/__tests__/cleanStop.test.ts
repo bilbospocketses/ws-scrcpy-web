@@ -25,6 +25,12 @@ const h = vi.hoisted(() => ({
     kills: [] as string[],
     /** When true, a kill does nothing. */
     unkillable: false,
+    /** How long after a kill the process ends. */
+    exitTakesMs: 0,
+    /** When set, a file download waits for it before it reaches the server. */
+    holdDownload: undefined as Promise<void> | undefined,
+    /** Every adb process, as `run`, `kill` and `exit`, in the order it happened. */
+    timeline: [] as string[],
     devices: '',
     failDevices: false,
 }));
@@ -46,6 +52,7 @@ vi.mock('child_process', async (importOriginal) => {
             return { stdout: '', stderr: '' };
         }
         if (command === 'start-server') await Promise.race([h.holdStart, killed]);
+        if (args[2] === 'exec-out') await Promise.race([h.holdDownload, killed]);
         if (command === 'devices') {
             await Promise.race([h.holdDevices, killed]);
             if (h.failDevices) throw Object.assign(new Error('adb: protocol fault'), { code: 1 });
@@ -55,6 +62,8 @@ vi.mock('child_process', async (importOriginal) => {
     };
     /** An adb process that can be killed, and its end, as `ChildProcess` reports both. */
     const start = (args: readonly string[]) => {
+        /** The adb command, without the device it is for. */
+        const name = args[0] === '-s' ? args[2]! : args[0]!;
         let die!: (err: Error) => void;
         const killed = new Promise<never>((_resolve, reject) => (die = reject));
         killed.catch(() => {});
@@ -65,15 +74,25 @@ vi.mock('child_process', async (importOriginal) => {
             unref() {},
             kill: () => {
                 h.kills.push(args.join(' '));
+                h.timeline.push(`kill ${name}`);
                 if (h.unkillable) return false;
-                die(Object.assign(new Error('killed'), { killed: true, signal: 'SIGKILL' }));
+                const end = () => die(Object.assign(new Error('killed'), { killed: true, signal: 'SIGKILL' }));
+                if (h.exitTakesMs > 0) setTimeout(end, h.exitTakesMs);
+                else end();
                 return true;
             },
         });
+        h.timeline.push(`run ${name}`);
         const ended = run(args, killed);
         ended.then(
-            () => child.emit('exit', 0, null),
-            (err: { code?: number; signal?: string }) => child.emit('exit', err.code ?? null, err.signal ?? null),
+            () => {
+                h.timeline.push(`exit ${name}`);
+                child.emit('exit', 0, null);
+            },
+            (err: { code?: number; signal?: string }) => {
+                h.timeline.push(`exit ${name}`);
+                child.emit('exit', err.code ?? null, err.signal ?? null);
+            },
         );
         return { child, ended };
     };
@@ -144,6 +163,9 @@ beforeEach(() => {
     h.holdStart = undefined;
     h.kills.length = 0;
     h.unkillable = false;
+    h.exitTakesMs = 0;
+    h.holdDownload = undefined;
+    h.timeline.length = 0;
     h.devices = '';
     h.failDevices = false;
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-cleanstop-'));
@@ -384,31 +406,129 @@ describe('adb stays stopped after a graceful shutdown', () => {
         expect(await call).toBeTypeOf('string');
     });
 
-    it('a terminal that reaches adb later than that second does not start it again', async () => {
-        await center.init();
-        // node-pty's side of `adb shell`: it connects when `connect` is called, unless it was killed.
+    /**
+     * A terminal opened as a browser opens one, on node-pty's side of `adb shell`:
+     * it reaches adb when `connect` is called, unless it has ended.
+     */
+    function openTerminal() {
         let ended = false;
         const listeners: ((event: { exitCode: number }) => void)[] = [];
-        const kill = vi.fn(() => {
+        const exit = () => {
+            if (ended) return;
             ended = true;
             for (const listener of listeners) listener({ exitCode: 1 });
-        });
+        };
+        const kill = vi.fn(exit);
         const connect = () => {
             if (!ended) h.serverUp = true;
         };
-        const term = { onData() {}, onExit: (listener: (typeof listeners)[0]) => listeners.push(listener), kill };
+        const onExit = (listener: (typeof listeners)[0]) => listeners.push(listener);
+        const term = { pid: 4712, onData() {}, onExit, kill };
         vi.spyOn(NodePtyResolver, 'getNodePty').mockReturnValue({
             available: true,
             pty: { spawn: () => term },
         } as never);
-        const ws = Object.assign(new EventEmitter(), { addEventListener() {}, close: vi.fn() });
-        new RemoteShell(ws as never).createTerminal({ udid: 'PHONE1' } as never);
+        const ws = Object.assign(new EventEmitter(), {
+            addEventListener(type: string, listener: (event: unknown) => void) {
+                ws.on(type, listener);
+            },
+            close: vi.fn(),
+        });
+        new RemoteShell(ws as never);
+        ws.emit('message', {
+            data: JSON.stringify({ id: 1, type: 'shell', data: { type: 'start', udid: 'PHONE1' } }),
+        });
+        return { ws, kill, exit, connect };
+    }
+
+    it('a terminal that has ended is not killed when its window closes', async () => {
+        const { ws, kill, exit } = openTerminal();
+        exit();
+        expect(ws.close).toHaveBeenCalledWith(4500, expect.stringContaining('exited with code: 1'));
+        const killsAtExit = kill.mock.calls.length;
+
+        ws.emit('close', {});
+
+        // By now its process number may belong to another process.
+        expect(kill).toHaveBeenCalledTimes(killsAtExit);
+    });
+
+    it('a terminal that is still open is killed when its window closes', async () => {
+        const { ws, kill } = openTerminal();
+        ws.emit('close', {});
+        expect(kill).toHaveBeenCalledTimes(1);
+    });
+
+    it('a terminal opened after an adb update, before anything else ran adb, is stopped with its server', async () => {
+        await center.init();
+        const updateIsOver = AdbDaemonManager.keepStopped();
+        await new AdbClient(adbPath).killServer();
+        updateIsOver();
+        const { connect, kill } = openTerminal();
+        connect();
+        expect(h.serverUp).toBe(true);
+
+        await throughTheWait(shutDown);
+
+        expect(h.serverUp).toBe(false);
+        expect(kill).toHaveBeenCalled();
+    });
+
+    it('a shutdown during the stop of an adb update does not end before the late client is dealt with', async () => {
+        await center.init();
+        const answer = holdDevices();
+        const poll = center.refreshNow();
+        await flush();
+        AdbDaemonManager.keepStopped();
+        const updateStops = new AdbClient(adbPath).killServer();
+        await flush();
+        h.timeline.length = 0;
+
+        // index.ts exits the process as soon as this is done.
+        await throughTheWait(shutDown);
+        const atExit = [...h.timeline];
+        answer();
+        await poll;
+        await updateStops;
+        await flush();
+
+        expect(h.serverUp).toBe(false);
+        expect(atExit).toContain('exit devices');
+        expect(atExit.lastIndexOf('run kill-server')).toBeGreaterThan(atExit.indexOf('exit devices'));
+    });
+
+    it('the last kill comes after the exit of a late download, however long that takes after its kill', async () => {
+        await center.init();
+        h.holdDownload = new Promise(() => {});
+        h.exitTakesMs = 200;
+        const channel = { send() {}, close: vi.fn() };
+        const { AdbUtils } = await import('../goog-device/AdbUtils');
+        h.timeline.length = 0;
+        const download = AdbUtils.pipePullFileToStream('PHONE1', '/sdcard/a.txt', channel as never);
+        await flush();
+
+        await throughTheWait(shutDown);
+        await download;
+
+        expect(h.timeline.filter((event) => event !== 'exit kill-server')).toEqual([
+            'run exec-out',
+            'run kill-server',
+            'kill exec-out',
+            'exit exec-out',
+            'run kill-server',
+        ]);
+        expect(channel.close).toHaveBeenCalled();
+    });
+
+    it('a terminal that reaches adb later than that second does not start it again', async () => {
+        await center.init();
+        const { connect, kill } = openTerminal();
 
         await throughTheWait(shutDown);
         connect();
 
         expect(h.serverUp).toBe(false);
-        expect(kill).toHaveBeenCalledTimes(1);
+        expect(kill).toHaveBeenCalled();
     });
 
     it('a client that does not end even when killed is reported, and holds the stop up no longer', async () => {
@@ -419,7 +539,19 @@ describe('adb stays stopped after a graceful shutdown', () => {
         await flush();
         h.unkillable = true;
 
-        await throughTheWait(shutDown);
+        // One second for it to end by itself, one for its exit after the kill.
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        let stopped = false;
+        const stopping = shutDown().then(() => (stopped = true));
+        await flush();
+        await vi.advanceTimersByTimeAsync(1999);
+        await flush();
+        expect(stopped).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        await flush();
+        expect(stopped).toBe(true);
+        await stopping;
+        vi.useRealTimers();
 
         expect(h.kills).toEqual(['devices']);
         expect(h.ran.filter((c) => c === 'kill-server')).toHaveLength(2);

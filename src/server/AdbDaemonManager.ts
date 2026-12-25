@@ -266,10 +266,15 @@ export class AdbDaemonManager {
     }
 
     /**
-     * Terminate the daemon via `adb kill-server`. No-op when state is `idle`
-     * or `killed`. Used by clean-shutdown paths (SIGINT/SIGTERM) so the
-     * daemon doesn't outlive our process tree and hold port 5037 / file
-     * handles on the install dir.
+     * Terminate the daemon via `adb kill-server`. Used by clean-shutdown paths
+     * (SIGINT/SIGTERM) so the daemon doesn't outlive our process tree and hold
+     * port 5037 / file handles on the install dir.
+     *
+     * No-op when state is `idle` or `killed` and no adb client of ours is
+     * running. With one running, the state proves nothing: a terminal or a file
+     * download starts a server by itself, past `ensureReady()`, and the stop of
+     * an adb update may still be waiting for its clients, which a shutdown must
+     * not run ahead of.
      *
      * If kill() races an in-flight spawn (Ctrl+C during cold-start), the
      * state transitions to `killed` immediately; the in-flight spawn's
@@ -279,7 +284,8 @@ export class AdbDaemonManager {
      * against a non-running daemon on a present binary.
      */
     async kill(): Promise<void> {
-        if (this.state === 'idle' || this.state === 'killed') return;
+        const believedDown = this.state === 'idle' || this.state === 'killed';
+        if (believedDown && AdbDaemonManager.clients.size === 0) return;
         this.forgetServer();
         await AdbDaemonManager.stopServer(() => this.executeKillServer());
     }
