@@ -77,7 +77,10 @@ describe('AdbClient', () => {
         await expect(client.shell('serial-1', 'ls')).resolves.toBe('a \r\nb');
         // The same command, with the same time limit.
         expect(exec.mock.calls[0]).toEqual(exec.mock.calls[1]);
-        expect(exec.mock.calls[0]).toEqual([['-s', 'serial-1', 'shell', 'ls'], { timeoutMs: 30_000 }]);
+        expect(exec.mock.calls[0]).toEqual([
+            ['-s', 'serial-1', 'shell', 'ls'],
+            { timeoutMs: DEFAULT_TIMEOUT_MS.shell },
+        ]);
     });
 
     it('has connect method', () => {
