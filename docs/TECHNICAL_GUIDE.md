@@ -839,7 +839,13 @@ In production (MSI/AppImage), the Rust launcher (`ws-scrcpy-web-launcher.exe`) s
      nothing else stops the worker. Elsewhere `kill()` does nothing but signal the pid, so it is skipped. Measured on
      Windows 11 build 26300 with node-pty 1.1.0: the console writes 16 bytes of its own even for a program that prints
      nothing, so a `kill()` that node-pty queued for the first output still runs, and leaves no process or worker behind;
-     a `kill()` after a natural exit ends the worker, but the console host (`conhost.exe`) stays until the server stops
+     a `kill()` after a natural exit ends the worker, but the console host (`conhost.exe`) stays until the server stops.
+     Also on Windows only, `RemoteShell` puts an `error` listener on node-pty's input socket right after the spawn, as
+     node-pty has none there: with the same versions, a large input still on its way when a shell was closed failed with
+     `EOF`. The log gets the code of the error, once per shell. If the shell still runs (our own end has not taken the
+     terminal, and node-pty has seen no exit of the process), it closes with code 4501, and its window shows the reason;
+     no measured round had that. Both properties read for this are private (`_agent.inSocket`, `_agent._exitCode`); a
+     node-pty without that socket gets a warning in the log and a shell that works without the listener
    - `FileListing` -- file manager operations
 
 **Graceful shutdown** (`gracefulShutdown()` in `index.ts`, its steps in `runGracefulShutdown()` in
@@ -1606,7 +1612,7 @@ All 12 server-side files use the Logger. No raw `console.log` or `console.error`
 | `ControlCenter.ts` | `ControlCenter` | Device list errors, init failures |
 | `Device.ts` | Per-device tag | Max update attempts reached |
 | `DeviceTracker.ts` | `DeviceTracker` | Commands that fail |
-| `RemoteShell.ts` | `RemoteShell` | A shell that cannot start, an ignored second `start`, a failed write, resize or kill |
+| `RemoteShell.ts` | `RemoteShell` | A shell that cannot start, an ignored second `start`, a failed write, input, resize or kill |
 | `FileListing.ts` | `FileListing` | Invalid messages, wrong commands |
 | `FilePushReader.ts` | `FilePushReader` | Push errors |
 

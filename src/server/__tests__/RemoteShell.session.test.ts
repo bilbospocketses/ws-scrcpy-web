@@ -31,6 +31,7 @@ vi.mock('../NodePtyResolver', () => ({ getNodePty: () => ({ available: true, pty
 
 import { ACTION } from '../../common/Action';
 import { ChannelCode } from '../../common/ChannelCode';
+import { SHELL_INPUT_FAILED } from '../../common/ShellCloseCode';
 import { Multiplexer } from '../../packages/multiplexer/Multiplexer';
 import type { RemoteShell as RemoteShellClass } from '../goog-device/mw/RemoteShell';
 
@@ -63,6 +64,9 @@ class SocketEnd extends EventTarget {
 
 /** What the console itself wrote for a child that prints nothing: measured on Windows 11 build 26300. */
 const CONSOLE_FIRST_BYTES = '\x1b[?9001h\x1b[?1004h';
+
+/** Something the user typed: it is in no log line. */
+const TYPED = 'typed-by-the-user';
 
 /**
  * node-pty 1.1.0's terminal. On Windows, until the first output has been handed
@@ -99,6 +103,11 @@ class FakePty {
             done();
         },
     });
+    /**
+     * Not in node-pty's API: on Windows its terminal keeps the input socket here, and the exit code from the
+     * moment the process has ended, which is a second or more before its exit event.
+     */
+    public _agent: unknown = this.windows ? { inSocket: this.input } : undefined;
     /** Reached only by a resize that node-pty really carries out. */
     public readonly resized = vi.fn();
     private readonly dataListeners: Array<(data: string | Buffer) => void> = [];
@@ -133,6 +142,16 @@ class FakePty {
 
     resize(cols: number, rows: number): void {
         this.whenReady(() => this.resized(cols, rows));
+    }
+
+    /** The input socket reports a failed write. With no listener on it this throws, as an uncaught exception would. */
+    failInput(code: string): void {
+        this.input.emit('error', Object.assign(new Error(`write ${code}: ${TYPED}`), { code }));
+    }
+
+    /** The process has ended; its exit event comes later. */
+    processEnds(exitCode: number): void {
+        Object.assign(this._agent as object, { _exitCode: exitCode });
     }
 
     /** All the bytes the process has been given so far. */
@@ -724,6 +743,123 @@ describe.each(PLATFORMS)('RemoteShell holds what is typed before the device answ
         flushOutput();
         expect(closed).toHaveBeenCalledWith(4500);
         expect(terminal.write).not.toHaveBeenCalled();
+    });
+});
+
+describe('RemoteShell on win32 listens for errors on the input socket of node-pty', () => {
+    beforeEach(() => connect('win32'));
+
+    /** One log line, with the code of the error and nothing that was typed. */
+    function expectLogged(code: string): void {
+        const lines = [...logWarn.mock.calls, ...logError.mock.calls].map((args) => args.map(String).join(' '));
+        expect(lines).toEqual([expect.stringContaining(code)]);
+        expect(lines.join()).not.toContain(TYPED);
+    }
+
+    it.each(['at the spawn', 'at the prompt'])(
+        'and closes that one shell, and says so, when input fails while it runs: %s',
+        async (when) => {
+            const terminal = when === 'at the spawn' ? start() : await startWithPrompt();
+            const reasons: string[] = [];
+            channel.addEventListener('close', ({ reason }) => reasons.push(reason));
+            const other = new SocketEnd();
+            RemoteShell.processRequest(other as unknown as WS, { action: ACTION.SHELL } as never);
+            other.dispatchEvent(new MessageEvent('message', { data: control('start') }));
+            const second = terminals[1]!;
+            await prompt(second);
+
+            expect(() => terminal.failInput('EPIPE')).not.toThrow();
+
+            expect(closed.mock.calls).toEqual([[SHELL_INPUT_FAILED]]);
+            expect(reasons).toEqual(['the shell no longer takes input; close this window and open the shell again']);
+            expect(terminal.kill).toHaveBeenCalledTimes(1);
+            expectLogged('EPIPE');
+            // What node-pty reports afterwards changes nothing.
+            terminal.exit(1);
+            expect(terminal.kill).toHaveBeenCalledTimes(1);
+            expect(closed).toHaveBeenCalledTimes(1);
+            // The other shell goes on.
+            other.dispatchEvent(new MessageEvent('message', { data: 'ls\r' }));
+            expect(second.typed().toString()).toBe('ls\r');
+            expect(second.kill).not.toHaveBeenCalled();
+            other.close();
+        },
+    );
+
+    it.each<[string, () => void]>([
+        ['stopped', () => channel.send(control('stop'))],
+        ['closed', () => channel.close()],
+        ['lost', () => browserSocket.close()],
+    ])('and only logs it once the shell is %s', async (_name, end) => {
+        const terminal = await startWithPrompt();
+        end();
+        closed.mockReset();
+
+        expect(() => terminal.failInput('EOF')).not.toThrow();
+
+        expectLogged('EOF');
+        expect(closed).not.toHaveBeenCalled();
+        expect(terminal.kill).toHaveBeenCalledTimes(1);
+    });
+
+    it('and only logs it after the exit event', async () => {
+        const terminal = await startWithPrompt();
+        terminal.exit(0);
+
+        expect(() => terminal.failInput('EOF')).not.toThrow();
+
+        expectLogged('EOF');
+        await waitFor(() => expect(closed).toHaveBeenCalled());
+        expect(closed.mock.calls).toEqual([[1000]]);
+        expect(terminal.kill).toHaveBeenCalledTimes(1);
+    });
+
+    it('and leaves the end to the exit event when the process has already ended', async () => {
+        const terminal = await startWithPrompt();
+        terminal.processEnds(1);
+
+        expect(() => terminal.failInput('EOF')).not.toThrow();
+
+        expectLogged('EOF');
+        expect(closed).not.toHaveBeenCalled();
+        expect(terminal.kill).not.toHaveBeenCalled();
+        terminal.exit(1);
+        await waitFor(() => expect(closed).toHaveBeenCalled());
+        expect(closed.mock.calls).toEqual([[4500]]);
+        expect(terminal.kill).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['while it runs', 'after its end'])('and logs and ends once when two errors come %s', async (when) => {
+        const terminal = await startWithPrompt();
+        if (when === 'after its end') channel.close();
+
+        terminal.failInput('EPIPE');
+        terminal.failInput('EOF');
+
+        expectLogged('EPIPE');
+        expect(closed).toHaveBeenCalledTimes(1);
+        expect(terminal.kill).toHaveBeenCalledTimes(1);
+    });
+
+    it.each<[string, unknown]>([
+        ['no agent', undefined],
+        ['an agent without that socket', {}],
+        ['something else in its place', { inSocket: {} }],
+    ])('but works without it when node-pty has %s', async (_name, agent) => {
+        pty.spawn.mockImplementation(() => {
+            const terminal = Object.assign(new FakePty(), { _agent: agent });
+            terminals.push(terminal);
+            return terminal;
+        });
+
+        const terminal = await startWithPrompt();
+        channel.send('ls\r');
+
+        expect(terminal.typed().toString()).toBe('ls\r');
+        await waitFor(() => expect(received).toContain('$ '));
+        expect(logWarn).toHaveBeenCalledWith(expect.stringContaining('no input socket'));
+        channel.send(control('stop'));
+        expect(terminal.kill).toHaveBeenCalledTimes(1);
     });
 });
 

@@ -3,6 +3,7 @@ import * as os from 'os';
 import type WS from 'ws';
 import { ACTION } from '../../../common/Action';
 import { ChannelCode } from '../../../common/ChannelCode';
+import { SHELL_INPUT_FAILED } from '../../../common/ShellCloseCode';
 import type { Multiplexer } from '../../../packages/multiplexer/Multiplexer';
 import type { Message } from '../../../types/Message';
 import type { XtermClientMessage, XtermServiceParameters } from '../../../types/XtermMessage';
@@ -21,6 +22,9 @@ const CONTROL_TYPES: ReadonlySet<unknown> = new Set<XtermClientMessage['type']>(
 const DEFAULT_COLS = 80;
 const DEFAULT_ROWS = 24;
 const MAX_TERMINAL_SIDE = 1000;
+
+/** The shell window shows this to the user. */
+const INPUT_FAILED_REASON = 'the shell no longer takes input; close this window and open the shell again';
 
 /** How long, and how much of, what the user types is held for the device's first text. */
 const INPUT_HOLD_MS = 5_000;
@@ -56,6 +60,16 @@ function toTerminalInput(frame: WS.Data | ArrayBufferView): string | Buffer {
         return Buffer.from(frame.buffer, frame.byteOffset, frame.byteLength);
     }
     return Buffer.from(frame);
+}
+
+/** What node-pty 1.1.0 keeps to itself on Windows, and what is read of it here. */
+interface WindowsTerminal {
+    _agent?: {
+        /** The socket input is written to. */
+        inSocket?: Partial<NodeJS.EventEmitter>;
+        /** Set the moment the process has ended, a second or more before the exit event. */
+        _exitCode?: number;
+    };
 }
 
 // #29 — allowlist of environment variables the device-shell PTY (the adb client
@@ -185,6 +199,9 @@ export class RemoteShell extends Mw {
             env,
             encoding: null,
         });
+        if (OS_WINDOWS) {
+            this.watchInput(term);
+        }
         const send = USE_BINARY ? this.bufferUtf8(5) : this.buffer(5);
         // @ts-expect-error node-pty docs are incorrect for `encoding: null` — data is actually a Buffer, not a string
         term.onData(send);
@@ -232,6 +249,41 @@ export class RemoteShell extends Mw {
             }
         });
         return term;
+    }
+
+    /**
+     * Windows: listen for errors on the socket node-pty writes input to, as
+     * node-pty does not. Measured there (Windows 11 build 26300, node-pty 1.1.0):
+     * a large input that is still on its way when a shell is closed fails. The
+     * socket is not part of node-pty's API, so a version without it gets a
+     * working shell and a log line.
+     */
+    private watchInput(term: IPty): void {
+        const { _agent: agent } = term as WindowsTerminal;
+        const socket = agent?.inSocket;
+        if (typeof socket?.on !== 'function') {
+            RemoteShell.log.warn('node-pty has no input socket where it used to; its errors are not listened for');
+            return;
+        }
+        let failed = false;
+        socket.on('error', (error: NodeJS.ErrnoException) => {
+            if (failed) {
+                return;
+            }
+            failed = true;
+            // Our own end, and the exit event, take the terminal before anything else.
+            // A process that has ended without that event yet gets it soon.
+            const running = this.term === term && agent?._exitCode === undefined;
+            // Only the code: the place is always the same one in Node.js, and the text could quote the input.
+            const code = error.code ?? error.name;
+            RemoteShell.log.warn(
+                `input to the terminal failed ${running ? 'while it ran' : 'after its end'} (${code})`,
+            );
+            if (running) {
+                this.endTerminal();
+                this.ws.close(SHELL_INPUT_FAILED, INPUT_FAILED_REASON);
+            }
+        });
     }
 
     protected onSocketMessage(event: WS.MessageEvent): void | Promise<void> {
