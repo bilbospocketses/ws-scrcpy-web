@@ -21,7 +21,8 @@ enum State {
 
 export class FilePushReader {
     private static fileId = 1;
-    private static maxId = 4294967295; // 2^32 - 1
+    /** The answers carry the id as a signed 16-bit number, and so do the browser's. */
+    private static maxId = 32767;
 
     public static handle(serial: string, channel: WebSocket): FilePushReader {
         return new FilePushReader(serial, channel);
@@ -243,17 +244,21 @@ export class FilePushReader {
         );
     };
 
+    /**
+     * Remove the temp file. When the browser goes while adb still pushes it, Windows
+     * refuses that; its path is kept then, and the cleanup after the push tries again.
+     */
     private cleanupTempFile(): void {
         const { tempFilePath, writeStream } = this;
-        this.tempFilePath = '';
         this.writeStream = undefined;
         if (!tempFilePath) return;
         const unlink = (): void => {
             try {
                 fs.unlinkSync(tempFilePath);
-            } catch {
-                // ignore
+            } catch (error) {
+                if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return;
             }
+            this.tempFilePath = '';
         };
         // A stream just made has not made its file yet: removed before the stream
         // is closed, the file would come after that, and stay.

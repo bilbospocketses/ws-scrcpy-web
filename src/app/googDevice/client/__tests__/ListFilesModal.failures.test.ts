@@ -265,3 +265,61 @@ describe('transfers and messages in the footer', () => {
         expect(asks()).toBe(false);
     });
 });
+
+describe('several transfers that fail', () => {
+    const BIG = 'files over 50 MB cannot be downloaded yet';
+    let log: ReturnType<typeof vi.spyOn>;
+    const fail = (name: string, reason: string): void => {
+        const command = device.take('RECV', `${TMP}/${name}`);
+        command.fail(reason);
+    };
+
+    beforeEach(() => {
+        device.folders[TMP] = ['v1.mp4', 'v2.mp4', 'v3.mp4', 'v4.mp4'].map((name) => [name, FILE]);
+        modal['loadDirectory'](TMP);
+        device.answer();
+        log = vi.spyOn(console, 'error').mockImplementation(() => {});
+        vi.useFakeTimers();
+        el('.list-files-header-check').click();
+        el('.lf-download-btn').click();
+    });
+    afterEach(() => {
+        vi.useRealTimers();
+    });
+
+    it('are all named for as long as the message is up, and in the console', () => {
+        fail('v1.mp4', BIG);
+        expect(count()).toBe(`download failed: v1.mp4: ${BIG}`);
+        vi.advanceTimersByTime(9_000);
+        fail('v3.mp4', BIG);
+        fail('v4.mp4', 'Permission denied');
+        const all = `3 downloads failed: v1.mp4, v3.mp4: ${BIG}; v4.mp4: Permission denied`;
+        expect(count()).toBe(all);
+        vi.advanceTimersByTime(9_999);
+        expect(count()).toBe(all);
+        vi.advanceTimersByTime(1);
+        expect(count()).not.toContain('failed');
+        const lines = log.mock.calls.map((call: unknown[]) => call.join(' '));
+        for (const name of ['v1.mp4', 'v3.mp4', 'v4.mp4']) {
+            expect(lines.some((line: string) => line.includes(`download failed: ${name}: `))).toBe(true);
+        }
+    });
+
+    it('start anew once the message is gone', () => {
+        fail('v1.mp4', BIG);
+        vi.advanceTimersByTime(10_000);
+        fail('v2.mp4', BIG);
+        expect(count()).toBe(`download failed: v2.mp4: ${BIG}`);
+    });
+
+    it('are not taken off the screen by a delete that fails too', async () => {
+        fail('v1.mp4', BIG);
+        fail('v2.mp4', BIG);
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(async () => ({ ok: false, status: 400, json: async () => ({ error: 'no' }) })),
+        );
+        await modal['deleteFiles']([`${TMP}/v3.mp4`]);
+        expect(count()).toBe(`2 downloads failed: v1.mp4, v2.mp4: ${BIG} \u00b7 delete failed: no`);
+    });
+});

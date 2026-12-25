@@ -72,7 +72,7 @@ export function assertSafeRemotePath(name: unknown): string {
 
 // Where Android mounts the shared storage, or a view of it: in `/storage` for the
 // user, and beside it once for each kind of access an app can have. From init.rc and
-// vold, Android 6 to 13. Each has it as `emulated/<user>`. A 0 here is any user of the
+// vold, Android 6 to 13; `/mnt/shell` is where Android 5 mounts it first. Each has it as `emulated/<user>`. A 0 here is any user of the
 // phone: 0 is the owner, 10 and up are the others and a work profile.
 const STORAGE_MOUNTS = [
     '/storage',
@@ -84,6 +84,7 @@ const STORAGE_MOUNTS = [
     '/mnt/pass_through/0',
     '/mnt/installer/0',
     '/mnt/androidwritable/0',
+    '/mnt/shell',
 ];
 
 // Device storage/system roots whose recursive deletion would wipe user data or

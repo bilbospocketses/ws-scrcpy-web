@@ -248,7 +248,7 @@ describe('an upload that fails', () => {
         await until(() => expect(server.uploads.map((u) => u.isHeld())).toEqual([true, true]));
         expect(asks()).toBe(true);
         server.drop(code);
-        await until(() => expect(footer()).toBe(`upload failed: two.txt: connection closed (${code})`));
+        await until(() => expect(footer()).toBe(`2 uploads failed: one.txt, two.txt: connection closed (${code})`));
         await until(() => expect(asks()).toBe(false));
     });
 
@@ -290,10 +290,9 @@ describe('an upload that fails', () => {
     it('says so in the footer when there is no connection, from a drop and from the button', async () => {
         server.drop();
         dropFile('new.txt');
-        expect(footer()).toBe('upload failed: not connected to the device');
-        modal['showFooterNote']('');
-        pickFile('new.txt');
-        expect(footer()).toBe('upload failed: not connected to the device');
+        expect(footer()).toBe('upload failed: new.txt: not connected to the device');
+        pickFile('other.txt');
+        expect(footer()).toBe('2 uploads failed: new.txt, other.txt: not connected to the device');
         expect(asks()).toBe(false);
     });
 
@@ -302,7 +301,7 @@ describe('an upload that fails', () => {
         openPicker();
         pick();
         expect(dropFile('new.txt').defaultPrevented).toBe(true);
-        expect(footer()).toBe('upload failed: not connected to the device');
+        expect(footer()).toBe('upload failed: new.txt: not connected to the device');
     });
 
     it('says why the server refused it', async () => {
@@ -419,7 +418,9 @@ describe('a lost connection', () => {
         expect(footer()).toBe('download failed: a.txt: connection closed (1006)');
         expect(asks()).toBe(false);
         start();
-        expect(footer()).toBe('download failed: a.txt: not connected to the device');
+        expect(footer()).toBe(
+            '2 downloads failed: a.txt: connection closed (1006); a.txt: not connected to the device',
+        );
         expect(asks()).toBe(false);
         expect(names()).toEqual(['apps', 'a.txt']);
     });

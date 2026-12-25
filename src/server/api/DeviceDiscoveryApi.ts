@@ -325,7 +325,9 @@ export class DeviceDiscoveryApi {
                 const errors: { path: string; error: string }[] = [];
                 for (const filePath of safePaths) {
                     try {
-                        const answer = await this.adbClient.shell(udid, deleteCommand(filePath));
+                        // No time limit, as for a push: a folder with many files takes the
+                        // device minutes, and one given up on here may go on over there.
+                        const answer = await this.adbClient.shell(udid, deleteCommand(filePath), 0);
                         const failure = deleteFailure(filePath, answer);
                         if (failure === undefined) continue;
                         log.error(`delete failed: ${filePath}: ${answer}`);

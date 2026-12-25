@@ -194,6 +194,11 @@ describe('deviceInput', () => {
             '/mnt/user/10/emulated/11',
             '/mnt/runtime/full/emulated/150',
             '/mnt/pass_through/10/emulated/10',
+            // Android 5: where the shared storage is mounted first
+            '/mnt/shell',
+            '/mnt/shell/emulated',
+            '/mnt/shell/emulated/0',
+            '/mnt/shell/emulated/10',
         ])('refuses the storage of any user of the phone: %s', (root) => {
             expect(() => assertDeletablePaths([root])).toThrow(`refusing to delete a protected root: ${root}`);
             expect(assertDeletablePaths([`${root}/x`, `${root}/x/10`])).toEqual([`${root}/x`, `${root}/x/10`]);

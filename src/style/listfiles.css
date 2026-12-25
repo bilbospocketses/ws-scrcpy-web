@@ -298,6 +298,7 @@
 
 .list-files-footer-actions {
     display: flex;
+    flex-shrink: 0;
     gap: 6px;
 }
 
@@ -331,6 +332,9 @@
 
 .list-files-footer-info {
     margin-left: auto;
+    /* A message can name several files, whose names have no spaces to break at. */
+    min-width: 0;
+    overflow-wrap: anywhere;
     opacity: 0.5;
 }
 

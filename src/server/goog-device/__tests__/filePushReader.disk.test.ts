@@ -12,7 +12,11 @@ const { push, shell } = vi.hoisted(() => ({ push: vi.fn(), shell: vi.fn() }));
 
 vi.mock('fs', async (importOriginal) => {
     const actual = await importOriginal<typeof import('fs')>();
-    return { ...actual, createWriteStream: vi.fn(actual.createWriteStream) };
+    return {
+        ...actual,
+        createWriteStream: vi.fn(actual.createWriteStream),
+        unlinkSync: vi.fn(actual.unlinkSync),
+    };
 });
 vi.mock('../../AdbClient', async (importOriginal) => ({
     ...(await importOriginal<typeof import('../../AdbClient')>()),
@@ -25,7 +29,7 @@ vi.mock('../../Config', () => ({
     Config: { getInstance: () => ({ adbPath: 'adb' }) },
 }));
 
-import { createWriteStream } from 'fs';
+import { createWriteStream, unlinkSync } from 'fs';
 import { FilePushReader } from '../filePush/FilePushReader';
 
 type Written = (error: Error | null, bytes?: number) => void;
@@ -120,6 +124,7 @@ beforeEach(async () => {
     realCreate = (await vi.importActual<typeof import('fs')>('fs')).createWriteStream;
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wspush-'));
     for (const name of ['TMPDIR', 'TEMP', 'TMP']) vi.stubEnv(name, dir);
+    vi.mocked(unlinkSync).mockClear();
     push.mockReset().mockResolvedValue(undefined);
     shell.mockReset().mockResolvedValue('');
 });
@@ -256,4 +261,64 @@ it('an upload whose browser goes just before the push is not pushed', async () =
     await until(() => expect(temps()).toEqual([]));
     await new Promise((done) => setImmediate(done));
     expect(push).not.toHaveBeenCalled();
+});
+
+describe('the temporary file of an upload whose browser goes during the push', () => {
+    const refused =
+        (code: string): (() => never) =>
+        () => {
+            throw Object.assign(new Error(`${code}: operation not permitted, unlink`), { code });
+        };
+    /** Up to the push, which goes on until `pushed` is called. */
+    async function pushing(): Promise<{ upload: Upload; pushed: () => void }> {
+        let pushed = (): void => {};
+        push.mockImplementation(
+            () =>
+                new Promise<void>((resolve) => {
+                    pushed = resolve;
+                }),
+        );
+        const upload = new Upload();
+        upload.start();
+        await upload.answers(2);
+        upload.say({ state: APPEND, chunk: piece('a') });
+        await upload.answers(3);
+        upload.say({ state: FINISH });
+        await until(() => expect(push).toHaveBeenCalled());
+        return { upload, pushed: () => pushed() };
+    }
+
+    it('goes after the push when Windows does not let go of it before', async () => {
+        const { upload, pushed } = await pushing();
+        vi.mocked(unlinkSync).mockImplementationOnce(refused('EPERM'));
+        upload.channel.dispatchEvent(new Event('close'));
+        expect(temps()).toHaveLength(1);
+        pushed();
+        await until(() => expect(temps()).toEqual([]));
+        expect(unlinkSync).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+        ['has gone already', undefined],
+        ['was not there any more', 'ENOENT'],
+    ])('is not asked for twice when it %s', async (_how, code) => {
+        const { upload, pushed } = await pushing();
+        if (code) vi.mocked(unlinkSync).mockImplementationOnce(refused(code));
+        upload.channel.dispatchEvent(new Event('close'));
+        pushed();
+        await new Promise((done) => setImmediate(done));
+        expect(unlinkSync).toHaveBeenCalledTimes(1);
+    });
+});
+
+it('the number of an upload starts again before it no longer fits the answer', async () => {
+    FilePushReader['fileId'] = 32766;
+    const ids: number[] = [];
+    for (let i = 0; i < 2; i++) {
+        const upload = new Upload();
+        await upload.whole();
+        ids.push(upload['id']);
+    }
+    expect(ids).toEqual([32767, 1]);
+    expect(push).toHaveBeenCalledTimes(2);
 });

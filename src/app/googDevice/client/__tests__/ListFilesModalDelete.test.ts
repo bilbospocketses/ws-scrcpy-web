@@ -25,6 +25,7 @@ function makeModal(): { modal: any; info: HTMLElement; loadDirectory: ReturnType
         currentPath: '/system',
         loadDirectory,
         updateFooterInfo: vi.fn(),
+        failedTransfers: [],
     });
     return { modal, info, loadDirectory };
 }

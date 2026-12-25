@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { waitFor } from '../../../../testSupport/waitFor';
 import { ListFilesModal } from '../ListFilesModal';
 
 // A saved icon size sends the modal straight to the file browser.
@@ -285,10 +284,10 @@ describe('the file browser selects and deletes only files it shows', () => {
         deleteButton().click(); // sent; its answer, and the reload after it, are still to come
         openFolder(B);
         trySelectAll();
-        // The reload reads the folder on its way, not the one the files were in.
-        await waitFor(() => expect(device.asked()).toEqual([`STAT ${B}`, `STAT ${B}`]));
+        // The folder on its way is left alone: nothing was deleted there.
+        await new Promise((done) => setTimeout(done, 0));
+        expect(device.asked()).toEqual([`STAT ${B}`]);
         trySelectAll();
-        device.stat(B);
         device.list(B);
         rowCheck(`${B}/b1.txt`).click();
         deleteButton().click();
@@ -517,5 +516,63 @@ describe('names that start or end with a space', () => {
         expect(device.asked()).toEqual([`RECV ${A}/a.txt `]);
         openFolder(`${A}/dir `);
         expect(device.asked()).toContain(`STAT ${A}/dir `);
+    });
+});
+
+describe('a delete that takes its time', () => {
+    let answer: (status: number, body: unknown) => Promise<void>;
+
+    beforeEach(() => {
+        vi.stubGlobal(
+            'fetch',
+            vi.fn(
+                () =>
+                    new Promise((resolve) => {
+                        answer = async (status, body) => {
+                            resolve({ ok: status < 400, status, json: async () => body });
+                            for (let i = 0; i < 10; i++) await Promise.resolve();
+                        };
+                    }),
+            ),
+        );
+        rowCheck(`${A}/a.txt`).click();
+        rowCheck(`${A}/keep.txt`).click();
+        vi.useFakeTimers();
+        deleteButton().click();
+    });
+    afterEach(() => {
+        vi.useRealTimers();
+    });
+
+    it('is said to be running for as long as it is', async () => {
+        const RUNNING = 'deleting 2 items on the device...';
+        expect(footer()).toBe(`2 selected / 4 items \u00b7 ${RUNNING}`);
+        vi.advanceTimersByTime(60 * 60_000);
+        expect(footer()).toBe(`2 selected / 4 items \u00b7 ${RUNNING}`);
+        // Also while another folder loads, and with its list there.
+        openFolder(B);
+        expect(footer()).toBe(RUNNING);
+        device.list(B);
+        expect(footer()).toBe(`2 items \u00b7 ${RUNNING}`);
+        await answer(200, { success: true });
+        expect(footer()).toBe('2 items');
+    });
+
+    it('leaves the ticks and the filter of another folder alone when it ends', async () => {
+        openFolder(B);
+        device.list(B);
+        filter('b1');
+        rowCheck(`${B}/b1.txt`).click();
+        await answer(200, { success: true });
+        expect(device.asked()).toEqual([]);
+        expect(footer()).toBe('1 selected / 1 items');
+        expect(rowPaths()).toEqual([`${B}/b1.txt`]);
+    });
+
+    it('has its folder read again if that is the one still open, also when it failed', async () => {
+        await answer(207, { success: false, errors: [{ path: `${A}/a.txt`, error: 'no' }] });
+        expect(device.asked()).toEqual([`STAT ${A}`]);
+        device.list(A);
+        expect(footer()).toBe(`delete failed: ${A}/a.txt: no`);
     });
 });

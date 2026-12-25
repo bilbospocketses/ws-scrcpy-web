@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AdbClient, AdbExecError } from '../AdbClient';
+import { AdbClient, AdbExecError, DEFAULT_TIMEOUT_MS } from '../AdbClient';
 import { DeviceDiscoveryApi } from '../api/DeviceDiscoveryApi';
 import { Config } from '../Config';
 import { EnvName } from '../EnvName';
@@ -77,6 +77,16 @@ async function remove(target: string): Promise<{ status: number; error?: string 
     if (errors) expect(errors.map((e) => e.path)).toEqual([target]);
     return { status: r.getStatus(), ...(errors && { error: errors[0]!.error }) };
 }
+
+describe('a delete that takes longer than other commands may', () => {
+    it('has no time limit, and only the delete has none', async () => {
+        setup();
+        const shell = vi.spyOn(AdbClient.prototype, 'shell').mockResolvedValue('deleted');
+        await expect(remove('/x/y/many')).resolves.toEqual({ status: 200 });
+        expect(shell.mock.calls[0]![2]).toBe(0);
+        expect(DEFAULT_TIMEOUT_MS.shell).toBeGreaterThan(0);
+    });
+});
 
 describe('a delete that the device does not confirm', () => {
     const UNKNOWN = 'refused: the device did not say where this folder really is';

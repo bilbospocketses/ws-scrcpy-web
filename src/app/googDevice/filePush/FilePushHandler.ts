@@ -25,7 +25,8 @@ export interface DragAndPushListener {
     onDragLeave: () => boolean;
     onDrop: () => boolean;
     onFilePushUpdate: (data: PushUpdateParams) => void;
-    onError: (error: Error | string) => void;
+    /** A file that no upload could be begun for. */
+    onError: (error: Error | string, fileName: string) => void;
 }
 
 const TAG = '[FilePushHandler]';
@@ -73,7 +74,7 @@ export default class FilePushHandler implements DragEventListener {
     private async pushFile(file: File): Promise<void> {
         if (!this.filePushStream.hasConnection()) {
             this.listeners.forEach((listener) => {
-                listener.onError('not connected to the device');
+                listener.onError('not connected to the device', file.name);
             });
             return;
         }

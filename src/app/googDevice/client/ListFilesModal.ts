@@ -15,6 +15,7 @@ import { describeDeleteResponse } from './deleteResult';
 import { createFileIconForEntry } from './FileIconUtils';
 import { attachFsChannelKeepAlive } from './fsChannelKeepAlive';
 import { buildFslsInitData, buildMultiplexUrl } from './multiplexConnection';
+import { describeTransferFailures, type TransferFailure } from './transferFailures';
 
 const TAG = '[ListFilesModal]';
 const DEFAULT_ICON_SIZE = 24;
@@ -95,6 +96,11 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
     private loadingPath?: string | undefined;
     /** Running while a message has the footer; the item count waits for it. */
     private footerNoteTimer?: number | undefined;
+    /** What the message is made of: the transfers that failed since it came up, and a failed delete. */
+    private failedTransfers: TransferFailure[] = [];
+    private deleteNote = '';
+    /** How many items the device has been asked to delete, and has not answered for. */
+    private deleting = 0;
 
     // WebSocket state
     private wsUrl = '';
@@ -672,7 +678,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
 
     private downloadFile(path: string, entry: Entry): void {
         if (!this.isConnected()) {
-            this.showFooterNote(`download failed: ${entry.name}: not connected to the device`);
+            this.transferFailed('download', entry.name, 'not connected to the device');
             return;
         }
         this.activeDownloads++;
@@ -761,7 +767,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         if (download.cmd === Protocol.RECV) {
             this.activeDownloads--;
             this.rowProgress(download.path)?.remove();
-            this.showFooterNote(`download failed: ${basename(download.path)}: ${failure}`);
+            this.transferFailed('download', basename(download.path), failure ?? 'no reason given');
         } else {
             this.endLoad(download, failure);
         }
@@ -1294,29 +1300,46 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
     private updateFooterInfo(): void {
         const info = this.getFooterInfo();
         if (!info || this.footerNoteTimer !== undefined) return;
-        if (this.placeholder || !this.rowsContainer?.isConnected) {
-            info.textContent = '';
-            return;
+        const parts: string[] = [];
+        // Nothing to count while there is no list.
+        if (!this.placeholder && this.rowsContainer?.isConnected) {
+            const selectedCount = this.shownSelection().length;
+            const totalCount = this.filteredEntries.length;
+            parts.push(selectedCount > 0 ? `${selectedCount} selected / ${totalCount} items` : `${totalCount} items`);
         }
-
-        const selectedCount = this.shownSelection().length;
-        const totalCount = this.filteredEntries.length;
-
-        if (selectedCount > 0) {
-            info.textContent = `${selectedCount} selected / ${totalCount} items`;
-        } else {
-            info.textContent = `${totalCount} items`;
+        // For as long as it takes: a large folder can take the device minutes.
+        if (this.deleting > 0) {
+            parts.push(`deleting ${this.deleting} item${this.deleting > 1 ? 's' : ''} on the device...`);
         }
+        info.textContent = parts.join(' \u00b7 ');
     }
 
-    /** Give the footer to a message for its time; a listing that comes in meanwhile does not take it back. */
-    private showFooterNote(text: string): void {
+    private transferFailed(kind: TransferFailure['kind'], name: string, reason: string): void {
+        console.error(TAG, `${kind} failed: ${name}: ${reason}`);
+        this.failedTransfers.push({ kind, name, reason });
+        this.showFooterNote();
+    }
+
+    private deleteFailed(note: string): void {
+        this.deleteNote = note;
+        this.showFooterNote();
+    }
+
+    /**
+     * Give the footer to the message for its time, which starts again with each
+     * failure; a listing that comes in meanwhile does not take it back.
+     */
+    private showFooterNote(): void {
         const info = this.getFooterInfo();
         if (!info) return;
-        info.textContent = text;
+        info.textContent = [describeTransferFailures(this.failedTransfers), this.deleteNote]
+            .filter(Boolean)
+            .join(' \u00b7 ');
         clearTimeout(this.footerNoteTimer);
         this.footerNoteTimer = window.setTimeout(() => {
             this.footerNoteTimer = undefined;
+            this.failedTransfers = [];
+            this.deleteNote = '';
             this.updateFooterInfo();
         }, FOOTER_NOTE_TIMEOUT);
     }
@@ -1350,7 +1373,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         if (this.filePushHandler) {
             this.filePushHandler.onFilesDrop(files);
         } else {
-            this.onError('not connected to the device');
+            for (const { name } of files) this.onError('not connected to the device', name);
         }
 
         // Reset input so the same file can be uploaded again
@@ -1428,7 +1451,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
             progressEl.classList.add('error');
             if (nameSpan) nameSpan.textContent = `${fileName}: ${message}`;
             // The row goes soon, and may not be on screen at all.
-            this.showFooterNote(`upload failed: ${fileName}: ${message}`);
+            this.transferFailed('upload', fileName, message);
             if (!upload.timeout) {
                 upload.timeout = window.setTimeout(() => {
                     row.remove();
@@ -1455,9 +1478,8 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         }
     }
 
-    public onError(error: string | Error): void {
-        console.error(TAG, 'upload error:', error);
-        this.showFooterNote(`upload failed: ${error instanceof Error ? error.message : error}`);
+    public onError(error: string | Error, fileName: string): void {
+        this.transferFailed('upload', fileName, error instanceof Error ? error.message : error);
     }
 
     // ── Delete ──
@@ -1471,6 +1493,9 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
     }
 
     private async deleteFiles(paths: string[]): Promise<void> {
+        const folder = this.getPath();
+        this.deleting += paths.length;
+        this.updateFooterInfo();
         try {
             const resp = await fetch('/api/devices/files/delete', {
                 method: 'POST',
@@ -1489,12 +1514,15 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
             const failure = describeDeleteResponse(resp.status, resp.ok, body);
             if (failure) {
                 console.error(TAG, `delete errors:\n${failure.details.join('\n')}`);
-                this.showFooterNote(failure.message);
+                this.deleteFailed(failure.message);
             }
         } catch (err) {
             console.error(TAG, 'delete request failed:', err);
-            this.showFooterNote('delete request failed');
+            this.deleteFailed('delete request failed');
         }
-        this.reloadDirectory();
+        this.deleting -= paths.length;
+        this.updateFooterInfo();
+        // The list of another folder has not changed: its ticks and its filter stay.
+        if (folder === this.getPath()) this.reloadDirectory();
     }
 }
