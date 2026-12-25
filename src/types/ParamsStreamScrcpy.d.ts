@@ -12,6 +12,8 @@ export interface ParamsStreamScrcpy extends ParamsStream {
     audioEnabled?: boolean | undefined;
     audioSource?: 'playback' | 'output' | 'mic' | undefined;
     encoderName?: string | undefined;
+    /** Whether the stream starts with keyboard capture on (default true); the toolbar's box changes it. */
+    keyboard?: boolean | undefined;
     /**
      * What is saved for the device, for a stream that names no `videoCodec`:
      * its codec and encoder are used as far as the device still has them.

@@ -100,6 +100,7 @@ import { waitFor } from '../../../../testSupport/waitFor';
 import { settingsService } from '../../../client/SettingsService';
 import { ControlMessage } from '../../../controlMessage/ControlMessage';
 import type { PlayerClass } from '../../../player/BasePlayer';
+import { parseEmbedParams } from '../../../public/embed-entry';
 import { startStream } from '../../../public/startStream';
 import type { StartStreamOptions } from '../../../public/types';
 import VideoSettings from '../../../VideoSettings';
@@ -359,5 +360,162 @@ describe('a stream that is still running', () => {
         expect(h.touch.size).toBe(0);
         stream.uhidBox().click();
         expect(touchModes()).toEqual(['touch']);
+    });
+});
+
+describe('a page that asks for no keyboard capture', () => {
+    it.each([
+        ['startStream', { keyboard: false }],
+        ['embed.html', parseEmbedParams(new URLSearchParams('device=device-1&keyboard=false')).options],
+    ])('keeps every key, through %s', async (_what, options) => {
+        const stream = embed(options);
+        const live = await socket(1);
+        live.fireMetadata();
+        expect(pageKeyIsTaken()).toBe(false);
+        expect(stream.keyboardBox().checked).toBe(false);
+        // Touch is not the keyboard.
+        expect(h.touch.size).toBe(1);
+
+        stream.refresh();
+        expect(pageKeyIsTaken()).toBe(false);
+        (await socket(2)).fireClose(1006);
+        stream.refresh();
+        (await socket(3)).fireMetadata();
+        expect(pageKeyIsTaken()).toBe(false);
+
+        stream.uhidBox().click();
+        stream.uhidBox().click();
+        expect(pageKeyIsTaken()).toBe(false);
+        expect(h.sockets.flatMap((s) => s.sent)).not.toContain(TYPE_KEYCODE);
+    });
+
+    it('can still switch it on with the box', async () => {
+        const stream = embed({ keyboard: false });
+        const live = await socket(1);
+        stream.keyboardBox().click();
+        expect(stream.keyboardBox().checked).toBe(true);
+        expect(pageKeyIsTaken()).toBe(true);
+        expect(live.sent).toEqual([TYPE_KEYCODE]);
+    });
+
+    it.each([[undefined], [true]])('and one that asks for %s gets it, box ticked', async (keyboard) => {
+        const stream = embed({ keyboard });
+        await socket(1);
+        expect(stream.keyboardBox().checked).toBe(true);
+        expect(pageKeyIsTaken()).toBe(true);
+    });
+});
+
+describe('switching UHID off on a running stream', () => {
+    it('gives the keyboard back to the stream when its box is ticked', async () => {
+        const stream = embed();
+        const live = await socket(1);
+        stream.uhidBox().click();
+        stream.uhidBox().click();
+        live.sent.length = 0;
+        expect(pageKeyIsTaken()).toBe(true);
+        expect(live.sent).toEqual([TYPE_KEYCODE]);
+    });
+
+    it('leaves it to the page when the box was unticked, also while UHID was on', async () => {
+        const stream = embed();
+        await socket(1);
+        stream.uhidBox().click();
+        stream.keyboardBox().click();
+        stream.uhidBox().click();
+        expect(pageKeyIsTaken()).toBe(false);
+    });
+
+    it('sends a key once when the keyboard box is ticked while UHID is on', async () => {
+        const stream = embed({ keyboard: false });
+        const live = await socket(1);
+        stream.uhidBox().click();
+        stream.keyboardBox().click();
+        live.sent.length = 0;
+        expect(pageKeyIsTaken()).toBe(true);
+        expect(live.sent).toEqual([TYPE_UHID_INPUT]);
+        stream.uhidBox().click();
+        live.sent.length = 0;
+        expect(pageKeyIsTaken()).toBe(true);
+        expect(live.sent).toEqual([TYPE_KEYCODE]);
+    });
+});
+
+describe('the container of a stream that Refresh revived', () => {
+    const ACTIVE = 'data-ws-scrcpy-active';
+
+    it.each(ENDS)('is in use again, after %s', async (_what, code) => {
+        const onError = vi.fn();
+        const onDisconnect = vi.fn();
+        const stream = embed({ onError, onDisconnect });
+        const calls = () => onError.mock.calls.length + onDisconnect.mock.calls.length;
+        (await socket(1)).fireClose(code);
+        expect(stream.container.hasAttribute(ACTIVE)).toBe(false);
+        stream.refresh();
+        const again = await socket(2);
+        expect(stream.container.hasAttribute(ACTIVE)).toBe(true);
+        expect(() => startStream(stream.container, 'device-1')).toThrow(/already has an active stream/);
+        again.fireMetadata();
+        expect(stream.handle.isConnected).toBe(true);
+        expect(calls()).toBe(1);
+
+        // It ends like the first time: one callback, and the container is free.
+        again.fireClose(code);
+        expect(calls()).toBe(2);
+        expect(stream.handle.isConnected).toBe(false);
+        expect(stream.container.hasAttribute(ACTIVE)).toBe(false);
+        startStream(stream.container, 'device-1', { codec: 'h264' });
+        await socket(3);
+        expect(stream.container.querySelectorAll('.device-view')).toHaveLength(1);
+    });
+
+    it('is free after stop(), which reports the end once', async () => {
+        const onDisconnect = vi.fn();
+        const stream = embed({ onDisconnect });
+        (await socket(1)).fireClose(1000);
+        stream.refresh();
+        await socket(2);
+        stream.handle.stop();
+        expect(onDisconnect).toHaveBeenCalledTimes(2);
+        expect(stream.container.hasAttribute(ACTIVE)).toBe(false);
+        expect(stream.container.childElementCount).toBe(0);
+        expect(pageKeyIsTaken()).toBe(false);
+    });
+
+    it('stays with another stream that has started there: Refresh does nothing and says so', async () => {
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const stream = embed();
+        const old = await socket(1);
+        const refresh = stream.container.querySelector<HTMLButtonElement>('button[title="Refresh stream"]')!;
+        old.fireClose(1000);
+        startStream(stream.container, 'device-1', { codec: 'h264' });
+        const other = await socket(2);
+        warn.mockClear();
+
+        refresh.click();
+        expect(h.sockets).toHaveLength(2);
+        expect(warn).toHaveBeenCalledOnce();
+        expect(warn.mock.calls[0]!.join(' ')).toMatch(/not refreshing.*another/i);
+        expect(stream.container.hasAttribute(ACTIVE)).toBe(true);
+        expect(stream.container.querySelectorAll('.device-view')).toHaveLength(1);
+        old.sent.length = 0;
+        expect(pageKeyIsTaken()).toBe(true);
+        expect(old.sent).toEqual([]);
+        expect(other.sent).toEqual([TYPE_KEYCODE]);
+    });
+
+    it('stays with a stream another copy of the library has started there', async () => {
+        // Two bundles on one page share the mark on the container and nothing else.
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const stream = embed();
+        (await socket(1)).fireClose(1000);
+        stream.container.setAttribute(ACTIVE, '1');
+        warn.mockClear();
+        stream.refresh();
+        expect(h.sockets).toHaveLength(1);
+        expect(warn).toHaveBeenCalledOnce();
+        expect(pageKeyIsTaken()).toBe(false);
+        stream.handle.stop();
+        expect(stream.container.hasAttribute(ACTIVE)).toBe(true);
     });
 });

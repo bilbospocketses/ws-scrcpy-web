@@ -52,6 +52,7 @@ export class GoogToolBox extends ToolBox {
         player: BasePlayer,
         client: StreamClientScrcpy,
         deviceKind?: 'phone' | 'tablet' | 'tv',
+        capturesKeyboard = true,
     ): GoogToolBox {
         const playerName = player.getName();
         const list = BUTTONS.slice();
@@ -88,7 +89,7 @@ export class GoogToolBox extends ToolBox {
             SvgImage.Icon.KEYBOARD,
             `capture_keyboard_${udid}_${playerName}`,
         );
-        keyboard.getElement().checked = true;
+        keyboard.getElement().checked = capturesKeyboard;
         keyboard.addEventListener('click', (_, el) => {
             const element = el.getElement();
             client.setHandleKeyboardEvents(element.checked);

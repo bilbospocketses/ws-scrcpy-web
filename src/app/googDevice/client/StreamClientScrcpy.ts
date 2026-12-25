@@ -193,6 +193,12 @@ export class StreamClientScrcpy
     /** Public hook — fires on async stream errors (WebSocket refused, probe failure, etc.). */
     public onErrorReceived?: ((err: Error) => void) | undefined;
 
+    /**
+     * Asked before Refresh connects a stream that has ended again. False when its
+     * place on the page belongs to another stream by now, and Refresh must do nothing.
+     */
+    public onReviveRequested?: (() => boolean) | undefined;
+
     public static registerPlayer(playerClass: PlayerClass): void {
         if (playerClass.isSupported()) {
             this.players.set(playerClass.playerFullName, playerClass);
@@ -257,6 +263,7 @@ export class StreamClientScrcpy
     ) {
         super(params);
         const { udid, player: playerName } = this.params;
+        this.keyboardWanted = params.keyboard ?? true;
         this.startStream({
             udid,
             player,
@@ -565,7 +572,7 @@ export class StreamClientScrcpy
         // Only now that a stop can take it down again
         this.setTouchListeners(player);
 
-        const googToolBox = GoogToolBox.createToolBox(udid, player, this, deviceKind);
+        const googToolBox = GoogToolBox.createToolBox(udid, player, this, deviceKind, this.keyboardWanted);
         this.controlButtons = googToolBox.getHolderElement();
         deviceView.appendChild(this.controlButtons);
         const video = document.createElement('div');
@@ -734,7 +741,11 @@ export class StreamClientScrcpy
         // The toolbar is on the page before the first connection: until the
         // probe has answered there is no codec to reconnect with, and
         // startStream opens the socket itself. A stopped stream stays stopped.
-        if (this.isStopping || !this.demuxer) return;
+        if (!this.demuxer) return;
+        if (this.isStopping || (this.hasEnded && this.onReviveRequested?.() === false)) {
+            console.warn(TAG, 'Not refreshing: this stream was stopped, or another one has started in its place');
+            return;
+        }
         console.log(TAG, 'Refreshing stream (reconnect for fresh keyframe)');
         this.frameSizes.clear();
         this.frameSampleCount = 0;
@@ -788,6 +799,10 @@ export class StreamClientScrcpy
      */
     private resumeInput(): void {
         this.hasEnded = false;
+        // Detached by the end already; what is left would only look switched on.
+        this.uhidKeyboard = undefined;
+        this.uhidMouse = undefined;
+        this.uhidManager = undefined;
         if (this.uhidOn) return;
         if (this.player) this.setTouchListeners(this.player);
         this.setHandleKeyboardEvents(this.keyboardWanted);
@@ -800,7 +815,8 @@ export class StreamClientScrcpy
 
     public setHandleKeyboardEvents(enabled: boolean): void {
         this.keyboardWanted = enabled;
-        if (enabled && this.takesInput()) {
+        // While UHID has the keyboard, a key sent here too would arrive twice.
+        if (enabled && this.takesInput() && !this.uhidManager) {
             KeyInputHandler.addEventListener(this);
         } else {
             KeyInputHandler.removeEventListener(this);
@@ -841,6 +857,8 @@ export class StreamClientScrcpy
             if (this.player && !this.hasEnded) {
                 this.setTouchListeners(this.player);
             }
+            // ...and the keyboard, if its box is ticked
+            this.setHandleKeyboardEvents(this.keyboardWanted);
         }
     }
 

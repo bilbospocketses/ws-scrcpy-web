@@ -25,6 +25,7 @@ const endedStreams = new WeakMap<HTMLElement, () => void>();
 interface StreamClientInstanceHooks {
     onMetadataReceived?: (info: StreamInfo) => void;
     onErrorReceived?: (err: Error) => void;
+    onReviveRequested?: () => boolean;
 }
 
 /**
@@ -51,9 +52,9 @@ export function startStream(container: HTMLElement, deviceId: string, options: S
 
     let isConnected = false;
     let stopFn: (() => void) | undefined;
-    // This stream marks the container once and unmarks it once: by then the
-    // mark can belong to the next stream, which an old handle, or an old
-    // socket's late close, must not touch.
+    // This stream unmarks the container only while the mark is its own: later
+    // it can belong to the next stream, which an old handle, or an old socket's
+    // late close, must not touch.
     let ownsContainer = true;
     const release = () => {
         if (!ownsContainer) return false;
@@ -65,6 +66,15 @@ export function startStream(container: HTMLElement, deviceId: string, options: S
     const endedByItself = () => {
         isConnected = false;
         if (release() && stopFn) endedStreams.set(container, stopFn);
+    };
+    /** Refresh wants to connect the ended stream again: take the container back, unless it is taken. */
+    const revive = () => {
+        if (ownsContainer) return true;
+        if (container.hasAttribute(ACTIVE_STREAM_ATTR)) return false;
+        endedStreams.delete(container);
+        container.setAttribute(ACTIVE_STREAM_ATTR, '1');
+        ownsContainer = true;
+        return true;
     };
 
     const codecMap: Record<NonNullable<StartStreamOptions['codec']>, string> = {
@@ -105,6 +115,7 @@ export function startStream(container: HTMLElement, deviceId: string, options: S
         ...(typeof options.audio === 'boolean' ? { audioEnabled: options.audio } : {}),
         ...(options.audioSource !== undefined ? { audioSource: options.audioSource } : {}),
         ...(options.audioCodec !== undefined ? { audioCodec: options.audioCodec } : {}),
+        ...(options.keyboard !== undefined ? { keyboard: options.keyboard } : {}),
     };
 
     // Only build a VideoSettings when the caller actually provided one of the
@@ -164,6 +175,7 @@ export function startStream(container: HTMLElement, deviceId: string, options: S
             endedByItself();
             options.onError?.(err);
         };
+        hooked.onReviveRequested = revive;
     } catch (err) {
         release();
         // A start failure is reported through onError only, and the caller
