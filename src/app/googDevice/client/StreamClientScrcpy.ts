@@ -389,10 +389,6 @@ export class StreamClientScrcpy
             this.player.setSessionInfo(meta.videoCodec, meta.audioCodec, meta.videoEncoder || this.params.encoderName);
         }
 
-        // Only now does the server have the device's control socket; UHID devices
-        // asked for before that would never be created.
-        if (this.uhidWanted) this.toggleUhid(true);
-
         // Public hook — fire after session metadata is parsed. Mirrors the
         // fields used by the stats overlay above so there is a single source
         // of truth for codec/encoder/resolution.
@@ -437,10 +433,11 @@ export class StreamClientScrcpy
      * picture may still be up, but the page has its keyboard and mouse back.
      */
     private hasEnded = false;
-    /** What the toolbar's input controls ask for; it takes effect while there is a connection. */
+    /** What the toolbar's controls ask for, for when a connection takes input again. */
     private keyboardWanted = true;
-    private uhidWanted = false;
     private dpadMode = true;
+    /** UHID was switched on and not off again, though the end of a connection ends its devices. */
+    private uhidOn = false;
 
     public onDisconnected = (ev?: CloseEvent): void => {
         // Decide failure-vs-normal FIRST, before any callback runs. The
@@ -784,14 +781,14 @@ export class StreamClientScrcpy
     }
 
     /**
-     * Refresh connected an ended stream again: take back the input the end let
-     * go of, as the toolbar shows it. UHID follows in onMetadata.
+     * Refresh connected an ended stream again: take back the keyboard, if its
+     * box is ticked, and touch, which the end released and nothing else sets up
+     * again. Not where UHID had taken their place: its devices ended with the
+     * connection, and it is back once its box is unticked and ticked.
      */
     private resumeInput(): void {
         this.hasEnded = false;
-        this.uhidKeyboard = undefined;
-        this.uhidMouse = undefined;
-        this.uhidManager = undefined;
+        if (this.uhidOn) return;
         if (this.player) this.setTouchListeners(this.player);
         this.setHandleKeyboardEvents(this.keyboardWanted);
     }
@@ -811,9 +808,10 @@ export class StreamClientScrcpy
     }
 
     public toggleUhid(enabled: boolean): void {
-        this.uhidWanted = enabled;
+        // An ended stream has no use for the keyboard, and the page has.
+        this.uhidOn = enabled && !this.hasEnded;
         if (enabled) {
-            if (this.uhidManager || !this.takesInput()) return;
+            if (this.uhidManager || this.hasEnded) return;
             this.uhidManager = new UhidManager((msg) => this.sendMessage(msg));
             this.uhidManager.start();
 

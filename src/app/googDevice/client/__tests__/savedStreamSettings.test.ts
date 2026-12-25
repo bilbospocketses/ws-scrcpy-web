@@ -70,7 +70,7 @@ vi.mock('../../toolbox/GoogToolBox', () => ({
             stream.client = client;
             stream.kind = kind;
             const holder = document.createElement('div');
-            return { getHolderElement: () => holder };
+            return { getHolderElement: () => holder, setTakesControl: () => undefined };
         },
     },
 }));

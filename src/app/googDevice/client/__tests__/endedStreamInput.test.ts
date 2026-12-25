@@ -258,24 +258,40 @@ describe('Refresh on an ended stream', () => {
         expect(h.touch.size).toBe(0);
     });
 
-    it('brings back UHID input when its box is ticked, once the device can take it', async () => {
+    it('leaves UHID off until its box is ticked again, since its devices ended with the connection', async () => {
         const stream = embed();
         const live = await socket(1);
         stream.uhidBox().click();
-        expect(live.sent).toContain(TYPE_UHID_CREATE);
+        expect(live.sent).toEqual([TYPE_UHID_CREATE, TYPE_UHID_CREATE]);
+        expect(pageKeyIsTaken()).toBe(true);
         live.fireClose(1000);
         expect(pageKeyIsTaken()).toBe(false);
 
         stream.refresh();
         const again = await socket(2);
-        // The server drops what arrives before it has the device's control socket.
-        expect(again.sent).not.toContain(TYPE_UHID_CREATE);
         again.fireMetadata();
-        expect(again.sent.filter((type) => type === TYPE_UHID_CREATE)).toHaveLength(2);
-        expect(h.touch.size).toBe(0);
+        expect(pageKeyIsTaken()).toBe(false);
+        stream.uhidBox().click();
+        stream.uhidBox().click();
         again.sent.length = 0;
         expect(pageKeyIsTaken()).toBe(true);
         expect(again.sent).toEqual([TYPE_UHID_INPUT]);
+        expect(h.touch.size).toBe(0);
+    });
+
+    it('brings back the keyboard and touch when UHID was unticked after the end', async () => {
+        const stream = embed();
+        const live = await socket(1);
+        stream.uhidBox().click();
+        live.fireClose(1000);
+        stream.uhidBox().click();
+        expect(h.touch.size).toBe(0);
+        stream.refresh();
+        const again = await socket(2);
+        again.sent.length = 0;
+        expect(pageKeyIsTaken()).toBe(true);
+        expect(again.sent).toEqual([TYPE_KEYCODE]);
+        expect(touchModes()).toEqual(['d-pad']);
     });
 });
 
