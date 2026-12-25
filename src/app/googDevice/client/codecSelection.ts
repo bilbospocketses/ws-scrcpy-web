@@ -50,13 +50,23 @@ export function encoderMatchesCodec(encoderName: string, codec: string): boolean
 export const CODEC_PREFERENCE: readonly string[] = ['h265', 'h264', 'av1', 'vp8', 'vp9'];
 
 /**
- * Last resort when no codec in the preference order is usable.
+ * Last resort when no codec in the preference order is known to work.
  *
  * Still H.264: it is the one codec essentially every device and browser has
- * some path for, so it remains the best blind guess. Reaching it now means
- * genuinely nothing matched, rather than "the device only does VP8/VP9".
+ * some path for, so it remains the best blind guess. It is a guess for when the
+ * browser cannot tell, or the device has not said: a browser that answers "no"
+ * to it is never sent it.
  */
 export const FALLBACK_CODEC = 'h264';
+
+/** What the user is told when the browser refuses every codec the device offers. */
+export const NO_SHARED_FORMAT = 'This browser cannot play any video format this device offers.';
+
+/**
+ * Whether the browser decodes a codec; `undefined` when it cannot tell
+ * (`probeDecodeSupport`). Only `false` is a no.
+ */
+export type CanDecode = (codec: string) => Promise<boolean | undefined>;
 
 /**
  * Recognise the *software* encoders rather than enumerating hardware vendors.
@@ -145,30 +155,41 @@ export function resolveSavedChoice(
     return { videoCodec, encoderName: pickEncoderForCodec(videoEncoders, videoCodec) };
 }
 
+/** The fallback, unless the browser refuses it: then `untold`, a codec it could not tell about, if there is one. */
+async function fallBack(canDecode: CanDecode, untold: CodecChoice | undefined): Promise<CodecChoice | undefined> {
+    return (await canDecode(FALLBACK_CODEC)) === false ? untold : { videoCodec: FALLBACK_CODEC };
+}
+
 /**
  * Walk the preference order and return the first codec the device can encode
- * and the browser can decode, together with the encoder to ask for.
+ * and the browser can decode, together with the encoder to ask for. Undefined
+ * when the browser refuses every codec the device offers: there is nothing to
+ * stream with.
  *
  * `canDecode` is injected rather than imported so the browser probe can be
  * substituted in tests; it is asked only about codecs the device can actually
- * produce, so a device with one encoder costs one probe rather than five.
+ * produce, so a device with one encoder costs one probe rather than five. The
+ * fallback, when it comes to that, is asked about once more.
  */
 export async function chooseCodec(
     videoEncoders: readonly string[],
-    canDecode: (codec: string) => Promise<boolean>,
+    canDecode: CanDecode,
     log: (message: string) => void = () => {},
-): Promise<CodecChoice> {
-    for (const codec of CODEC_PREFERENCE) {
-        if (!deviceHasEncoderFor(videoEncoders, codec)) continue;
-        if (!(await canDecode(codec))) {
-            log(`Device has ${codec} encoder but browser cannot decode it`);
-            continue;
-        }
+): Promise<CodecChoice | undefined> {
+    const offered = CODEC_PREFERENCE.filter((codec) => deviceHasEncoderFor(videoEncoders, codec));
+    let untold: CodecChoice | undefined;
+    for (const codec of offered) {
         const encoderName = pickEncoderForCodec(videoEncoders, codec);
-        log(`Auto-detected: codec=${codec}, encoder=${encoderName}`);
-        return { videoCodec: codec, encoderName };
+        const answer = await canDecode(codec);
+        if (answer) {
+            log(`Auto-detected: codec=${codec}, encoder=${encoderName}`);
+            return { videoCodec: codec, encoderName };
+        }
+        if (answer === undefined) untold ??= { videoCodec: codec, encoderName };
+        log(`Device has ${codec} encoder but browser ${answer === false ? 'cannot decode it' : 'cannot tell'}`);
     }
-    return { videoCodec: FALLBACK_CODEC };
+    if (offered.length > 0 && !untold) return undefined;
+    return fallBack(canDecode, untold);
 }
 
 /**
@@ -177,17 +198,20 @@ export async function chooseCodec(
  * Browser support is the only signal available, so this is speculative for
  * every codec it can return; the device may not be able to encode the answer.
  * It walks the same preference order so the two paths cannot disagree about
- * what "preferred" means.
+ * what "preferred" means. Undefined when the browser refuses every codec.
  */
 export async function chooseCodecWithoutProbe(
-    canDecode: (codec: string) => Promise<boolean>,
+    canDecode: CanDecode,
     log: (message: string) => void = () => {},
-): Promise<CodecChoice> {
+): Promise<CodecChoice | undefined> {
+    let untold: CodecChoice | undefined;
     for (const codec of CODEC_PREFERENCE) {
-        if (await canDecode(codec)) {
+        const answer = await canDecode(codec);
+        if (answer) {
             log(`Auto-detected best codec (no probe): ${codec}`);
             return { videoCodec: codec };
         }
+        if (answer === undefined) untold ??= { videoCodec: codec };
     }
-    return { videoCodec: FALLBACK_CODEC };
+    return fallBack(canDecode, untold);
 }

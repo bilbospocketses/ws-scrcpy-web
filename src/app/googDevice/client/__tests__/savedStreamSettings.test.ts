@@ -23,10 +23,12 @@ import { WebCodecsPlayer } from '../../../player/WebCodecsPlayer';
  * URL is what the server would be asked for.
  */
 
-const { probeMock, sockets, undecodable, touchCreate, touchRelease, stream } = vi.hoisted(() => ({
+const { probeMock, sockets, undecodable, unanswered, touchCreate, touchRelease, stream } = vi.hoisted(() => ({
     probeMock: vi.fn(),
     sockets: [] as string[],
     undecodable: new Set<string>(),
+    /** Codecs the browser gives no answer about. */
+    unanswered: new Set<string>(),
     touchCreate: vi.fn(),
     touchRelease: vi.fn(),
     stream: {
@@ -91,11 +93,12 @@ vi.mock('../../../player/webCodecsConfig', async (importOriginal) => ({
     ...(await importOriginal<typeof import('../../../player/webCodecsConfig')>()),
     probeDecodeSupport: async (codec: string) => {
         if (stream.decodeError) throw stream.decodeError;
-        return !undecodable.has(codec);
+        return unanswered.has(codec) ? undefined : !undecodable.has(codec);
     },
 }));
 
 import { startStream } from '../../../public/startStream';
+import type { StartStreamOptions } from '../../../public/types';
 import { ConfigureScrcpy } from '../ConfigureScrcpy';
 import { DeviceTracker } from '../DeviceTracker';
 import { StreamClientScrcpy } from '../StreamClientScrcpy';
@@ -109,6 +112,7 @@ const HEVC = 'c2.android.hevc.encoder';
 const VP8 = 'c2.android.vp8.encoder';
 const HW_HEVC = 'OMX.Exynos.HEVC.Encoder';
 const AV1 = 'c2.android.av1.encoder';
+const VP9 = 'c2.android.vp9.encoder';
 
 const PROBE: ProbeResult = {
     width: 1920,
@@ -324,6 +328,7 @@ beforeEach(() => {
     settingsGate = undefined;
     sockets.length = 0;
     undecodable.clear();
+    unanswered.clear();
     touchCreate.mockClear();
     touchRelease.mockClear();
     stream.client = undefined;
@@ -1061,6 +1066,176 @@ describe('the card connect button (DeviceTracker.openConnectModal)', () => {
         stream.client!.refreshStream();
         expect(sockets).toHaveLength(1);
         expect(touchRelease).toHaveBeenCalledOnce();
+    });
+});
+
+describe('a browser that cannot play any format the device offers', () => {
+    const SENTENCE = 'This browser cannot play any video format this device offers.';
+    const ALL = ['h264', 'h265', 'av1', 'vp8', 'vp9'];
+    const refuse = (...codecs: string[]) => {
+        for (const codec of codecs) undecodable.add(codec);
+    };
+    const offer = (...videoEncoders: string[]) => probeMock.mockResolvedValue({ ...PROBE, videoEncoders });
+    const connectButton = () => document.querySelector<HTMLButtonElement>('.modal-footer .connect-btn')!;
+
+    /** Run `start` and wait until the startStream it leads to has ended, one way or the other. */
+    async function ended(start: () => unknown): Promise<void> {
+        const started = vi.spyOn(StreamClientScrcpy.prototype, 'startStream');
+        await start();
+        await Promise.allSettled([started.mock.results[0]!.value]);
+    }
+
+    /** startStream on a container of its own, as a library user or the embed page calls it. */
+    async function startOne(options: StartStreamOptions = {}) {
+        const container = document.createElement('div');
+        document.body.appendChild(container);
+        const onError = vi.fn();
+        const onDisconnect = vi.fn();
+        await ended(() => startStream(container, UDID, { ...options, onError, onDisconnect }));
+        return { container, onError, onDisconnect };
+    }
+
+    it.each([
+        ['nothing saved', undefined],
+        ['h264 saved in another browser', 'h264'],
+    ])('the card says so in the stream window and opens no socket, with %s', async (_what, codec) => {
+        refuse('h264');
+        offer(AVC);
+        const row = codec ? { video: videoRow(codec, AVC) } : {};
+        rows[SERIAL] = row;
+        await ended(pressConnect);
+        expect(document.querySelector('.connect-modal-error')?.textContent).toBe(`stream failed: ${SENTENCE}`);
+        expect(sockets).toHaveLength(0);
+        expect(document.querySelector('.device-view')).toBeNull();
+        expect(playerStop).toHaveBeenCalledOnce();
+        expect(rows[SERIAL]).toEqual(row);
+    });
+
+    it('the dialog says so, offers what the device has, and keeps connect disabled', async () => {
+        refuse('h264');
+        offer(AVC);
+        await openSettled();
+        expect(status()).toBe(SENTENCE.toLowerCase());
+        expect(document.querySelector('.modal-footer .status-text')?.classList.contains('status-error')).toBe(true);
+        expect(Array.from(field<HTMLSelectElement>('videoCodec').options, (o) => o.value)).toEqual(['h264']);
+        expect(connectButton().disabled).toBe(true);
+
+        // Nothing in the dialog makes the browser play it.
+        choose('videoCodec', 'h264');
+        for (const button of ['reset', 'load', 'save'] as const) settingsButton(button).click();
+        await waitFor(() => expect(rows[SERIAL]?.video).toBeDefined());
+        connectButton().click();
+        expect(connectButton().disabled).toBe(true);
+        expect(status()).toBe(SENTENCE.toLowerCase());
+        expect(probeMock).toHaveBeenCalledOnce();
+        expect(sockets).toHaveLength(0);
+    });
+
+    it('the dialog can connect after a second probe that finds a format', async () => {
+        refuse('h264');
+        offer(AVC);
+        const dialog = await openSettled();
+        expect(connectButton().disabled).toBe(true);
+        offer(AVC, VP9);
+        await (dialog as unknown as { runProbe(): Promise<void> }).runProbe();
+        expect([status(), connectButton().disabled, videoCodec()]).toEqual(['ready', false, 'vp9']);
+    });
+
+    it.each<[string, StartStreamOptions]>([
+        ['no format named', {}],
+        ['h264 named', { codec: 'h264', encoder: AVC }],
+        ['another refused format named', { codec: 'h265' }],
+    ])('startStream tells onError once and frees the container, with %s', async (_what, options) => {
+        refuse('h264', 'h265');
+        offer(AVC);
+        const { container, onError, onDisconnect } = await startOne(options);
+        expect(onError).toHaveBeenCalledExactlyOnceWith(new Error(SENTENCE));
+        expect(onDisconnect).not.toHaveBeenCalled();
+        expect(sockets).toHaveLength(0);
+        expect(container.childElementCount).toBe(0);
+        expect(container.hasAttribute(ACTIVE)).toBe(false);
+        expect(probeMock).toHaveBeenCalledOnce();
+    });
+
+    it('says so after a failed device probe only when the browser refuses every format', async () => {
+        probeMock.mockRejectedValue(new Error('down'));
+        refuse(...ALL);
+        const { onError } = await startOne();
+        expect(onError).toHaveBeenCalledExactlyOnceWith(new Error(SENTENCE));
+        expect(sockets).toHaveLength(0);
+    });
+
+    it('says so for a device that names no format we know when the browser refuses h264', async () => {
+        refuse('h264');
+        offer('OMX.vendor.mystery');
+        const { onError } = await startOne();
+        expect(onError).toHaveBeenCalledExactlyOnceWith(new Error(SENTENCE));
+        expect(sockets).toHaveLength(0);
+    });
+
+    it('stays silent when the window was closed while the probe was out', async () => {
+        refuse('h264');
+        const answer = holdProbe();
+        const said = vi.spyOn(console, 'error');
+        await ended(async () => {
+            await pressConnect();
+            await waitFor(() => expect(probeMock).toHaveBeenCalledOnce());
+            Array.from(document.querySelectorAll<HTMLElement>('dialog.connect-modal .modal-close')).at(-1)!.click();
+            answer({ ...PROBE, videoEncoders: [AVC] });
+        });
+        expect(document.querySelector('.connect-modal-error')).toBeNull();
+        expect(said).not.toHaveBeenCalled();
+        expect(sockets).toHaveLength(0);
+    });
+
+    it.each(['h264', 'h265'] as const)(
+        'a refused %s that was named gives way to what the device has',
+        async (codec) => {
+            refuse('h264', 'h265');
+            offer(AVC, HEVC, VP9);
+            const { onError } = await startOne({ codec, encoder: AVC });
+            expect(sockets.map(asked)).toMatchObject([{ videoCodec: 'vp9', encoderName: VP9 }]);
+            expect(onError).not.toHaveBeenCalled();
+        },
+    );
+
+    describe('is not what these are', () => {
+        it('a browser with h264 beside a device that offers only that', async () => {
+            refuse('h265', 'av1', 'vp8', 'vp9');
+            offer(AVC);
+            expect(await connectFromCard()).toMatchObject({ videoCodec: 'h264', encoderName: AVC });
+        });
+
+        it('a browser with h264 when the format named is refused: h264, without a device probe', async () => {
+            refuse('vp9');
+            await startOne({ codec: 'vp9', encoder: VP9 });
+            expect(sockets.map(asked)).toMatchObject([{ videoCodec: 'h264', encoderName: null }]);
+            expect(probeMock).not.toHaveBeenCalled();
+        });
+
+        it.each<[string, StartStreamOptions]>([
+            ['no format named', {}],
+            ['h264 named', { codec: 'h264' }],
+            ['vp9 named', { codec: 'vp9' }],
+        ])('a browser that cannot tell: h264 as ever, with %s', async (_what, options) => {
+            for (const codec of ALL) unanswered.add(codec);
+            await startOne(options);
+            expect(sockets.map(asked)).toMatchObject([{ videoCodec: 'h264', encoderName: null }]);
+        });
+
+        it('a browser that cannot tell, in the dialog', async () => {
+            for (const codec of ALL) unanswered.add(codec);
+            offer(AVC);
+            await openDialog();
+            expect(connectButton().disabled).toBe(false);
+        });
+
+        it('a failed device probe in a browser that plays something', async () => {
+            probeMock.mockRejectedValue(new Error('down'));
+            refuse('h265', 'h264', 'av1', 'vp8');
+            await startOne();
+            expect(sockets.map(asked)).toMatchObject([{ videoCodec: 'vp9', encoderName: null }]);
+        });
     });
 });
 

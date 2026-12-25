@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
     CODEC_PREFERENCE,
     chooseCodec,
+    chooseCodecWithoutProbe,
     deviceHasEncoderFor,
     encoderMatchesCodec,
     isSoftwareEncoder,
@@ -30,6 +31,10 @@ const decodesOnly =
     (codec: string) =>
         Promise.resolve(codecs.includes(codec));
 
+/** Browser that decodes the first list and gives no answer about the second; to anything else it says no. */
+const answers = (yes: string[], untold: string[]) => (codec: string) =>
+    Promise.resolve(untold.includes(codec) ? undefined : yes.includes(codec));
+
 const SW_VP8 = 'c2.android.vp8.encoder';
 const SW_VP9 = 'c2.android.vp9.encoder';
 const SW_AVC = 'c2.android.avc.encoder';
@@ -45,43 +50,58 @@ describe('CODEC_PREFERENCE', () => {
 describe('chooseCodec', () => {
     it('prefers h265 when the device and browser both support it', async () => {
         const result = await chooseCodec([HW_HEVC, SW_AVC], decodesAll);
-        expect(result.videoCodec).toBe('h265');
-        expect(result.encoderName).toBe(HW_HEVC);
+        expect(result?.videoCodec).toBe('h265');
+        expect(result?.encoderName).toBe(HW_HEVC);
     });
 
     it('selects vp8 on a device whose only encoder is vp8', async () => {
         const result = await chooseCodec([SW_VP8], decodesAll);
-        expect(result.videoCodec).toBe('vp8');
-        expect(result.encoderName).toBe(SW_VP8);
+        expect(result?.videoCodec).toBe('vp8');
+        expect(result?.encoderName).toBe(SW_VP8);
     });
 
     it('selects vp9 on a device whose only encoder is vp9', async () => {
         const result = await chooseCodec([SW_VP9], decodesAll);
-        expect(result.videoCodec).toBe('vp9');
-        expect(result.encoderName).toBe(SW_VP9);
+        expect(result?.videoCodec).toBe('vp9');
+        expect(result?.encoderName).toBe(SW_VP9);
     });
 
     it('still prefers h264 over vp9 when the device offers both', async () => {
         const result = await chooseCodec([SW_AVC, SW_VP9], decodesAll);
-        expect(result.videoCodec).toBe('h264');
+        expect(result?.videoCodec).toBe('h264');
     });
 
     it('falls through to vp9 when the browser refuses the codecs ahead of it', async () => {
         const result = await chooseCodec([SW_AVC, SW_VP9], decodesOnly('vp9'));
-        expect(result.videoCodec).toBe('vp9');
-        expect(result.encoderName).toBe(SW_VP9);
+        expect(result?.videoCodec).toBe('vp9');
+        expect(result?.encoderName).toBe(SW_VP9);
     });
 
-    it('returns the bare h264 fallback when nothing at all matches', async () => {
-        const result = await chooseCodec([SW_VP8], decodesOnly('av1'));
-        expect(result.videoCodec).toBe('h264');
-        expect(result.encoderName).toBeUndefined();
+    it('chooses nothing when the browser refuses every codec the device offers', async () => {
+        await expect(chooseCodec([SW_VP8], decodesOnly('av1'))).resolves.toBeUndefined();
+        await expect(chooseCodec([SW_AVC], decodesOnly('av1', 'vp8', 'vp9'))).resolves.toBeUndefined();
     });
 
     it('returns the bare h264 fallback for a device that reports no encoders', async () => {
-        const result = await chooseCodec([], decodesAll);
-        expect(result.videoCodec).toBe('h264');
-        expect(result.encoderName).toBeUndefined();
+        await expect(chooseCodec([], decodesAll)).resolves.toEqual({ videoCodec: 'h264' });
+        await expect(chooseCodec([], decodesOnly('h264'))).resolves.toEqual({ videoCodec: 'h264' });
+    });
+
+    it('chooses nothing for a device that reports no encoders when the browser refuses h264', async () => {
+        await expect(chooseCodec([], decodesOnly('vp9'))).resolves.toBeUndefined();
+    });
+
+    it('returns the bare h264 fallback when the browser cannot tell', async () => {
+        await expect(chooseCodec([HW_HEVC, SW_AVC], () => Promise.resolve(undefined))).resolves.toEqual({
+            videoCodec: 'h264',
+        });
+    });
+
+    it('takes the codec the browser cannot tell about over an h264 it refuses', async () => {
+        await expect(chooseCodec([SW_AVC, SW_VP9], answers([], ['vp9']))).resolves.toEqual({
+            videoCodec: 'vp9',
+            encoderName: SW_VP9,
+        });
     });
 
     it('does not ask the browser about codecs the device cannot encode', async () => {
@@ -89,6 +109,27 @@ describe('chooseCodec', () => {
         await chooseCodec([SW_VP8], canDecode);
         expect(canDecode).toHaveBeenCalledTimes(1);
         expect(canDecode).toHaveBeenCalledWith('vp8');
+    });
+});
+
+describe('chooseCodecWithoutProbe', () => {
+    it('takes the first codec in the order that the browser decodes', async () => {
+        await expect(chooseCodecWithoutProbe(decodesAll)).resolves.toEqual({ videoCodec: 'h265' });
+        await expect(chooseCodecWithoutProbe(decodesOnly('vp8', 'vp9'))).resolves.toEqual({ videoCodec: 'vp8' });
+    });
+
+    it('returns the h264 fallback when the browser cannot tell', async () => {
+        await expect(chooseCodecWithoutProbe(() => Promise.resolve(undefined))).resolves.toEqual({
+            videoCodec: 'h264',
+        });
+    });
+
+    it('takes a codec the browser cannot tell about over an h264 it refuses', async () => {
+        await expect(chooseCodecWithoutProbe(answers([], ['vp8']))).resolves.toEqual({ videoCodec: 'vp8' });
+    });
+
+    it('chooses nothing when the browser refuses every codec', async () => {
+        await expect(chooseCodecWithoutProbe(decodesOnly())).resolves.toBeUndefined();
     });
 });
 

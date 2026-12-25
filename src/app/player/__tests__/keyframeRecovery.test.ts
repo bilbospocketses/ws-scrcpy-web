@@ -29,9 +29,11 @@ class FakeVideoDecoder {
     public state: 'unconfigured' | 'configured' | 'closed' = 'unconfigured';
     public decoded: { type: string }[] = [];
     public errorCb: (e: DOMException) => void;
+    public outputCb: (f: unknown) => void;
 
     constructor(init: { output: (f: unknown) => void; error: (e: DOMException) => void }) {
         this.errorCb = init.error;
+        this.outputCb = init.output;
         decoderInstances.push(this);
     }
     configure() {
@@ -64,6 +66,23 @@ class FakeEncodedVideoChunk {
 
 const VP_KEYFRAME = new Uint8Array([0x82, 0x49, 0x83, 0x42, 0x00, 0x11]);
 const VP_DELTA = new Uint8Array([0x01, 0x02, 0x03, 0x04]);
+
+// Annex B SPS and PPS for 1080x2400 baseline — enough for parseConfig to
+// identify h264 and build a decoder config.
+const H264_CONFIG = new Uint8Array([
+    0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1f, 0xda, 0x02, 0x80, 0xf6, 0xc0, 0x5a, 0x80, 0x80, 0x80, 0xa0, 0x00,
+    0x00, 0x00, 0x01, 0x68, 0xce, 0x3c, 0x80,
+]);
+const H264_KEYFRAME = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00]);
+const H264_DELTA = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x00, 0x01]);
+
+async function makeH264Player() {
+    const { WebCodecsPlayer } = await import('../WebCodecsPlayer');
+    const player = new WebCodecsPlayer('udid-h264');
+    player.setMetadataSize(1080, 2400);
+    player.setSessionInfo('h264', 'opus');
+    return player;
+}
 
 async function makeVp9Player() {
     const { WebCodecsPlayer } = await import('../WebCodecsPlayer');
@@ -193,23 +212,6 @@ describe('keyframe recovery (config-less codecs)', () => {
  * session from 1 config / 2 keyframes to 2 configs / 3 keyframes.
  */
 describe('keyframe recovery (codecs with a config packet)', () => {
-    // Annex B SPS for 1080x2400 baseline — enough for parseConfig to identify
-    // h264 and build a decoder config.
-    const H264_CONFIG = new Uint8Array([
-        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x1f, 0xda, 0x02, 0x80, 0xf6, 0xc0, 0x5a, 0x80, 0x80, 0x80, 0xa0,
-        0x00, 0x00, 0x00, 0x01, 0x68, 0xce, 0x3c, 0x80,
-    ]);
-    const H264_KEYFRAME = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x00]);
-    const H264_DELTA = new Uint8Array([0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0x00, 0x01]);
-
-    async function makeH264Player() {
-        const { WebCodecsPlayer } = await import('../WebCodecsPlayer');
-        const player = new WebCodecsPlayer('udid-h264');
-        player.setMetadataSize(1080, 2400);
-        player.setSessionInfo('h264', 'opus');
-        return player;
-    }
-
     it('does not configure up front — it waits for the config packet', async () => {
         await makeH264Player();
         expect(decoderInstances[0]?.state).toBe('unconfigured');
@@ -268,5 +270,131 @@ describe('keyframe recovery (codecs with a config packet)', () => {
         player.pushVideoFrame(H264_KEYFRAME, 4n, false, true);
         expect(decoderInstances[1]!.state).toBe('configured');
         expect(decoderInstances[1]!.decoded.map((c) => c.type)).toEqual(['key']);
+    });
+});
+
+/**
+ * A decoder that refuses the stream reports an error, and each error used to ask
+ * the device for another keyframe, which the next decoder refused in turn. In a
+ * browser that cannot play the codec that went on for as long as the stream did,
+ * and restarted the device's encoder every time.
+ */
+describe('a decoder that keeps refusing', () => {
+    const MAX_REQUESTS = 3;
+    const newest = () => decoderInstances.at(-1)!;
+    const refuse = () => {
+        newest().close();
+        newest().errorCb(new DOMException('Unsupported configuration', 'NotSupportedError'));
+    };
+    const showPicture = () =>
+        newest().outputCb({
+            displayWidth: 1080,
+            displayHeight: 2400,
+            codedWidth: 1080,
+            codedHeight: 2400,
+            close: vi.fn(),
+        });
+
+    const CODECS = [
+        {
+            codec: 'h264',
+            make: makeH264Player,
+            // What a reset brings back.
+            answer: (player: Player) => {
+                player.pushVideoFrame(H264_CONFIG, 0n, true, false);
+                player.pushVideoFrame(H264_KEYFRAME, 1n, false, true);
+            },
+            keyframe: H264_KEYFRAME,
+            delta: H264_DELTA,
+        },
+        {
+            codec: 'vp9',
+            make: makeVp9Player,
+            answer: (player: Player) => player.pushVideoFrame(VP_KEYFRAME, 1n, false, true),
+            keyframe: VP_KEYFRAME,
+            delta: VP_DELTA,
+        },
+    ];
+    type Player = Awaited<ReturnType<typeof makeVp9Player>>;
+
+    describe.each(CODECS)('$codec', ({ codec, make, answer, keyframe, delta }) => {
+        /** A player whose device answers every request, and the requests so far. */
+        async function start() {
+            const player = await make();
+            const asked: { codec: string; reason: string }[] = [];
+            player.on('video-stalled', (e) => {
+                asked.push(e);
+                answer(player);
+            });
+            answer(player);
+            return { player, asked };
+        }
+        const limitLines = () =>
+            vi
+                .mocked(console.error)
+                .mock.calls.filter((args) => args.map(String).join(' ').includes('not asking the device'));
+
+        it('asks three times, says once that it stops, and asks no more', async () => {
+            const { asked } = await start();
+            for (let i = 0; i < MAX_REQUESTS; i++) refuse();
+            expect(asked).toEqual(Array(MAX_REQUESTS).fill({ codec, reason: 'decoder-error' }));
+            expect(limitLines()).toHaveLength(0);
+
+            for (let i = 0; i < 20; i++) refuse();
+            expect(asked).toHaveLength(MAX_REQUESTS);
+            expect(limitLines()).toHaveLength(1);
+        });
+
+        it('counts anew after a picture', async () => {
+            const { asked } = await start();
+            for (let round = 1; round <= 4; round++) {
+                for (let i = 0; i < MAX_REQUESTS; i++) refuse();
+                expect(asked).toHaveLength(round * MAX_REQUESTS);
+                showPicture();
+            }
+            expect(limitLines()).toHaveLength(0);
+        });
+
+        it('still plays a keyframe that comes by itself after the limit, and then asks again when needed', async () => {
+            const { player, asked } = await start();
+            for (let i = 0; i <= MAX_REQUESTS; i++) refuse();
+            player.pushVideoFrame(delta, 2n, false, false);
+            expect(newest().decoded).toEqual([]);
+
+            // No config packet comes with it: only a reset brings one.
+            player.pushVideoFrame(keyframe, 3n, false, true);
+            player.pushVideoFrame(delta, 4n, false, false);
+            expect(newest().state).toBe('configured');
+            expect(newest().decoded.map((c) => c.type)).toEqual(['key', 'delta']);
+            showPicture();
+            expect(asked).toHaveLength(MAX_REQUESTS);
+
+            refuse();
+            expect(asked).toHaveLength(MAX_REQUESTS + 1);
+        });
+
+        it('sets no new decoder up after the limit until something comes that it could play', async () => {
+            const { player } = await start();
+            for (let i = 0; i <= MAX_REQUESTS; i++) refuse();
+            expect(newest().state).toBe('unconfigured');
+            const count = decoderInstances.length;
+
+            // One refusal for one keyframe, not a circle of its own.
+            player.pushVideoFrame(keyframe, 3n, false, true);
+            refuse();
+            expect(newest().state).toBe('unconfigured');
+            expect(decoderInstances).toHaveLength(count + 1);
+        });
+
+        it('asks again after Refresh, which stops the player and starts a new session', async () => {
+            const { player, asked } = await start();
+            for (let i = 0; i <= MAX_REQUESTS; i++) refuse();
+            player.stop();
+            player.setMetadataSize(1080, 2400);
+            player.setSessionInfo(codec, 'opus');
+            answer(player);
+            refuse();
+            expect(asked).toHaveLength(MAX_REQUESTS + 1);
+        });
     });
 });

@@ -92,6 +92,15 @@ export class WebCodecsPlayer extends BaseCanvasBasedPlayer {
      */
     private static readonly MAX_KEYFRAME_REQUESTS = 3;
     private keyframeRequests = 0;
+    /**
+     * How many refusals by the decoder in a row, with no picture between them,
+     * are answered with a keyframe request; see {@link recoverDecoder}. Counted
+     * apart from the watchdog's requests, which a picture does not set back.
+     */
+    private static readonly MAX_REQUESTS_AFTER_REFUSALS = 3;
+    private refusals = 0;
+    /** After that limit: sets the decoder up again once there is a keyframe for it. */
+    private setUpAgain: (() => void) | undefined;
 
     constructor(udid: string, displayInfo?: DisplayInfo, name = WebCodecsPlayer.playerFullName) {
         super(udid, displayInfo, name, WebCodecsPlayer.storageKeyPrefix);
@@ -108,6 +117,8 @@ export class WebCodecsPlayer extends BaseCanvasBasedPlayer {
             output: (frame) => {
                 // Frames are flowing; whatever the watchdog was waiting for happened.
                 this.clearDecodeWatchdog();
+                this.refusals = 0;
+                this.setUpAgain = undefined;
                 if (!this.loggedFrameSize) {
                     console.log(
                         `[WebCodecsPlayer] First decoded frame: display=${frame.displayWidth}x${frame.displayHeight} coded=${frame.codedWidth}x${frame.codedHeight} canvas=${this.tag.width}x${this.tag.height}`,
@@ -131,6 +142,14 @@ export class WebCodecsPlayer extends BaseCanvasBasedPlayer {
     /**
      * Rebuild the decoder after a fault and ask for a fresh keyframe.
      *
+     * Asked for at most `MAX_REQUESTS_AFTER_REFUSALS` times in a row without a
+     * picture: a request restarts the device's encoder, and a browser that
+     * cannot decode the codec refuses each answer, so that asking went on for as
+     * long as the stream did. After the limit the decoder waits, rebuilt but not
+     * set up, for a keyframe that comes by itself. Setting VP8/VP9 up at once
+     * would be refused at once, in a circle that needs no device; H.264, H.265
+     * and AV1 keep their last config packet, because only a reset brings one.
+     *
      * The re-configure only applies to VP8/VP9. For the other codecs a
      * `TYPE_RESET_VIDEO` brings a fresh config packet back with the keyframe —
      * verified on hardware, h264 returned config at +180ms and keyframe at
@@ -142,6 +161,7 @@ export class WebCodecsPlayer extends BaseCanvasBasedPlayer {
      */
     private recoverDecoder(reason: 'no-frames' | 'decoder-error'): void {
         const codec = this.detectedCodec;
+        const config = this.configData;
         this.clearDecodeWatchdog();
         if (this.decoder.state !== 'closed') {
             try {
@@ -153,6 +173,19 @@ export class WebCodecsPlayer extends BaseCanvasBasedPlayer {
         this.decoder = this.createDecoder();
         this.seenKeyframe = false;
         this.configData = undefined;
+        this.refusals += 1;
+        if (this.refusals > WebCodecsPlayer.MAX_REQUESTS_AFTER_REFUSALS) {
+            if (this.refusals === WebCodecsPlayer.MAX_REQUESTS_AFTER_REFUSALS + 1) {
+                console.error(
+                    '[WebCodecsPlayer]',
+                    `${codec ?? 'unknown'}: the decoder refused the stream ${this.refusals} times without a picture, ` +
+                        'not asking the device for more keyframes',
+                );
+            }
+            if (codec && isConfiglessCodec(codec)) this.setUpAgain = () => this.configureFromMetadata(codec);
+            else if (config) this.setUpAgain = () => this.applyConfig(config);
+            return;
+        }
         if (codec && isConfiglessCodec(codec)) {
             this.detectedCodec = codec;
             this.configureFromMetadata(codec);
@@ -235,44 +268,11 @@ export class WebCodecsPlayer extends BaseCanvasBasedPlayer {
         BasePlayer.prototype.pushFrame.call(this, data, isKeyframe);
 
         if (isConfig) {
-            let result: { codec: string; width?: number; height?: number } | null = null;
-            try {
-                result = this.parseConfig(data);
-            } catch (e) {
-                console.error('[WebCodecsPlayer] parseConfig error:', e);
-            }
-            if (result) {
-                // Coded dimensions from codec SPS (may include alignment padding, e.g. 1088 for 1080)
-                const codedW = result.width || this.metadataWidth;
-                const codedH = result.height || this.metadataHeight;
-                // Display dimensions from scrcpy metadata (actual device screen size).
-                // scrcpy-server rejects touch events whose screenSize doesn't match its video size,
-                // so we must use display dimensions for canvas/touch sizing, not coded dimensions.
-                const displayW = this.metadataWidth || result.width;
-                const displayH = this.metadataHeight || result.height;
-                if (displayW && displayH && displayW > 0 && displayH > 0) {
-                    this.scaleCanvas(displayW, displayH);
-                }
-                if (this.decoder.state === 'configured') {
-                    this.decoder.flush().catch(() => {});
-                }
-                // Supply SPS/PPS (and VPS for H.265) once via `description` so the
-                // per-frame keyframe path no longer concatenates config + frame data.
-                this.decoder.configure(
-                    buildDecoderConfig({
-                        codec: result.codec,
-                        detectedCodec: this.detectedCodec,
-                        codedWidth: codedW,
-                        codedHeight: codedH,
-                        configData: data,
-                    }),
-                );
-                this.armDecodeWatchdog(this.detectedCodec ?? result.codec);
-            }
-            this.configData = new Uint8Array(data);
+            this.applyConfig(data);
             return;
         }
 
+        if (isKeyframe && this.decoder.state === 'unconfigured') this.setUpAgain?.();
         if (this.decoder.state !== 'configured') return;
 
         // The avcC/hvcC `description` set at configure() time declares 4-byte
@@ -311,6 +311,45 @@ export class WebCodecsPlayer extends BaseCanvasBasedPlayer {
                 data: chunkData,
             }),
         );
+    }
+
+    /** Set the decoder up from a config packet, and keep the packet. */
+    private applyConfig(data: Uint8Array): void {
+        let result: { codec: string; width?: number; height?: number } | null = null;
+        try {
+            result = this.parseConfig(data);
+        } catch (e) {
+            console.error('[WebCodecsPlayer] parseConfig error:', e);
+        }
+        if (result) {
+            // Coded dimensions from codec SPS (may include alignment padding, e.g. 1088 for 1080)
+            const codedW = result.width || this.metadataWidth;
+            const codedH = result.height || this.metadataHeight;
+            // Display dimensions from scrcpy metadata (actual device screen size).
+            // scrcpy-server rejects touch events whose screenSize doesn't match its video size,
+            // so we must use display dimensions for canvas/touch sizing, not coded dimensions.
+            const displayW = this.metadataWidth || result.width;
+            const displayH = this.metadataHeight || result.height;
+            if (displayW && displayH && displayW > 0 && displayH > 0) {
+                this.scaleCanvas(displayW, displayH);
+            }
+            if (this.decoder.state === 'configured') {
+                this.decoder.flush().catch(() => {});
+            }
+            // Supply SPS/PPS (and VPS for H.265) once via `description` so the
+            // per-frame keyframe path no longer concatenates config + frame data.
+            this.decoder.configure(
+                buildDecoderConfig({
+                    codec: result.codec,
+                    detectedCodec: this.detectedCodec,
+                    codedWidth: codedW,
+                    codedHeight: codedH,
+                    configData: data,
+                }),
+            );
+            this.armDecodeWatchdog(this.detectedCodec ?? result.codec);
+        }
+        this.configData = new Uint8Array(data);
     }
 
     /** Find offset of NALU with given type in Annex B stream. Returns -1 if not found. */
@@ -564,5 +603,7 @@ export class WebCodecsPlayer extends BaseCanvasBasedPlayer {
         this.detectedCodec = null;
         this.seenKeyframe = false;
         this.keyframeRequests = 0;
+        this.refusals = 0;
+        this.setUpAgain = undefined;
     }
 }

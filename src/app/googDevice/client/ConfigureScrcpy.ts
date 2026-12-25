@@ -26,6 +26,7 @@ import VideoSettings from '../../VideoSettings';
 import {
     CODEC_ENCODER_PATTERNS,
     encoderMatchesCodec as matchesCodec,
+    NO_SHARED_FORMAT,
     pickEncoderForCodec,
     savedCodecOf,
 } from './codecSelection';
@@ -190,7 +191,10 @@ export class ConfigureScrcpy extends Modal {
 
         // Every wait comes first: from here on the saved settings are read, and
         // the address must not change hands between two of those reads.
-        const videoCodecs = await this.filterSupportedCodecs(this.detectVideoCodecs(result.videoEncoders));
+        const offered = this.detectVideoCodecs(result.videoEncoders);
+        const playable = await this.filterSupportedCodecs(offered);
+        // With nothing to play, the list still shows what the device has.
+        const videoCodecs = playable.length > 0 ? playable : offered;
         if (this.gone) return;
         const rebound = await this.followBinding();
         if (this.gone) return;
@@ -251,11 +255,17 @@ export class ConfigureScrcpy extends Modal {
         if (!this.showsSaved || !this.restoreSavedCodec()) this.selectDefaultVideoCodec();
 
         // Mark ready — unless no player registered on an insecure origin, where
-        // the status keeps the notice updateVideoSettingsForPlayer just set.
-        const status = statusAfterProbe(!!this.getPlayer(), window);
+        // the status keeps the notice updateVideoSettingsForPlayer just set, or
+        // the browser refuses every format the device offers: then connect stays
+        // disabled, and save does not, because the settings may be meant for
+        // another browser.
+        const status: { text: string; kind?: 'error' } =
+            playable.length > 0
+                ? statusAfterProbe(!!this.getPlayer(), window)
+                : { text: NO_SHARED_FORMAT, kind: 'error' };
         this.setStatus(status.text, status.kind);
         if (this.connectButton) {
-            this.connectButton.disabled = false;
+            this.connectButton.disabled = playable.length === 0;
         }
         if (this.saveSettingsButton) {
             this.saveSettingsButton.disabled = false;
@@ -349,6 +359,7 @@ export class ConfigureScrcpy extends Modal {
         return codecs.length > 0 ? codecs : ['h264'];
     }
 
+    /** Those of `codecs` that the browser does not refuse; none when it refuses them all. */
     private async filterSupportedCodecs(codecs: string[]): Promise<string[]> {
         const supported: string[] = [];
         for (const codec of codecs) {
@@ -381,7 +392,7 @@ export class ConfigureScrcpy extends Modal {
             }
             supported.push(codec);
         }
-        return supported.length > 0 ? supported : codecs;
+        return supported;
     }
 
     private detectAudioCodecs(encoders: string[]): string[] {

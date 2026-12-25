@@ -46,6 +46,8 @@ import {
     type CodecChoice,
     chooseCodec,
     chooseCodecWithoutProbe,
+    FALLBACK_CODEC,
+    NO_SHARED_FORMAT,
     resolveSavedChoice,
     type SavedVideo,
 } from './codecSelection';
@@ -112,20 +114,21 @@ export function streamFailureFromClose(ev?: Pick<CloseEvent, 'code' | 'reason'>)
     return new Error(ev.reason || `WebSocket closed with code ${ev.code}`);
 }
 
-async function browserSupportsCodec(codec: string): Promise<boolean> {
-    // An unanswerable probe (no WebCodecs API) resolves to false so the caller
-    // exhausts its preference loop and falls through to its plain h264 default,
-    // rather than committing to a codec we have even less reason to believe in.
-    // A definite `false` is honoured for every codec, H.264 included — see
-    // probeDecodeSupport and issue #498.
-    return (await probeDecodeSupport(codec)) ?? false;
-}
-
-/** The codec a caller names, or h264 when this browser cannot decode it. */
-async function decodableOrH264(choice: CodecChoice): Promise<CodecChoice> {
-    if (await browserSupportsCodec(choice.videoCodec)) return choice;
-    console.warn(TAG, `Requested codec "${choice.videoCodec}" is not supported by this browser, falling back to h264`);
-    return { videoCodec: 'h264' };
+/**
+ * The codec a caller names, or h264 when this browser cannot decode it.
+ * Undefined when the browser refuses h264 as well: then the caller's choice has
+ * nothing left to say, and the device's own list decides. A browser that cannot
+ * tell about h264 has not refused it — see probeDecodeSupport and issue #498.
+ */
+async function decodableOrH264(choice: CodecChoice): Promise<CodecChoice | undefined> {
+    if (await probeDecodeSupport(choice.videoCodec)) return choice;
+    const isH264Refused = (await probeDecodeSupport(FALLBACK_CODEC)) === false;
+    console.warn(
+        TAG,
+        `Requested codec "${choice.videoCodec}" is not supported by this browser, ` +
+            (isH264Refused ? 'and neither is h264; picking another' : 'falling back to h264'),
+    );
+    return isH264Refused ? undefined : { videoCodec: FALLBACK_CODEC };
 }
 
 /**
@@ -133,16 +136,17 @@ async function decodableOrH264(choice: CodecChoice): Promise<CodecChoice> {
  * in another browser; one that cannot decode it picks for itself.
  */
 async function decodableSaved(saved: CodecChoice | undefined): Promise<CodecChoice | undefined> {
-    if (!saved || (await browserSupportsCodec(saved.videoCodec))) return saved;
+    if (!saved || (await probeDecodeSupport(saved.videoCodec))) return saved;
     console.warn(TAG, `Saved codec "${saved.videoCodec}" is not supported by this browser, picking another`);
     return undefined;
 }
 
+/** Undefined when this browser refuses everything the device offers (chooseCodec). */
 async function detectBestCodecAndEncoder(
     udid: string,
     params: { hostname?: string | undefined; port?: number | undefined; secure?: boolean | undefined },
     savedVideo: SavedVideo | undefined,
-): Promise<CodecChoice> {
+): Promise<CodecChoice | undefined> {
     // 1. Probe the device for available encoders
     let videoEncoders: string[] = [];
     try {
@@ -162,7 +166,7 @@ async function detectBestCodecAndEncoder(
             return saved;
         }
         console.warn(TAG, 'Device probe failed, falling back to browser-only detection:', message);
-        return chooseCodecWithoutProbe(browserSupportsCodec, (message) => console.log(TAG, message));
+        return chooseCodecWithoutProbe(probeDecodeSupport, (message) => console.log(TAG, message));
     }
 
     // 2. What is saved for the device comes first, as far as the device still
@@ -172,7 +176,7 @@ async function detectBestCodecAndEncoder(
 
     // 3. Walk the preference order for a codec the device can encode and the
     //    browser can decode, and pick the best encoder for it.
-    return chooseCodec(videoEncoders, browserSupportsCodec, (message) => console.log(TAG, message));
+    return chooseCodec(videoEncoders, probeDecodeSupport, (message) => console.log(TAG, message));
 }
 
 export class StreamClientScrcpy
@@ -647,9 +651,10 @@ export class StreamClientScrcpy
             // Caller supplied a codec — verify the browser can actually decode it
             const { videoCodec, encoderName } = this.params;
             const choice = await decodableOrH264({ videoCodec, encoderName });
-            this.params.videoCodec = choice.videoCodec;
-            this.params.encoderName = choice.encoderName;
-        } else {
+            this.params.videoCodec = choice?.videoCodec;
+            this.params.encoderName = choice?.encoderName;
+        }
+        if (!this.params.videoCodec) {
             // The saved codec + encoder (the card's connect button), or the
             // best ones for this device and browser
             try {
@@ -662,6 +667,9 @@ export class StreamClientScrcpy
                     },
                     this.params.savedVideo,
                 );
+                // Shown like any stream that does not start (onStartFailed), which
+                // says nothing when the window was closed meanwhile.
+                if (!detected) throw new Error(NO_SHARED_FORMAT);
                 this.params.videoCodec = detected.videoCodec;
                 if (detected.encoderName) {
                     this.params.encoderName = detected.encoderName;
