@@ -82,6 +82,10 @@ describe('chooseCodec', () => {
         await expect(chooseCodec([SW_AVC], decodesOnly('av1', 'vp8', 'vp9'))).resolves.toBeUndefined();
     });
 
+    it('chooses nothing, not h264, when the browser plays h264 but refuses all that the device offers', async () => {
+        await expect(chooseCodec([SW_VP8], decodesOnly('h264'))).resolves.toBeUndefined();
+    });
+
     it('returns the bare h264 fallback for a device that reports no encoders', async () => {
         await expect(chooseCodec([], decodesAll)).resolves.toEqual({ videoCodec: 'h264' });
         await expect(chooseCodec([], decodesOnly('h264'))).resolves.toEqual({ videoCodec: 'h264' });

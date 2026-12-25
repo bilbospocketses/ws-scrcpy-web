@@ -14,8 +14,8 @@
  * `delete failed: [object Object]` for a 207, and it never looked at the
  * status, so a refused request said nothing (qa-harness smoke row 9.11).
  *
- * A 502 or a 504 is not the server's: a proxy before it had enough of waiting, and
- * the delete goes on. What is not known to have failed is never called failed.
+ * A 502, a 504 or a 524 (Cloudflare's) is not the server's: a proxy before it had
+ * enough of waiting, and the delete goes on. What is not known to have failed is never called failed.
  *
  * `body` is the parsed JSON, or `undefined` when it could not be parsed.
  * Returns `null` when there is nothing to report.
@@ -45,7 +45,7 @@ function describeError(item: unknown): string {
 }
 
 export function describeDeleteResponse(status: number, ok: boolean, body: unknown): DeleteFailure | null {
-    if (status === 502 || status === 504) return { message: NO_ANSWER, details: [`HTTP ${status}`] };
+    if (status === 502 || status === 504 || status === 524) return { message: NO_ANSWER, details: [`HTTP ${status}`] };
 
     const result =
         body && typeof body === 'object'

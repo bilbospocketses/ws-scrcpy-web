@@ -71,6 +71,7 @@ describe('describeDeleteResponse', () => {
         [502, undefined],
         [504, undefined],
         [504, { error: 'upstream timed out' }],
+        [524, undefined],
     ])('does not call it failed when a proxy gave up on the server (%i)', (status, body) => {
         expect(describeDeleteResponse(status, false, body)).toEqual({
             message: 'no answer from the server; the device may still be deleting',
