@@ -58,6 +58,8 @@ vi.mock('child_process', async (importOriginal) => {
             if (h.failDevices) throw Object.assign(new Error('adb: protocol fault'), { code: 1 });
         }
         h.serverUp = true;
+        // What a download asks first: the size of the file and its blocks.
+        if (args[2] === 'shell' && args[3]?.includes("stat -L -c '%s %b'")) return { stdout: '7 8\n', stderr: '' };
         return { stdout: command === 'devices' ? `List of devices attached\n${h.devices}` : '', stderr: '' };
     };
     /** An adb process that can be killed, and its end, as `ChildProcess` reports both. */
@@ -501,22 +503,27 @@ describe('adb stays stopped after a graceful shutdown', () => {
         await center.init();
         h.holdDownload = new Promise(() => {});
         h.exitTakesMs = 200;
-        const channel = { send() {}, close: vi.fn() };
+        const channel = { send: vi.fn(), close: vi.fn() };
         const { AdbUtils } = await import('../goog-device/AdbUtils');
         h.timeline.length = 0;
         const download = AdbUtils.pipePullFileToStream('PHONE1', '/sdcard/a.txt', channel as never);
-        await flush();
+        await waitFor(() => expect(h.timeline).toContain('run exec-out'));
 
         await throughTheWait(shutDown);
         await download;
 
         expect(h.timeline.filter((event) => event !== 'exit kill-server')).toEqual([
+            'run shell',
+            'exit shell',
             'run exec-out',
             'run kill-server',
             'kill exec-out',
             'exit exec-out',
             'run kill-server',
         ]);
+        // The browser is told why, and is never told that the file is done.
+        const sent = channel.send.mock.calls.map(([frame]) => String(frame));
+        expect(sent).toEqual([expect.stringMatching(/^FAIL.*adb is stopped/s)]);
         expect(channel.close).toHaveBeenCalled();
     });
 

@@ -258,12 +258,17 @@ export class AdbClient {
             });
     }
 
+    /** The output of a device command with its ends trimmed. For output whose spaces mean something: `shellRaw`. */
     async shell(serial: string, command: string, timeoutMs: number = DEFAULT_TIMEOUT_MS.shell): Promise<string> {
+        return (await this.shellRaw(serial, command, timeoutMs)).trim();
+    }
+
+    /** The output of a device command exactly as adb prints it. */
+    async shellRaw(serial: string, command: string, timeoutMs: number = DEFAULT_TIMEOUT_MS.shell): Promise<string> {
         // Route through exec so a one-shot `adb shell` inherits the daemon
         // coordination, the maxBuffer output cap, error classification, and a
         // default timeout — it must not be able to hang the server forever (#23).
-        const output = await this.exec(['-s', serial, 'shell', command], { timeoutMs });
-        return output.trim();
+        return this.exec(['-s', serial, 'shell', command], { timeoutMs });
     }
 
     /**

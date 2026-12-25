@@ -70,23 +70,64 @@ export function assertSafeRemotePath(name: unknown): string {
     return name;
 }
 
+// Where Android mounts the shared storage, or a view of it: in `/storage` for the
+// user, and beside it once for each kind of access an app can have. From init.rc and
+// vold, Android 6 to 13; `/mnt/shell` is where Android 5 mounts it first. Each has it as `emulated/<user>`. A 0 here is any user of the
+// phone: 0 is the owner, 10 and up are the others and a work profile.
+const STORAGE_MOUNTS = [
+    '/storage',
+    '/mnt/user/0',
+    '/mnt/runtime/default',
+    '/mnt/runtime/read',
+    '/mnt/runtime/write',
+    '/mnt/runtime/full',
+    '/mnt/pass_through/0',
+    '/mnt/installer/0',
+    '/mnt/androidwritable/0',
+    '/mnt/shell',
+];
+
 // Device storage/system roots whose recursive deletion would wipe user data or
 // brick the device. The file browser only ever deletes user-selected entries
-// *beneath* these, never the roots themselves, so we refuse them outright
-// (after normalising trailing slashes).
-const PROTECTED_ROOTS = new Set([
+// *beneath* these, never the roots themselves, so we refuse them outright: by the
+// path in the request here, and by the real one on the device (`deleteCommand`).
+// Both read the number of a user as 0 before they look it up.
+export const PROTECTED_ROOTS: ReadonlySet<string> = new Set([
     '/',
     '/sdcard',
-    '/storage',
-    '/storage/emulated',
-    '/storage/emulated/0',
     '/data',
+    '/data/media',
+    '/data/media/0',
     '/system',
     '/vendor',
     '/mnt',
+    '/mnt/media_rw',
+    '/mnt/user',
+    '/mnt/runtime',
+    '/mnt/pass_through',
+    '/mnt/installer',
+    '/mnt/androidwritable',
+    ...STORAGE_MOUNTS.flatMap((mount) => [mount, `${mount}/emulated`, `${mount}/emulated/0`]),
     '/proc',
     '/dev',
 ]);
+
+// Folders that hold nothing but mounts: whatever lies directly in one is a whole
+// volume, an SD card or a USB drive, or the way to one. By the place and not by the
+// name, because the name is the id of its file system, `public:179,1` for one without
+// an id, or whatever the maker of an old phone chose. Only the system makes folders
+// here, so nobody's own is taken for a card. The number of a user is 0 here too.
+export const MOUNT_FOLDERS: ReadonlySet<string> = new Set(['/mnt', '/mnt/media_rw', '/mnt/expand', ...STORAGE_MOUNTS]);
+
+// A card adopted as a part of the phone, in `/mnt/expand/<id>`, holds the shared
+// storage of the users in `media`, as `/data` does.
+const ADOPTED_STORAGE = /^\/mnt\/expand\/[^/]+\/media(\/0)?$/;
+
+/** Why a path on the list is not deleted; for the answer of the device as well. */
+export const refuseRoot = (path: string): string => `refusing to delete a protected root: ${path}`;
+export const refuseVolume = (path: string): string =>
+    `refusing to delete a whole SD card, USB drive or other storage: ${path}. ` +
+    "Select what is on it instead, or format it in the phone's settings";
 
 // A multi-select delete of more than this many entries is treated as abuse
 // rather than a legitimate UI action.
@@ -97,8 +138,11 @@ const MAX_DELETE_PATHS = 1000;
  * (`rm -rf`). The op is auth-gated, but a bug or a same-origin script could
  * still drive it, so we defend in depth: the list must be a bounded array of
  * absolute, well-formed paths with no `.`/`..` traversal segments, and must not
- * name a catastrophic storage/system root. Returns the validated paths, else
- * throws.
+ * name a catastrophic storage/system root or a whole SD card. Returns the validated paths, with one
+ * slash where there were several and none at the end, else throws: through a slash
+ * at the end `rm` would follow a link and empty the folder it leads to, instead of
+ * removing the link. A path that reaches such a root over a link is not seen here,
+ * only on the device: see `deleteCommand`.
  */
 export function assertDeletablePaths(paths: unknown): string[] {
     if (!Array.isArray(paths) || paths.length === 0) {
@@ -107,7 +151,7 @@ export function assertDeletablePaths(paths: unknown): string[] {
     if (paths.length > MAX_DELETE_PATHS) {
         throw new Error(`too many paths: ${paths.length} (max ${MAX_DELETE_PATHS})`);
     }
-    for (const p of paths) {
+    return paths.map((p: unknown) => {
         if (typeof p !== 'string' || p.length === 0) {
             throw new Error('each path must be a non-empty string');
         }
@@ -120,12 +164,16 @@ export function assertDeletablePaths(paths: unknown): string[] {
         if (p.split('/').some((seg) => seg === '.' || seg === '..')) {
             throw new Error(`path may not contain "." or ".." segments: ${JSON.stringify(p)}`);
         }
-        const normalized = p.replace(/\/+$/, '') || '/';
-        if (PROTECTED_ROOTS.has(normalized)) {
-            throw new Error(`refusing to delete a protected root: ${normalized}`);
+        const normalized = p.replace(/\/+/g, '/').replace(/(?!^)\/$/, '');
+        const place = normalized.replace(/\/[0-9]{1,5}(?=\/|$)/g, '/0');
+        if (PROTECTED_ROOTS.has(place)) {
+            throw new Error(refuseRoot(normalized));
         }
-    }
-    return paths as string[];
+        if (MOUNT_FOLDERS.has(place.slice(0, place.lastIndexOf('/'))) || ADOPTED_STORAGE.test(place)) {
+            throw new Error(refuseVolume(normalized));
+        }
+        return normalized;
+    });
 }
 
 // ---------------------------------------------------------------------------

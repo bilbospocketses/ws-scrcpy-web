@@ -148,6 +148,155 @@ describe('deviceInput', () => {
             expect(() => assertDeletablePaths(['///'])).toThrow();
         });
 
+        it('drops a slash at the end: `rm` would follow a link through it, and empty the folder it leads to', () => {
+            expect(assertDeletablePaths(['/mnt/x/link/', '/mnt/x/a.txt '])).toEqual(['/mnt/x/link', '/mnt/x/a.txt ']);
+        });
+
+        /** The storage itself holds a user's own files; in a folder of mounts they begin on a card. */
+        const firstOfOnesOwn = (root: string): string => (/emulated|^\/data\//.test(root) ? root : `${root}/1234-ABCD`);
+
+        it('makes several slashes one before it looks', () => {
+            for (const root of ['//data', '//', '/storage//emulated///0', '//sdcard//']) {
+                expect(() => assertDeletablePaths([root])).toThrow('refusing to delete a protected root');
+            }
+            expect(assertDeletablePaths(['//mnt//x///a.txt'])).toEqual(['/mnt/x/a.txt']);
+        });
+
+        it.each([
+            '/data/media',
+            '/data/media/0',
+            '/mnt/user',
+            '/mnt/media_rw',
+            '/mnt/runtime',
+            '/mnt/pass_through',
+            '/mnt/installer',
+            '/mnt/androidwritable',
+            ...[
+                '/mnt/user/0',
+                '/mnt/runtime/default',
+                '/mnt/runtime/read',
+                '/mnt/runtime/write',
+                '/mnt/runtime/full',
+                '/mnt/pass_through/0',
+                '/mnt/installer/0',
+                '/mnt/androidwritable/0',
+            ].flatMap((mount) => [mount, `${mount}/emulated`, `${mount}/emulated/0`]),
+        ])('refuses the same storage under another mount: %s', (root) => {
+            expect(() => assertDeletablePaths([root])).toThrow(`refusing to delete a protected root: ${root}`);
+            const file = `${firstOfOnesOwn(root)}/x`;
+            expect(assertDeletablePaths([file])).toEqual([file]);
+        });
+
+        it.each([
+            '/data/media/10',
+            '/data/media/99999',
+            '/storage/emulated/10',
+            '/mnt/user/10',
+            '/mnt/user/10/emulated',
+            '/mnt/user/10/emulated/0',
+            '/mnt/user/0/emulated/10',
+            '/mnt/user/10/emulated/11',
+            '/mnt/runtime/full/emulated/150',
+            '/mnt/pass_through/10/emulated/10',
+            // Android 5: where the shared storage is mounted first
+            '/mnt/shell',
+            '/mnt/shell/emulated',
+            '/mnt/shell/emulated/0',
+            '/mnt/shell/emulated/10',
+        ])('refuses the storage of any user of the phone: %s', (root) => {
+            expect(() => assertDeletablePaths([root])).toThrow(`refusing to delete a protected root: ${root}`);
+            const file = `${firstOfOnesOwn(root)}/x`;
+            expect(assertDeletablePaths([file, `${file}/10`])).toEqual([file, `${file}/10`]);
+        });
+
+        it.each([
+            '/data/media/obb',
+            '/data/media/10x',
+            '/data/media/100000',
+            '/data/media/10/10',
+            '/data/media/10/Download/10',
+            '/storage/emulated/0/DCIM/0',
+            '/mnt/user/10/emulated/0/0',
+            '/data/10',
+        ])('takes only the number of a user for one: %s', (path) => {
+            expect(assertDeletablePaths([path])).toEqual([path]);
+        });
+
+        describe('a whole SD card or USB drive', () => {
+            const WHOLE = 'refusing to delete a whole SD card, USB drive or other storage: ';
+            const ADOPTED = '/mnt/expand/6f1c3a52-0c1e-4c53-8f39-1d1f8b0c9a11';
+            const CARDS = [
+                '/storage/1234-ABCD',
+                '/storage/0123456789ABCDEF', // NTFS
+                '/storage/6f1c3a52-0c1e-4c53-8f39-1d1f8b0c9a11', // ext4
+                '/storage/public:179,1', // a drive that has no id
+                '/storage/12345',
+                '/storage/a\nb',
+                // Android 5 and before, named by the maker; sdcard0 is a link there
+                '/storage/sdcard0',
+                '/storage/sdcard1',
+                '/storage/extSdCard',
+                '/storage/usbotg',
+                '/mnt/sdcard',
+                '/mnt/external_sd',
+                '/mnt/media_rw/1234-ABCD',
+                '/mnt/media_rw/sdcard1',
+                '/mnt/shell/1234-ABCD',
+                '/mnt/runtime/default/1234-ABCD',
+                '/mnt/runtime/read/1234-ABCD',
+                '/mnt/runtime/write/1234-ABCD',
+                '/mnt/runtime/full/1234-ABCD',
+                ...['0', '10', '150', '1000', '99999'].flatMap((user) => [
+                    `/mnt/user/${user}/1234-ABCD`,
+                    `/mnt/pass_through/${user}/1234-ABCD`,
+                    `/mnt/installer/${user}/1234-ABCD`,
+                    `/mnt/androidwritable/${user}/1234-ABCD`,
+                ]),
+            ];
+
+            // The last three: adopted as a part of the phone, with the storage of its users.
+            it.each([...CARDS, ADOPTED, `${ADOPTED}/media`, `${ADOPTED}/media/10`])(
+                'is refused, and says what to do: %j',
+                (whole) => {
+                    const says = `${WHOLE}${whole}. Select what is on it instead, or format it in the phone's settings`;
+                    for (const path of [whole, `/${whole}//`]) {
+                        expect(() => assertDeletablePaths([path])).toThrow(says);
+                    }
+                },
+            );
+
+            it.each(CARDS)('lets go what is on it, whatever that is called: %j', (whole) => {
+                const names = ['a.txt', 'DCIM', 'Android/data/x', '10', '10/10', '1234-ABCD', 'emulated/x', 'media'];
+                const on = names.map((name) => `${whole}/${name}`);
+                expect(assertDeletablePaths(on)).toEqual(on);
+            });
+
+            it.each([
+                '/storage/emulated/0/1234-ABCD',
+                '/sdcard/Android/data/x',
+                '/sdcard/Download/1234-ABCD',
+                '/storage/emulated/10/sdcard1',
+                '/data/media/0/1234-ABCD',
+                '/data/local/tmp/storage/1234-ABCD',
+                '/mnt/user/0/emulated/0/1234-ABCD',
+                '/mnt/user/123456/1234-ABCD', // no user has six digits
+                `${ADOPTED}/media/0/a.txt`,
+                `${ADOPTED}/local/tmp/media`,
+            ])('is not every folder that is called like one: %s', (path) => {
+                expect(assertDeletablePaths([path])).toEqual([path]);
+            });
+
+            it('leaves the words for the storage of the phone as they were', () => {
+                for (const root of ['/storage', '/storage/emulated', '/storage/emulated/10', '/mnt/user/10', '/mnt']) {
+                    expect(() => assertDeletablePaths([root])).toThrow(`refusing to delete a protected root: ${root}`);
+                }
+            });
+
+            it('refuses the whole request it is ticked in, as a protected root does', () => {
+                expect(() => assertDeletablePaths(['/storage/1234-ABCD/a.txt', '/storage/1234-ABCD'])).toThrow(WHOLE);
+            });
+        });
+
         it('allows entries beneath a protected root', () => {
             expect(assertDeletablePaths(['/sdcard/Download'])).toEqual(['/sdcard/Download']);
         });

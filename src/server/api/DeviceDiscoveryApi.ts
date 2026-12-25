@@ -1,10 +1,12 @@
 import type { IncomingMessage, ServerResponse } from 'http';
 import { isUniqueSerial } from '../../common/deviceSerial';
 import { AdbClient, parseSerialFromMdnsName } from '../AdbClient';
+import { adbFailureReason } from '../adbFailure';
 import { resolveUserId } from '../auth/currentUser';
 import { Config } from '../Config';
 import { parseScreenState, SCREEN_STATE_COMMAND } from '../deviceScreenState';
 import type { Device } from '../goog-device/Device';
+import { deleteCommand, deleteFailure } from '../goog-device/deleteOnDevice';
 import { ControlCenter } from '../goog-device/services/ControlCenter';
 import { Logger } from '../Logger';
 import { lookupIpv4 } from '../network/lookupIpv4';
@@ -17,7 +19,8 @@ import {
     resolveHitIdentity,
     scanAddressFor,
 } from '../network/scanIdentity';
-import { assertDeletablePaths, isConnectAddress, shArg } from '../security/deviceInput';
+import { assertDeletablePaths, isConnectAddress } from '../security/deviceInput';
+import { describeError } from '../services/connectionGuard';
 import { inContainer } from './containerGuard';
 import { deviceKeyFor, SERIAL_RETRY_AFTER_S, SERIAL_WAIT_MS } from './deviceKeyFor';
 import { upsertObservedDevices } from './deviceObserved';
@@ -465,9 +468,17 @@ export class DeviceDiscoveryApi {
                 const errors: { path: string; error: string }[] = [];
                 for (const filePath of safePaths) {
                     try {
-                        await this.adbClient.shell(udid, `rm -rf ${shArg(filePath)}`);
+                        // No time limit, as for a push: a folder with many files takes the
+                        // device minutes, and one given up on here may go on over there.
+                        const answer = await this.adbClient.shell(udid, deleteCommand(filePath), 0);
+                        const failure = deleteFailure(filePath, answer);
+                        if (failure === undefined) continue;
+                        // Neither the path nor the answer, which quotes it.
+                        log.error(`delete failed (${udid}): the device did not delete it`);
+                        errors.push({ path: filePath, error: failure });
                     } catch (err) {
-                        errors.push({ path: filePath, error: (err as Error).message });
+                        log.error(`delete failed (${udid}): ${describeError(err)}`);
+                        errors.push({ path: filePath, error: adbFailureReason(err) });
                     }
                 }
                 const success = errors.length === 0;

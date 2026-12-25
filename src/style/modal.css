@@ -676,7 +676,11 @@ dialog.send-text-modal .modal-button:disabled {
 /* biome-ignore lint/style/noDescendingSpecificity: no background here; the earlier higher-specificity rule sets background only — disjoint properties, see the audit note at the top */
 dialog.list-files-modal .modal-frame {
     width: clamp(500px, 70vw, 900px);
+    /* Fixed: a frame as high as its list shrinks at "loading...", away from under the
+       second click of a double click, which then lands on the backdrop and closes it. */
+    height: 85vh;
     max-height: 85vh;
+    min-height: 240px;
 }
 
 /* biome-ignore lint/style/noDescendingSpecificity: dialog.list-files-modal and dialog.modal.shell-modal are mutually exclusive — no element matches both */

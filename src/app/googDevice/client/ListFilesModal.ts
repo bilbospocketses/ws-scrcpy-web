@@ -15,11 +15,15 @@ import { describeDeleteResponse } from './deleteResult';
 import { createFileIconForEntry } from './FileIconUtils';
 import { attachFsChannelKeepAlive } from './fsChannelKeepAlive';
 import { buildFslsInitData, buildMultiplexUrl } from './multiplexConnection';
+import { describeTransferFailures, type TransferFailure } from './transferFailures';
 
 const TAG = '[ListFilesModal]';
 const DEFAULT_ICON_SIZE = 24;
 const ICON_SIZES = [16, 20, 24, 28, 32];
 const REMOVE_ROW_TIMEOUT = 2000;
+const FOOTER_NOTE_TIMEOUT = 10000;
+/** The folder the browser opens first, and falls back to from one that is missing. */
+const START_PATH = '/data/local/tmp';
 
 type SortField = 'name' | 'size' | 'date';
 type SortDir = 'asc' | 'desc';
@@ -32,9 +36,18 @@ type Download = {
     chunks: Uint8Array[];
     path: string;
     pathToLoadAfter: string;
+    /** For a STAT or LIST: the `loadSeq` it was asked for under. */
+    load?: number | undefined;
+    /** For a LIST: its entries so far. Its own, because two listings can arrive at once. */
+    listing: Entry[];
+    /** For a LIST: why some of the folder is not among them. */
+    partial?: string | undefined;
+    /** Why it failed, once the device has said so. The channel's close still follows. */
+    failure?: string | undefined;
 };
 
 type Upload = {
+    folder: string;
     row: HTMLElement;
     progressEl: HTMLElement;
     timeout: number | null;
@@ -66,23 +79,41 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
 
     private iconSize = DEFAULT_ICON_SIZE;
     private settings?: SettingsService | undefined;
-    private currentPath = '/data/local/tmp';
+    private currentPath = START_PATH;
     private entries: Entry[] = [];
     private filteredEntries: Entry[] = [];
     private selectedPaths: Set<string> = new Set();
     private sortField: SortField = 'name';
     private sortDir: SortDir = 'asc';
     private filterText = '';
+    /** Shown in place of files while there is no listing: "loading...", or why the folder did not open. */
+    private placeholder?: HTMLElement | undefined;
+    /** Why some of the folder on screen is missing from its list. */
+    private partial?: string | undefined;
+    /** Goes up whenever the list leaves the screen; an answer asked for under an older number is dropped. */
+    private loadSeq = 0;
+    /** The folder being loaded, until its listing is shown. */
+    private loadingPath?: string | undefined;
+    /** Running while a message has the footer; the item count waits for it. */
+    private footerNoteTimer?: number | undefined;
+    /** What the message is made of: the transfers that failed since it came up, and a failed delete. */
+    private failedTransfers: TransferFailure[] = [];
+    private deleteNote = '';
+    /** How many items the device has been asked to delete, and has not answered for. */
+    private deleting = 0;
 
     // WebSocket state
-    private multiplexer?: Multiplexer | undefined;
     private wsUrl = '';
     private channels: Set<Multiplexer> = new Set();
     private downloads: Map<Multiplexer, Download> = new Map();
-    private uploads: Map<string, Upload> = new Map();
+    /** By the number of the upload, not by its name: two at once can have the same. */
+    private uploads: Map<number, Upload> = new Map();
     private activeDownloads = 0;
     private activeUploads = 0;
     private reloadTimeout?: number | undefined;
+
+    /** Set when the dialog closes: nothing may connect to the device any more. */
+    private gone = false;
 
     // Upload infrastructure
     private filePushHandler?: FilePushHandler | undefined;
@@ -215,21 +246,36 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
     }
 
     protected override onBeforeClose(): void {
+        this.gone = true;
+        clearTimeout(this.footerNoteTimer);
+        clearTimeout(this.reloadTimeout);
+        this.releaseConnection();
+    }
+
+    /**
+     * Let go of the device channel and of everything that lives on it: the upload
+     * handler with its drop listeners, the commands, and the transfers, which
+     * end here and so no longer count as running.
+     */
+    private releaseConnection(): void {
         // Clean up upload handler
         if (this.filePushHandler) {
             this.filePushHandler.release();
             this.filePushHandler = undefined;
         }
 
-        // Close all open channels
+        // Close all open channels. What they were for is forgotten first: closing
+        // one tells its listener at once, and an unanswered load is not a failed one.
+        this.downloads.clear();
         this.channels.forEach((ch) => {
             if (ch.readyState === ch.OPEN || ch.readyState === ch.CONNECTING) {
                 ch.close();
             }
         });
         this.channels.clear();
-        this.downloads.clear();
         this.uploads.clear();
+        this.activeDownloads = 0;
+        this.activeUploads = 0;
 
         // Detach the keep-alive 'empty' handler before closing the FSLS channel
         // so the listener (and its hold on the channel) is released. (#38)
@@ -238,15 +284,13 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
             this.detachFsChannelKeepAlive = undefined;
         }
 
-        // Close the FSLS channel
-        if (
-            this.fsChannel &&
-            (this.fsChannel.readyState === this.fsChannel.OPEN ||
-                this.fsChannel.readyState === this.fsChannel.CONNECTING)
-        ) {
-            this.fsChannel.close();
-        }
+        // Close the FSLS channel. Forgotten first: its close listener takes one that
+        // is still the dialog's for a lost connection.
+        const channel = this.fsChannel;
         this.fsChannel = undefined;
+        if (channel && (channel.readyState === channel.OPEN || channel.readyState === channel.CONNECTING)) {
+            channel.close();
+        }
     }
 
     // ── Transfer confirmation ──
@@ -266,6 +310,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
 
     private showSizePicker(): void {
         this.bodyEl.innerHTML = '';
+        this.clearList();
 
         const picker = document.createElement('div');
         picker.className = 'list-files-size-picker';
@@ -454,6 +499,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         errorEl.style.cssText =
             'padding: 24px; color: #f06c75; font-family: monospace; font-size: 14px; text-align: center;';
         this.bodyEl.innerHTML = '';
+        this.clearList();
         this.bodyEl.appendChild(errorEl);
         // Close after 4s (long enough to read, short enough not to feel stuck).
         this.closeAfter(4000);
@@ -469,7 +515,28 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
     // around). See attachFsChannelKeepAlive. (#38)
     private detachFsChannelKeepAlive?: (() => void) | undefined;
 
+    private isConnected(): boolean {
+        return this.fsChannel !== undefined && this.fsChannel.readyState === this.fsChannel.OPEN;
+    }
+
+    /**
+     * Load the folder over the channel there is, or over a new one if there is
+     * none: when the dialog opens, after the icon sizes, which replace the list
+     * and nothing else, so that running transfers go on, and when a folder is
+     * opened after the connection was lost.
+     */
     private connectAndLoad(): void {
+        if (this.gone) return;
+        if (this.isConnected()) {
+            this.reloadDirectory();
+            return;
+        }
+        this.showLoading();
+        // Still on its way: the folder is read as soon as it is open.
+        if (this.fsChannel) return;
+        // The upload handler of a lost one is still there, to refuse files with a message.
+        this.releaseConnection();
+
         try {
             this.wsUrl = this.buildWebSocketUrl();
         } catch (err) {
@@ -491,59 +558,66 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
             ManagerClient.sockets.set(this.wsUrl, newMux);
             mux = newMux;
         }
-        this.multiplexer = mux;
 
         // Create the FSLS channel on the root multiplexer.
         // This gives us a sub-multiplexer that the server routes to the FileListing handler.
         // Command sub-channels (STAT/LIST/RECV) are created on THIS channel.
-        const initChannel = (): void => {
-            const initData = this.getChannelInitData();
-            debugLog(TAG, 'wsUrl:', this.wsUrl, 'mux readyState:', this.multiplexer?.readyState, 'sockets:', [
-                ...ManagerClient.sockets.keys(),
-            ]);
-            this.fsChannel = this.multiplexer!.createChannel(initData);
-
-            debugLog(TAG, 'FSLS channel created, readyState:', this.fsChannel.readyState);
-
-            this.fsChannel.addEventListener('open', () => {
-                debugLog(TAG, 'FSLS channel opened, readyState:', this.fsChannel?.readyState);
-                // Set up upload handler (needs the FSLS channel for AdbkitFilePushStream)
-                const pushStream = new AdbkitFilePushStream(this.fsChannel!, this);
-                this.filePushHandler = new FilePushHandler(this.bodyEl, pushStream);
-                this.filePushHandler.addEventListener(this);
-
-                this.loadDirectory(this.currentPath);
-            });
-
-            // Prevent the FSLS channel from being cleaned up by the root multiplexer's
-            // 'empty' handler when it temporarily has no sub-channels (e.g., between STAT
-            // finishing and LIST starting). We control the lifecycle via onBeforeClose.
-            // The disposer detaches this exact handler when the modal closes so it
-            // doesn't leak (an inline arrow here would be unremovable).
-            this.detachFsChannelKeepAlive = attachFsChannelKeepAlive(this.fsChannel);
-
-            this.fsChannel.addEventListener('close', (ev) => {
-                const ce = ev as CloseEvent;
-                debugLog(TAG, 'FSLS channel closed, code:', ce.code, 'reason:', ce.reason);
-            });
-        };
-
-        this.showLoading();
-
-        if (this.multiplexer.readyState === this.multiplexer.OPEN) {
-            initChannel();
-        } else {
-            const onOpen = (): void => {
-                this.multiplexer?.removeEventListener('open', onOpen);
-                initChannel();
-            };
-            this.multiplexer.addEventListener('open', onOpen);
+        // At once, also when the socket is still connecting (the channel opens with
+        // it): a new multiplexer without a channel closes its socket straight away.
+        debugLog(TAG, 'wsUrl:', this.wsUrl, 'mux readyState:', mux.readyState, 'sockets:', [
+            ...ManagerClient.sockets.keys(),
+        ]);
+        let channel: Multiplexer;
+        try {
+            channel = mux.createChannel(this.getChannelInitData());
+        } catch (err) {
+            console.error(TAG, 'Failed to create the FSLS channel:', err);
+            this.failLoad(err instanceof Error ? err.message : String(err));
+            return;
         }
+        this.fsChannel = channel;
+        debugLog(TAG, 'FSLS channel created, readyState:', channel.readyState);
+
+        // The upload handler is there before the channel is open, so that a file
+        // dropped meanwhile is refused with a message, not opened by the browser.
+        this.filePushHandler = new FilePushHandler(this.bodyEl, new AdbkitFilePushStream(channel, this));
+        this.filePushHandler.addEventListener(this);
+
+        let opened = false;
+        channel.addEventListener('open', () => {
+            debugLog(TAG, 'FSLS channel opened, readyState:', channel.readyState);
+            // Released before it had opened: the dialog has closed, or has a newer one.
+            if (this.fsChannel !== channel) return;
+            opened = true;
+            this.reloadDirectory();
+        });
+
+        // Prevent the FSLS channel from being cleaned up by the root multiplexer's
+        // 'empty' handler when it temporarily has no sub-channels (e.g., between STAT
+        // finishing and LIST starting). We control the lifecycle via releaseConnection.
+        // The disposer detaches this exact handler on release so it doesn't leak
+        // (an inline arrow here would be unremovable).
+        this.detachFsChannelKeepAlive = attachFsChannelKeepAlive(channel);
+
+        channel.addEventListener('close', (ev) => {
+            const ce = ev as CloseEvent;
+            debugLog(TAG, 'FSLS channel closed, code:', ce.code, 'reason:', ce.reason);
+            // Closed by releaseConnection, not lost.
+            if (this.fsChannel !== channel) return;
+            // Its commands and uploads are told of the close themselves. A list on
+            // screen stays; opening a folder makes a new connection.
+            this.fsChannel = undefined;
+            if (!opened) this.failLoad(ce.reason || 'could not reach the server');
+        });
     }
 
-    // Required by AdbkitFilePushStream (its FilePushTarget contract)
+    /**
+     * The folder the dialog is at, from the click that opens it: the breadcrumbs
+     * and the list follow only when it has loaded. Where a file dropped now goes;
+     * required by AdbkitFilePushStream (its FilePushTarget contract).
+     */
     public getPath(): string {
-        return this.currentPath;
+        return this.loadingPath ?? this.currentPath;
     }
 
     // ── Footer element accessors (query from DOM to avoid ES2022 field clobbering) ──
@@ -577,29 +651,41 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
             'readyState:',
             this.fsChannel?.readyState,
         );
-        if (!this.fsChannel || this.fsChannel.readyState !== this.fsChannel.OPEN) {
-            debugLog(TAG, 'loadDirectory BAILED — fsChannel not ready');
+        // The icon size picker has the list's place; its ok reads the folder.
+        if (!this.rowsContainer?.isConnected) return;
+        this.loadingPath = path;
+        this.filterText = '';
+        if (this.filterInput) this.filterInput.value = '';
+        if (!this.isConnected()) {
+            this.connectAndLoad();
             return;
         }
         this.showLoading();
-        this.entries = [];
-        this.selectedPaths.clear();
-        this.filterText = '';
-        if (this.filterInput) this.filterInput.value = '';
 
         // Use STAT first to determine if it's a dir
-        this.sendCommand(Protocol.STAT, path, undefined, '');
+        this.sendCommand(Protocol.STAT, path, undefined, '', this.loadSeq);
+    }
+
+    /** Read the folder again: the one on its way, if the user is opening one. */
+    private reloadDirectory(): void {
+        this.loadDirectory(this.getPath());
+    }
+
+    /** An upload to this folder has ended: read it again if the dialog is still there. The list of another stays as it is. */
+    private reloadAfterUpload(folder: string): void {
+        if (this.isConnected() && folder === this.getPath()) this.reloadDirectory();
     }
 
     private downloadFile(path: string, entry: Entry): void {
-        if (!this.fsChannel || this.fsChannel.readyState !== this.fsChannel.OPEN) {
+        if (!this.isConnected()) {
+            this.transferFailed('download', entry.name, 'not connected to the device');
             return;
         }
         this.activeDownloads++;
         this.sendCommand(Protocol.RECV, path, entry, '');
     }
 
-    private sendCommand(cmd: string, path: string, entry?: Entry, pathToLoadAfter = ''): void {
+    private sendCommand(cmd: string, path: string, entry?: Entry, pathToLoadAfter = '', load?: number): void {
         debugLog(
             TAG,
             'sendCommand:',
@@ -624,61 +710,102 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
             .writeBytes(pathBytes)
             .toUint8Array();
 
+        const download: Download = {
+            cmd,
+            receivedBytes: 0,
+            path,
+            entry,
+            chunks: [],
+            pathToLoadAfter,
+            load,
+            listing: [],
+        };
+
         // Create a sub-channel on the FSLS channel with the command as channel init data
         // (this.ws.createChannel(payload))
         try {
             const channel = this.fsChannel.createChannel(payload);
             debugLog(TAG, 'Sub-channel created for', cmd, 'readyState:', channel.readyState);
             this.channels.add(channel);
-
-            const download: Download = {
-                cmd,
-                receivedBytes: 0,
-                path,
-                entry,
-                chunks: [],
-                pathToLoadAfter,
-            };
             this.downloads.set(channel, download);
 
             const onMessage = (event: MessageEvent): void => {
                 this.handleReply(channel, event);
             };
-            const onClose = (): void => {
+            const onClose = (event: CloseEvent): void => {
                 const dl = this.downloads.get(channel);
                 this.channels.delete(channel);
                 this.downloads.delete(channel);
                 channel.removeEventListener('message', onMessage);
                 channel.removeEventListener('close', onClose);
-
-                // For directory listings (LIST command), the server closes the channel after
-                // all DENT entries (no DONE message). Render the listing — even if empty.
-                // Only trigger for LIST, not STAT (STAT close is just a transition step).
-                if (dl?.cmd === Protocol.LIST) {
-                    this.entries = this.pendingEntries.slice();
-                    this.pendingEntries = [];
-                    this.currentPath = dl?.path ?? this.currentPath;
-                    debugLog(
-                        TAG,
-                        'Channel closed: directory listing complete,',
-                        this.entries.length,
-                        'entries for path:',
-                        this.currentPath,
-                    );
-                    this.applyFilterAndSort();
-                    this.renderBreadcrumbs();
-                    this.renderFileList();
-                    this.updateFooterInfo();
-                }
+                if (dl) this.endUnanswered(dl, event);
             };
             channel.addEventListener('message', onMessage);
             channel.addEventListener('close', onClose);
         } catch (err) {
             console.error(TAG, 'Failed to create sub-channel:', err);
+            this.endCommand(download, err instanceof Error ? err.message : String(err));
         }
     }
 
-    private pendingEntries: Entry[] = [];
+    /**
+     * The channel closed on a command that no reply had ended. For a LIST that is
+     * the ordinary end: the server closes it with 1000 after the last DENT, and
+     * sends no DONE. A STAT or a RECV has failed.
+     */
+    private endUnanswered(download: Download, { code, reason }: CloseEvent): void {
+        let failure = download.failure;
+        if (failure === undefined && code !== 1000) {
+            failure = reason || `connection closed (${code})`;
+        } else if (failure === undefined && download.cmd !== Protocol.LIST) {
+            failure = 'no answer from the device';
+        }
+        this.endCommand(download, failure);
+    }
+
+    private endCommand(download: Download, failure: string | undefined): void {
+        if (download.cmd === Protocol.RECV) {
+            this.activeDownloads--;
+            this.rowProgress(download.path)?.remove();
+            this.transferFailed('download', basename(download.path), failure ?? 'no reason given');
+        } else {
+            this.endLoad(download, failure);
+        }
+    }
+
+    /**
+     * Show a complete listing, with nothing selected, or why there is none, unless
+     * the list has moved on since it was asked for. A failed one shows none of its
+     * entries: a part of a folder would pass for all of it. One the device could
+     * read in part only is no failure: it comes with the reason, shown above it.
+     */
+    private endLoad(download: Download, failure: string | undefined): void {
+        debugLog(TAG, 'directory listing ended,', download.listing.length, 'entries for path:', download.path, failure);
+        if (download.load !== this.loadSeq) return;
+        this.loadingPath = download.path;
+        if (failure !== undefined) {
+            this.failLoad(failure);
+            return;
+        }
+        this.currentPath = download.path;
+        this.loadingPath = undefined;
+        this.placeholder = undefined;
+        this.entries = download.listing;
+        this.partial = download.partial;
+        this.selectedPaths.clear();
+        this.applyFilterAndSort();
+        this.renderBreadcrumbs();
+        this.renderFileList();
+        this.updateFooterInfo();
+    }
+
+    /** Say in place of the files why the folder on its way did not open. The breadcrumbs lead on from it. */
+    private failLoad(failure: string): void {
+        this.currentPath = this.loadingPath ?? this.currentPath;
+        this.loadingPath = undefined;
+        this.showPlaceholder(`could not open this folder: ${failure}`, true);
+        this.renderBreadcrumbs();
+    }
 
     private handleReply(channel: Multiplexer, e: MessageEvent): void {
         const data = new Uint8Array(e.data);
@@ -690,8 +817,13 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
                 const entry = parseDentReply(data);
                 // Skip '.' and '..'
                 if (entry.name !== '.' && entry.name !== '..') {
-                    this.pendingEntries.push(entry);
+                    this.downloads.get(channel)?.listing.push(entry);
                 }
+                return;
+            }
+            case Protocol.PART: {
+                const download = this.downloads.get(channel);
+                if (download) download.partial = parseFailReply(data) || 'no reason given';
                 return;
             }
             case Protocol.DONE: {
@@ -699,22 +831,10 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
                 if (download?.entry?.isFile()) {
                     // File download complete
                     this.finishFileDownload(channel);
-                } else {
-                    // Directory listing complete
-                    this.entries = this.pendingEntries.slice();
-                    this.pendingEntries = [];
-                    debugLog(
-                        TAG,
-                        'DONE: directory listing complete,',
-                        this.entries.length,
-                        'entries for path:',
-                        download?.path,
-                    );
-                    this.currentPath = download?.path ?? this.currentPath;
-                    this.applyFilterAndSort();
-                    this.renderBreadcrumbs();
-                    this.renderFileList();
-                    this.updateFooterInfo();
+                } else if (download) {
+                    // Directory listing complete; the close that follows has nothing left to show
+                    this.downloads.delete(channel);
+                    this.endLoad(download, download.failure);
                 }
                 return;
             }
@@ -722,35 +842,43 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
                 const download = this.downloads.get(channel);
                 if (!download) return;
 
+                // Answered: the close that follows has nothing left to say.
+                this.channels.delete(channel);
+                this.downloads.delete(channel);
+                // The list has moved on since this was asked for.
+                if (download.load !== this.loadSeq) return;
+
                 const { mode, size, mtime } = parseStatReply(data);
                 const nameString = basename(download.path);
 
                 if (mode === 0) {
                     console.error(TAG, `no entity "${download.path}"`);
-                    // Fall back to /data/local/tmp
-                    this.channels.delete(channel);
-                    this.downloads.delete(channel);
-                    this.loadDirectory('/data/local/tmp');
+                    // Fall back to the start folder, unless that is the one missing.
+                    if (download.path === START_PATH) {
+                        this.endLoad(download, 'no such folder');
+                    } else {
+                        this.loadDirectory(START_PATH);
+                    }
                     return;
                 }
 
                 const entry = new Entry(nameString, mode, size, mtime);
                 if (entry.isDirectory()) {
                     // It's a directory — send LIST
-                    this.channels.delete(channel);
-                    this.downloads.delete(channel);
-                    this.sendCommand(Protocol.LIST, download.path, entry, '');
-                } else if (entry.isFile()) {
+                    this.sendCommand(Protocol.LIST, download.path, entry, '', download.load);
+                } else {
+                    this.endLoad(download, 'not a folder');
                     // It's a file — download it
-                    this.channels.delete(channel);
-                    this.downloads.delete(channel);
-                    this.downloadFile(download.path, entry);
+                    if (entry.isFile()) this.downloadFile(download.path, entry);
                 }
                 break;
             }
             case Protocol.FAIL: {
                 const message = parseFailReply(data);
                 console.error(TAG, `FAIL: ${message}`);
+                // The close that follows ends the command, with this as its reason.
+                const download = this.downloads.get(channel);
+                if (download) download.failure = message || 'no reason given';
                 return;
             }
             case Protocol.DATA: {
@@ -784,6 +912,11 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         }
     }
 
+    /** The progress bar of a download, in its file's row, if that is on screen. */
+    private rowProgress(path: string): HTMLElement | null | undefined {
+        return this.fileListBody?.querySelector<HTMLElement>(`[data-path="${CSS.escape(path)}"] .list-files-progress`);
+    }
+
     private finishFileDownload(channel: Multiplexer): void {
         const download = this.downloads.get(channel);
         if (!download) return;
@@ -791,15 +924,10 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         this.activeDownloads--;
 
         // Clean progress bar
-        if (download.entry) {
-            const rowEl = this.fileListBody?.querySelector(`[data-path="${CSS.escape(download.path)}"]`) as HTMLElement;
-            if (rowEl) {
-                const progressEl = rowEl.querySelector('.list-files-progress') as HTMLElement;
-                if (progressEl) {
-                    progressEl.classList.add('finished');
-                    setTimeout(() => progressEl.remove(), 300);
-                }
-            }
+        const progressEl = this.rowProgress(download.path);
+        if (progressEl) {
+            progressEl.classList.add('finished');
+            setTimeout(() => progressEl.remove(), 300);
         }
 
         const name = download.entry?.name ?? basename(download.path);
@@ -926,7 +1054,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
             this.filterText = this.filterInput?.value ?? '';
             this.applyFilterAndSort();
             this.renderFileList();
-            this.updateFooterInfo();
+            this.updateFooterState();
         });
         filterWrap.appendChild(this.filterInput);
         this.breadcrumbBar.appendChild(filterWrap);
@@ -935,14 +1063,37 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
     // ── File list rendering ──
 
     private renderFileList(): void {
+        this.renderFiles();
+        this.showUploadRows();
+    }
+
+    /** Above the files, the rows of the uploads on their way to this folder. */
+    private showUploadRows(): void {
+        for (const { folder, row } of this.uploads.values()) {
+            if (folder === this.getPath()) this.rowsContainer?.prepend(row);
+        }
+    }
+
+    private renderFiles(): void {
         if (!this.rowsContainer) return;
+        // No listing to show, whatever is sorted or typed in the filter.
+        if (this.placeholder) {
+            this.rowsContainer.replaceChildren(this.placeholder);
+            return;
+        }
         this.rowsContainer.innerHTML = '';
+        this.updateHeaderCheck();
+        if (this.partial !== undefined) {
+            const note = document.createElement('div');
+            note.className = 'list-files-partial';
+            note.textContent = `some of this folder could not be read: ${this.partial}`;
+            this.rowsContainer.appendChild(note);
+        }
 
         if (this.filteredEntries.length === 0) {
-            const empty = document.createElement('div');
-            empty.className = 'list-files-loading';
-            empty.textContent = this.filterText ? 'no matching files' : 'empty directory';
-            this.rowsContainer.appendChild(empty);
+            // Not "empty": what is missing may be all there is.
+            if (this.partial !== undefined && !this.filterText) return;
+            this.rowsContainer.appendChild(this.messageRow(this.filterText ? 'no matching files' : 'empty directory'));
             return;
         }
 
@@ -951,7 +1102,6 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
             this.rowsContainer!.appendChild(row);
         });
 
-        this.updateHeaderCheck();
         this.updateSortArrows();
     }
 
@@ -1052,16 +1202,48 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         return row;
     }
 
+    /** The one line shown in place of rows: loading, a failure, an empty folder, or no match. */
+    private messageRow(text: string, failed = false): HTMLElement {
+        const row = document.createElement('div');
+        row.className = 'list-files-loading';
+        row.classList.toggle('failed', failed);
+        row.textContent = text;
+        return row;
+    }
+
     private showLoading(): void {
-        if (!this.rowsContainer) return;
-        this.rowsContainer.innerHTML = '';
-        const loading = document.createElement('div');
-        loading.className = 'list-files-loading';
-        loading.textContent = 'loading...';
-        this.rowsContainer.appendChild(loading);
+        this.showPlaceholder('loading...');
+    }
+
+    /** Show this in place of files until a listing is in, with nothing to select or count. */
+    private showPlaceholder(text: string, failed = false): void {
+        this.placeholder = this.messageRow(text, failed);
+        this.clearList();
+        this.renderFileList();
     }
 
     // ── Selection ──
+
+    /**
+     * The list leaves the screen: for a load, a failure, the icon size picker or an error.
+     * Every place that takes it away calls this, so that no file can be selected,
+     * counted or deleted that is not shown, and no late answer brings one back.
+     */
+    private clearList(): void {
+        this.loadSeq++;
+        this.entries = [];
+        this.filteredEntries = [];
+        this.selectedPaths.clear();
+        this.updateHeaderCheck();
+        this.updateFooterState();
+    }
+
+    /** The selected paths among the rows on screen: what the filter hides is not acted on. */
+    private shownSelection(): string[] {
+        return this.filteredEntries
+            .map((e) => resolve(this.currentPath, e.name))
+            .filter((path) => this.selectedPaths.has(path));
+    }
 
     private toggleSelectAll(): void {
         if (!this.headerCheck) return;
@@ -1072,23 +1254,27 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
                 this.selectedPaths.add(resolve(this.currentPath, entry.name));
             });
         } else {
-            this.selectedPaths.clear();
+            // Only what is shown: a file the filter hides keeps its selection.
+            for (const path of this.shownSelection()) this.selectedPaths.delete(path);
         }
 
         // Update all visible checkboxes
-        this.fileListBody?.querySelectorAll('.list-files-row').forEach((row) => {
+        this.fileListBody?.querySelectorAll('.list-files-row[data-path]').forEach((row) => {
             const check = row.querySelector('.list-files-row-check') as HTMLInputElement;
             if (check) check.checked = selectAll;
             row.classList.toggle('selected', selectAll);
         });
 
+        this.updateHeaderCheck();
         this.updateFooterState();
     }
 
     private updateHeaderCheck(): void {
         if (!this.headerCheck) return;
         const total = this.filteredEntries.length;
-        const selected = this.selectedPaths.size;
+        const selected = this.shownSelection().length;
+        // Also while there is no listing: there are no entries then either.
+        this.headerCheck.disabled = total === 0;
         this.headerCheck.checked = total > 0 && selected === total;
         this.headerCheck.indeterminate = selected > 0 && selected < total;
     }
@@ -1096,7 +1282,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
     // ── Footer state ──
 
     private updateFooterState(): void {
-        const hasSelection = this.selectedPaths.size > 0;
+        const hasSelection = this.shownSelection().length > 0;
         const hasDirSelection = this.filteredEntries.some(
             (e) => e.isDirectory() && this.selectedPaths.has(resolve(this.currentPath, e.name)),
         );
@@ -1113,16 +1299,49 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
 
     private updateFooterInfo(): void {
         const info = this.getFooterInfo();
-        if (!info) return;
-
-        const selectedCount = this.selectedPaths.size;
-        const totalCount = this.filteredEntries.length;
-
-        if (selectedCount > 0) {
-            info.textContent = `${selectedCount} selected / ${totalCount} items`;
-        } else {
-            info.textContent = `${totalCount} items`;
+        if (!info || this.footerNoteTimer !== undefined) return;
+        const parts: string[] = [];
+        // Nothing to count while there is no list.
+        if (!this.placeholder && this.rowsContainer?.isConnected) {
+            const selectedCount = this.shownSelection().length;
+            const totalCount = this.filteredEntries.length;
+            parts.push(selectedCount > 0 ? `${selectedCount} selected / ${totalCount} items` : `${totalCount} items`);
         }
+        // For as long as it takes: a large folder can take the device minutes.
+        if (this.deleting > 0) {
+            parts.push(`deleting ${this.deleting} item${this.deleting > 1 ? 's' : ''} on the device...`);
+        }
+        info.textContent = parts.join(' \u00b7 ');
+    }
+
+    private transferFailed(kind: TransferFailure['kind'], name: string, reason: string): void {
+        console.error(TAG, `${kind} failed: ${name}: ${reason}`);
+        this.failedTransfers.push({ kind, name, reason });
+        this.showFooterNote();
+    }
+
+    private deleteFailed(note: string): void {
+        this.deleteNote = note;
+        this.showFooterNote();
+    }
+
+    /**
+     * Give the footer to the message for its time, which starts again with each
+     * failure; a listing that comes in meanwhile does not take it back.
+     */
+    private showFooterNote(): void {
+        const info = this.getFooterInfo();
+        if (!info) return;
+        info.textContent = [describeTransferFailures(this.failedTransfers), this.deleteNote]
+            .filter(Boolean)
+            .join(' \u00b7 ');
+        clearTimeout(this.footerNoteTimer);
+        this.footerNoteTimer = window.setTimeout(() => {
+            this.footerNoteTimer = undefined;
+            this.failedTransfers = [];
+            this.deleteNote = '';
+            this.updateFooterInfo();
+        }, FOOTER_NOTE_TIMEOUT);
     }
 
     // ── Download ──
@@ -1153,6 +1372,8 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         // Use the FilePushHandler directly
         if (this.filePushHandler) {
             this.filePushHandler.onFilesDrop(files);
+        } else {
+            for (const { name } of files) this.onError('not connected to the device', name);
         }
 
         // Reset input so the same file can be uploaded again
@@ -1184,14 +1405,14 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
     }
 
     public onFilePushUpdate(data: PushUpdateParams): void {
-        const { fileName, progress, error, message, finished } = data;
-        let upload = this.uploads.get(fileName);
+        const { upload: number, folder, fileName, progress, error, message, finished } = data;
+        let upload = this.uploads.get(number);
 
         if (!upload) {
             // Create an upload row in the file list
             const row = document.createElement('div');
             row.className = 'list-files-row';
-            row.id = `upload-${fileName}`;
+            row.id = `upload-${number}`;
 
             const spacer = document.createElement('input');
             spacer.type = 'checkbox';
@@ -1211,30 +1432,31 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
             progressEl.className = 'list-files-progress';
             row.appendChild(progressEl);
 
-            upload = { row, progressEl, timeout: null };
-            this.uploads.set(fileName, upload);
+            upload = { folder, row, progressEl, timeout: null };
+            this.uploads.set(number, upload);
             this.activeUploads++;
 
-            // Insert at top of file list (rows container, not the scroll body,
-            // so the row doesn't appear above the sticky header)
-            if (this.rowsContainer) {
-                this.rowsContainer.insertBefore(row, this.rowsContainer.firstChild);
-            }
+            // At the top of the rows container, not of the scroll body, so that
+            // the row doesn't appear above the sticky header.
+            this.showUploadRows();
         }
 
         const { row, progressEl } = upload;
         const nameSpan = row.querySelector('.list-files-row-name');
 
         if (error) {
-            this.uploads.delete(fileName);
+            this.uploads.delete(number);
             this.activeUploads--;
             progressEl.style.width = '100%';
             progressEl.classList.add('error');
             if (nameSpan) nameSpan.textContent = `${fileName}: ${message}`;
+            // The row goes soon, and may not be on screen at all.
+            this.transferFailed('upload', fileName, message);
             if (!upload.timeout) {
                 upload.timeout = window.setTimeout(() => {
                     row.remove();
-                    this.loadDirectory(this.currentPath);
+                    // Not over a lost connection: the list that is there stays.
+                    this.reloadAfterUpload(folder);
                 }, REMOVE_ROW_TIMEOUT);
             }
         } else {
@@ -1243,25 +1465,27 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         }
 
         if (finished && !error) {
-            this.uploads.delete(fileName);
+            this.uploads.delete(number);
             this.activeUploads--;
+            // The one of another folder may be waiting to be read again: leave that.
+            if (folder !== this.getPath()) return;
             // Debounce reload — multiple files finishing rapidly should trigger one reload
             if (this.reloadTimeout) clearTimeout(this.reloadTimeout);
             this.reloadTimeout = window.setTimeout(() => {
                 this.reloadTimeout = undefined;
-                this.loadDirectory(this.currentPath);
+                this.reloadAfterUpload(folder);
             }, 500);
         }
     }
 
-    public onError(error: string | Error): void {
-        console.error(TAG, 'upload error:', error);
+    public onError(error: string | Error, fileName: string): void {
+        this.transferFailed('upload', fileName, error instanceof Error ? error.message : error);
     }
 
     // ── Delete ──
 
     private deleteSelected(): void {
-        const paths = Array.from(this.selectedPaths);
+        const paths = this.shownSelection();
         if (paths.length === 0) return;
         const count = paths.length;
         if (!confirm(`delete ${count} item${count > 1 ? 's' : ''}?`)) return;
@@ -1269,6 +1493,9 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
     }
 
     private async deleteFiles(paths: string[]): Promise<void> {
+        const folder = this.getPath();
+        this.deleting += paths.length;
+        this.updateFooterInfo();
         try {
             const resp = await fetch('/api/devices/files/delete', {
                 method: 'POST',
@@ -1287,22 +1514,15 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
             const failure = describeDeleteResponse(resp.status, resp.ok, body);
             if (failure) {
                 console.error(TAG, `delete errors:\n${failure.details.join('\n')}`);
-                // Show error briefly in footer
-                const infoEl = this.getFooterInfo();
-                if (infoEl) {
-                    infoEl.textContent = failure.message;
-                    setTimeout(() => this.updateFooterInfo(), 10000);
-                }
+                this.deleteFailed(failure.message);
             }
         } catch (err) {
             console.error(TAG, 'delete request failed:', err);
-            const infoEl2 = this.getFooterInfo();
-            if (infoEl2) {
-                infoEl2.textContent = 'delete request failed';
-                setTimeout(() => this.updateFooterInfo(), 10000);
-            }
+            this.deleteFailed('delete request failed');
         }
-        // Reload current directory
-        this.loadDirectory(this.currentPath);
+        this.deleting -= paths.length;
+        this.updateFooterInfo();
+        // The list of another folder has not changed: its ticks and its filter stay.
+        if (folder === this.getPath()) this.reloadDirectory();
     }
 }

@@ -10,9 +10,12 @@ const { log, MARK } = vi.hoisted(() => ({
 
 vi.mock('../Logger', () => ({ Logger: { for: () => log } }));
 vi.mock('../Config', () => ({ Config: { getInstance: () => ({ adbPath: 'adb' }) } }));
-vi.mock('../AdbClient', () => ({
+vi.mock('../AdbClient', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('../AdbClient')>()),
     AdbClient: class {
         devices = () => Promise.resolve([]);
+        // Asked before a push whether a folder has the name.
+        shell = () => Promise.resolve('');
         push = (_serial: string, _local: string, remote: string) => Promise.reject(new Error(`cannot push ${remote}`));
     },
 }));

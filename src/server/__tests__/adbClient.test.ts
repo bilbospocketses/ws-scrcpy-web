@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
     AdbClient,
     AdbExecError,
@@ -67,6 +67,17 @@ describe('AdbClient', () => {
     it('has mdnsServices method', () => {
         const client = new AdbClient('adb');
         expect(typeof client.mdnsServices).toBe('function');
+    });
+
+    it('shellRaw returns the output as it is, and shell still trims it', async () => {
+        const client = new AdbClient('adb');
+        const exec = vi.spyOn(client as unknown as { exec: () => Promise<string> }, 'exec');
+        exec.mockResolvedValue(' a \r\nb \n');
+        await expect(client.shellRaw('serial-1', 'ls')).resolves.toBe(' a \r\nb \n');
+        await expect(client.shell('serial-1', 'ls')).resolves.toBe('a \r\nb');
+        // The same command, with the same time limit.
+        expect(exec.mock.calls[0]).toEqual(exec.mock.calls[1]);
+        expect(exec.mock.calls[0]).toEqual([['-s', 'serial-1', 'shell', 'ls'], { timeoutMs: 30_000 }]);
     });
 
     it('has connect method', () => {

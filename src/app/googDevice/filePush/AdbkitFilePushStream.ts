@@ -8,8 +8,8 @@ import { FilePushResponseStatus } from './FilePushResponseStatus';
 import { FilePushStream } from './FilePushStream';
 
 /**
- * Minimal contract AdbkitFilePushStream needs from its host — just the current
- * remote directory to resolve upload paths against. ListFilesModal satisfies it
+ * Minimal contract AdbkitFilePushStream needs from its host — just the remote
+ * directory that files dropped now go to. ListFilesModal satisfies it
  * structurally, so it needs no `as any`. (#87)
  */
 export interface FilePushTarget {
@@ -32,6 +32,10 @@ export class AdbkitFilePushStream extends FilePushStream {
         return true;
     }
 
+    public getFolder(): string {
+        return this.fileListingClient.getPath();
+    }
+
     public getChannel(id: number): Multiplexer | undefined {
         const channel = this.channels.get(id);
         let code: FilePushResponseStatus = FilePushResponseStatus.NO_ERROR;
@@ -42,6 +46,8 @@ export class AdbkitFilePushStream extends FilePushStream {
             this.emit('response', { id, code });
             return;
         }
+        // Closed while the push was reading its file, with nothing waiting to be told.
+        if (channel && channel.readyState !== channel.OPEN) throw new Error('connection closed');
         return channel;
     }
 
@@ -80,14 +86,14 @@ export class AdbkitFilePushStream extends FilePushStream {
             this.emit('response', { id: responseId, code });
         };
         const onClose = (event: CloseEvent): void => {
-            if (!event.wasClean) {
-                const code = 4000 - event.code;
-                // this.emit('response', { id: pushId, code });
-                this.emit('error', {
-                    id: pushId,
-                    error: new Error(FilePushHandler.getErrorMessage(code, event.reason)),
-                });
-            }
+            // Also after a clean close: a push still waiting for an answer gets none
+            // any more. After a push that is done, nothing waits and this is ignored.
+            const { code, reason } = event;
+            const message =
+                code >= 4000
+                    ? FilePushHandler.getErrorMessage(4000 - code, reason)
+                    : reason || `connection closed (${code})`;
+            this.emit('error', { id: pushId, error: new Error(message) });
             channel.removeEventListener('message', onMessage);
             channel.removeEventListener('close', onClose);
         };
@@ -96,14 +102,18 @@ export class AdbkitFilePushStream extends FilePushStream {
         channel.send(CommandControlMessage.createPushFileCommand(newParams).toUint8Array());
     }
 
-    public sendEventStart({ id, fileName, fileSize }: { id: number; fileName: string; fileSize: number }): void {
-        const filePath = join(this.fileListingClient.getPath(), fileName);
-        const startParams = { id, fileName: filePath, fileSize, state: FilePushState.START };
+    public sendEventStart(params: { id: number; folder: string; fileName: string; fileSize: number }): void {
+        const { id, folder, fileName, fileSize } = params;
+        const startParams = { id, fileName: join(folder, fileName), fileSize, state: FilePushState.START };
         const channel = this.getChannel(id);
         if (!channel) {
             return;
         }
         channel.send(CommandControlMessage.createPushFileCommand(startParams).toUint8Array());
+    }
+
+    public cancel({ id }: { id: number }): void {
+        this.channels.get(id)?.close();
     }
 
     public release(): void {

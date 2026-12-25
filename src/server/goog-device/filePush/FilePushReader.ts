@@ -4,9 +4,10 @@ import * as path from 'path';
 import { CommandControlMessage, FilePushState } from '../../../app/controlMessage/CommandControlMessage';
 import { FilePushResponseStatus } from '../../../app/googDevice/filePush/FilePushResponseStatus';
 import { AdbClient } from '../../AdbClient';
+import { adbFailureReason } from '../../adbFailure';
 import { Config } from '../../Config';
 import { Logger } from '../../Logger';
-import { assertSafeRemotePath } from '../../security/deviceInput';
+import { assertSafeRemotePath, shArg } from '../../security/deviceInput';
 import { describeError, giveUpConnection, messageBytes } from '../../services/connectionGuard';
 import { closeReason } from '../../util/closeReason';
 
@@ -21,7 +22,8 @@ enum State {
 
 export class FilePushReader {
     private static fileId = 1;
-    private static maxId = 4294967295; // 2^32 - 1
+    /** The answers carry the id as a signed 16-bit number, and so do the browser's. */
+    private static maxId = 32767;
 
     public static handle(serial: string, channel: WebSocket): FilePushReader {
         return new FilePushReader(serial, channel);
@@ -127,7 +129,10 @@ export class FilePushReader {
                 // Create a temp file to accumulate chunks
                 this.tempFilePath = path.join(os.tmpdir(), `adb_push_${this.pushId}_${Date.now()}`);
                 this.writeStream = fs.createWriteStream(this.tempFilePath);
-                this.sendResponse(FilePushResponseStatus.NO_ERROR);
+                // Without a listener its error would end the server. It stays on, also
+                // after a release, for one that comes while the stream is being closed.
+                this.writeStream.on('error', this.onTempError);
+                this.writeStream.once('open', () => this.confirm());
                 break;
             }
             case FilePushState.APPEND: {
@@ -145,13 +150,15 @@ export class FilePushReader {
                     this.closeWithError(FilePushResponseStatus.ERROR_INVALID_STATE);
                     return;
                 }
-                if (this.writeStream) {
-                    this.writeStream.write(chunk);
-                }
-                this.sendResponse(FilePushResponseStatus.NO_ERROR);
+                // Not before it is written: the browser would take a piece for stored
+                // that is not, and be sending the next one when it hears of it. If it
+                // fails, `onTempError` answers.
+                this.writeStream?.write(chunk, (error) => {
+                    if (!error) this.confirm();
+                });
                 break;
             }
-            case FilePushState.FINISH:
+            case FilePushState.FINISH: {
                 if (!this.verifyId(id)) {
                     return;
                 }
@@ -160,12 +167,13 @@ export class FilePushReader {
                     return;
                 }
                 this.state = State.FINISH;
-                if (this.writeStream) {
-                    await new Promise<void>((resolve) => {
-                        this.writeStream!.end(() => resolve());
-                    });
-                    this.writeStream = undefined;
-                }
+                const stream = this.writeStream;
+                // Told here first, before the stream's `error`: a file that is cut short
+                // must not be pushed as the whole one.
+                const failed = await new Promise<Error | null | undefined>((resolve) => stream?.end(resolve));
+                if (failed) this.onTempError(failed);
+                if (this.disposed) return;
+                this.writeStream = undefined;
                 // Push temp file to device. §25 — using-declaration replaces
                 // the prior try/finally cleanupTempFile. Inline because
                 // cleanupTempFile is an existing instance method we don't
@@ -179,27 +187,36 @@ export class FilePushReader {
                         },
                     };
                     try {
+                        // Into a folder, or a link to one, adb would push the file
+                        // under the name of the temp file.
+                        const isFolder = `[ -d ${shArg(this.fileName)} ] && echo folder || true`;
+                        const answer = await this.adbClient.shell(this.serial, isFolder);
+                        // The browser has gone meanwhile, and the temp file with it.
+                        if (this.disposed) return;
+                        if (answer === 'folder') {
+                            this.closeWithError(
+                                FilePushResponseStatus.ERROR_FAILED_TO_CREATE,
+                                'a folder has this name',
+                            );
+                            return;
+                        }
                         await this.adbClient.push(this.serial, this.tempFilePath, this.fileName);
                         this.sendResponse(FilePushResponseStatus.NO_ERROR);
                     } catch (error: any) {
                         // Not the file's name, nor the text of the error, which quotes it.
                         Logger.for('FilePushReader').error(`Push error (${this.serial}):`, describeError(error));
-                        this.closeWithError(FilePushResponseStatus.ERROR_OTHER, error.message);
+                        this.closeWithError(FilePushResponseStatus.ERROR_OTHER, adbFailureReason(error));
                         return;
                     }
                 }
                 this.release();
                 break;
+            }
             case FilePushState.CANCEL:
                 if (!this.verifyId(id)) {
                     return;
                 }
                 this.state = State.CANCEL;
-                if (this.writeStream) {
-                    this.writeStream.end();
-                    this.writeStream = undefined;
-                }
-                this.cleanupTempFile();
                 this.sendResponse(FilePushResponseStatus.NO_ERROR);
                 this.release();
                 break;
@@ -211,14 +228,48 @@ export class FilePushReader {
         }
     };
 
+    /** The step is done; the browser sends the next one. Not once the upload has ended. */
+    private confirm(): void {
+        if (!this.disposed) this.sendResponse(FilePushResponseStatus.NO_ERROR);
+    }
+
+    /** The temp folder is full, not writable, or gone: this upload fails, once, and nothing else does. */
+    private onTempError = (error: NodeJS.ErrnoException): void => {
+        if (this.disposed) return;
+        Logger.for('FilePushReader').error(`Temp file error (${this.serial}):`, describeError(error));
+        // `ENOSPC: no space left on device, write`, or with the server's own path at the end.
+        const [, reason = 'it could not be written'] = /^E[A-Z0-9]+: ([^,]+)/.exec(error.message) ?? [];
+        this.closeWithError(
+            error.code === 'ENOSPC'
+                ? FilePushResponseStatus.ERROR_NO_SPACE
+                : FilePushResponseStatus.ERROR_FAILED_TO_WRITE,
+            `the server could not store the file: ${reason}`,
+        );
+    };
+
+    /**
+     * Remove the temp file. When the browser goes while adb still pushes it, Windows
+     * refuses that; its path is kept then, and the cleanup after the push tries again.
+     */
     private cleanupTempFile(): void {
-        if (this.tempFilePath) {
+        const { tempFilePath, writeStream } = this;
+        this.writeStream = undefined;
+        if (!tempFilePath) return;
+        const unlink = (): void => {
             try {
-                fs.unlinkSync(this.tempFilePath);
-            } catch {
-                // ignore
+                fs.unlinkSync(tempFilePath);
+            } catch (error) {
+                if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return;
             }
             this.tempFilePath = '';
+        };
+        // A stream just made has not made its file yet: removed before the stream
+        // is closed, the file would come after that, and stay.
+        if (writeStream && !writeStream.closed) {
+            writeStream.once('close', unlink);
+            writeStream.destroy();
+        } else {
+            unlink();
         }
     }
 
@@ -231,10 +282,6 @@ export class FilePushReader {
             return;
         }
         this.disposed = true;
-        if (this.writeStream) {
-            this.writeStream.end();
-            this.writeStream = undefined;
-        }
         this.cleanupTempFile();
         this.channel.removeEventListener('message', this.onMessage);
         this.channel.removeEventListener('close', this.onClose);

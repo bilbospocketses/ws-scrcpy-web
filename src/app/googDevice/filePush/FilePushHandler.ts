@@ -2,10 +2,17 @@ import { DragAndDropHandler, type DragEventListener } from '../DragAndDropHandle
 import { FilePushResponseStatus } from './FilePushResponseStatus';
 import type { FilePushStream, PushResponse } from './FilePushStream';
 
-type Resolve = (response: PushResponse) => void;
+type Waiter = {
+    resolve: (response: PushResponse) => void;
+    reject: (error: Error) => void;
+};
 
 export type PushUpdateParams = {
+    /** Which upload this is about. Two at once can have one name, and `pushId` is there only once the server gave it. */
+    upload: number;
     pushId: number;
+    /** Where it goes: the folder at the time of the drop, whichever is open by now. */
+    folder: string;
     fileName: string;
     message: string;
     progress: number;
@@ -18,7 +25,8 @@ export interface DragAndPushListener {
     onDragLeave: () => boolean;
     onDrop: () => boolean;
     onFilePushUpdate: (data: PushUpdateParams) => void;
-    onError: (error: Error | string) => void;
+    /** A file that no upload could be begun for. */
+    onError: (error: Error | string, fileName: string) => void;
 }
 
 const TAG = '[FilePushHandler]';
@@ -26,9 +34,12 @@ const TAG = '[FilePushHandler]';
 export default class FilePushHandler implements DragEventListener {
     public static readonly REQUEST_NEW_PUSH_ID = 0; // ignored on server, when state is `NEW_PUSH_ID`
 
-    private responseWaiter: Map<number, Resolve | Resolve[]> = new Map();
+    /** Of the page, not of a handler: the dialog gets a new one with each connection. */
+    private static lastUpload = 0;
+
+    /** By push id, oldest first: the pushes that have no id yet all wait under REQUEST_NEW_PUSH_ID. */
+    private responseWaiter: Map<number, Waiter[]> = new Map();
     private listeners: Set<DragAndPushListener> = new Set();
-    private pushIdFileNameMap: Map<number, string> = new Map();
 
     constructor(
         private readonly element: HTMLElement,
@@ -40,17 +51,13 @@ export default class FilePushHandler implements DragEventListener {
     }
 
     private sendUpdate(params: PushUpdateParams): void {
-        if (params.error) {
-            this.pushIdFileNameMap.delete(params.pushId);
-        }
         this.listeners.forEach((listener) => {
             listener.onFilePushUpdate(params);
         });
     }
 
-    private logError(pushId: number, fileName: string, code: number): void {
-        const msg = RESPONSE_CODES.get(code) || `Unknown error (${code})`;
-        this.sendUpdate({ pushId, fileName, message: `error: "${msg}"`, progress: -1, error: true, finished: true });
+    private static refusal(code: number): Error {
+        return new Error(RESPONSE_CODES.get(code) || `unknown error (${code})`);
     }
 
     private static async getStreamReader(file: File): Promise<{
@@ -63,34 +70,67 @@ export default class FilePushHandler implements DragEventListener {
         return { reader, result };
     }
 
+    /** Push a file. However it fails, the listeners hear of it, so that none counts it as running for ever. */
     private async pushFile(file: File): Promise<void> {
-        const start = Date.now();
-        const { name: fileName, size: fileSize } = file;
         if (!this.filePushStream.hasConnection()) {
             this.listeners.forEach((listener) => {
-                listener.onError('WebSocket is not ready');
+                listener.onError('not connected to the device', file.name);
             });
             return;
         }
+        const upload = ++FilePushHandler.lastUpload;
+        // Now, not when the server is ready for the file: another folder may be open by then.
+        const folder = this.filePushStream.getFolder();
+        try {
+            await this.sendFile(file, upload, folder);
+        } catch (error) {
+            this.sendUpdate({
+                upload,
+                folder,
+                pushId: FilePushHandler.REQUEST_NEW_PUSH_ID,
+                fileName: file.name,
+                message: error instanceof Error ? error.message : String(error),
+                progress: -1,
+                error: true,
+                finished: true,
+            });
+        }
+    }
+
+    private async sendFile(file: File, upload: number, folder: string): Promise<void> {
         const id = FilePushHandler.REQUEST_NEW_PUSH_ID;
-        this.sendUpdate({ pushId: id, fileName, message: 'begins...', progress: 0, error: false, finished: false });
+        this.sendUpdate({
+            upload,
+            pushId: id,
+            folder,
+            fileName: file.name,
+            message: 'begins...',
+            progress: 0,
+            error: false,
+            finished: false,
+        });
         this.filePushStream.sendEventNew({ id });
         const { code: pushId } = await this.waitForResponse(id);
-        if (pushId <= 0) {
-            return this.logError(pushId, fileName, pushId);
+        if (pushId <= 0) throw FilePushHandler.refusal(pushId);
+        try {
+            await this.sendContent(file, upload, pushId, folder);
+        } catch (error) {
+            // The server waits for the rest, with what it has in a temporary file, until its channel closes.
+            this.filePushStream.cancel({ id: pushId });
+            throw error;
         }
+    }
 
-        this.pushIdFileNameMap.set(pushId, fileName);
+    private async sendContent(file: File, upload: number, pushId: number, folder: string): Promise<void> {
+        const start = Date.now();
+        const { name: fileName, size: fileSize } = file;
         const waitPromise = this.waitForResponse(pushId);
-        this.filePushStream.sendEventStart({ id: pushId, fileName, fileSize });
+        this.filePushStream.sendEventStart({ id: pushId, folder, fileName, fileSize });
         const [{ code: startResponseCode }, { reader, result }] = await Promise.all([
             waitPromise,
             FilePushHandler.getStreamReader(file),
         ]);
-        if (startResponseCode !== FilePushResponseStatus.NO_ERROR) {
-            this.logError(pushId, fileName, startResponseCode);
-            return;
-        }
+        if (startResponseCode !== FilePushResponseStatus.NO_ERROR) throw FilePushHandler.refusal(startResponseCode);
         let receivedBytes = 0;
 
         const processData = async ({
@@ -103,18 +143,17 @@ export default class FilePushHandler implements DragEventListener {
             if (done || !value) {
                 this.filePushStream.sendEventFinish({ id: pushId });
                 const { code: finishResponseCode } = await this.waitForResponse(pushId);
-                if (finishResponseCode !== 0) {
-                    this.logError(pushId, fileName, finishResponseCode);
-                } else {
-                    this.sendUpdate({
-                        pushId,
-                        fileName,
-                        message: 'success!',
-                        progress: 100,
-                        error: false,
-                        finished: true,
-                    });
-                }
+                if (finishResponseCode !== 0) throw FilePushHandler.refusal(finishResponseCode);
+                this.sendUpdate({
+                    upload,
+                    pushId,
+                    folder,
+                    fileName,
+                    message: 'success!',
+                    progress: 100,
+                    error: false,
+                    finished: true,
+                });
                 console.log(TAG, `File "${fileName}" uploaded in ${Date.now() - start}ms`);
                 return;
             }
@@ -126,63 +165,54 @@ export default class FilePushHandler implements DragEventListener {
                 this.waitForResponse(pushId),
                 reader.read(),
             ]);
-            if (appendResponseCode !== 0) {
-                this.logError(pushId, fileName, appendResponseCode);
-                return;
-            }
+            if (appendResponseCode !== 0) throw FilePushHandler.refusal(appendResponseCode);
             const progress = (receivedBytes * 100) / fileSize;
             const message = `${progress.toFixed(2)}%`;
-            this.sendUpdate({ pushId, fileName, message, progress, error: false, finished: false });
+            this.sendUpdate({ upload, pushId, folder, fileName, message, progress, error: false, finished: false });
             return processData(result);
         };
         return processData(result);
     }
 
     private waitForResponse(pushId: number): Promise<PushResponse> {
-        return new Promise((resolve) => {
-            const stored = this.responseWaiter.get(pushId);
-            if (Array.isArray(stored)) {
-                stored.push(resolve);
-            } else if (stored) {
-                const arr: Resolve[] = [stored];
-                arr.push(resolve);
-                this.responseWaiter.set(pushId, arr);
-            } else {
-                this.responseWaiter.set(pushId, resolve);
-            }
+        return new Promise((resolve, reject) => {
+            const waiting = this.responseWaiter.get(pushId) ?? [];
+            waiting.push({ resolve, reject });
+            this.responseWaiter.set(pushId, waiting);
         });
     }
 
-    onStreamError = ({ id: pushId, error }: { id: number; error: Error }): void => {
-        const fileName = this.pushIdFileNameMap.get(pushId) || 'Unknown file';
-        this.sendUpdate({ pushId, fileName, message: error.message, progress: -1, error: true, finished: true });
+    /** The oldest push waiting for this id, which waits no longer. */
+    private takeWaiter(id: number): Waiter | undefined {
+        const waiting = this.responseWaiter.get(id);
+        const waiter = waiting?.shift();
+        if (waiting?.length === 0) this.responseWaiter.delete(id);
+        return waiter;
+    }
+
+    /**
+     * A push's channel has closed. One that waits for an answer fails; one that is
+     * done waits for nothing; one that is reading its file fails on its next send.
+     */
+    onStreamError = ({ id, error }: { id: number; error: Error }): void => {
+        this.takeWaiter(id)?.reject(error);
     };
 
     onStreamResponse = (response: PushResponse): void => {
-        let func: Resolve;
         let value: PushResponse;
         const { code, id: idInResponse } = response;
         const id = code === FilePushResponseStatus.NEW_PUSH_ID ? FilePushHandler.REQUEST_NEW_PUSH_ID : response.id;
-        const resolve = this.responseWaiter.get(id);
-        if (!resolve) {
+        const waiter = this.takeWaiter(id);
+        if (!waiter) {
             console.warn(TAG, `Unexpected push id: "${id}", ${JSON.stringify(response)}`);
             return;
-        }
-        if (Array.isArray(resolve)) {
-            func = resolve.shift() as Resolve;
-            if (!resolve.length) {
-                this.responseWaiter.delete(id);
-            }
-        } else {
-            func = resolve;
-            this.responseWaiter.delete(id);
         }
         if (code === FilePushResponseStatus.NEW_PUSH_ID) {
             value = { id, code: idInResponse };
         } else {
             value = { id, code: code };
         }
-        func(value);
+        waiter.resolve(value);
     };
     public onFilesDrop(files: File[]): boolean {
         this.listeners.forEach((listener) => {
@@ -194,9 +224,11 @@ export default class FilePushHandler implements DragEventListener {
                 this.pushFile(file);
             } else {
                 const errorParams: PushUpdateParams = {
+                    upload: ++FilePushHandler.lastUpload,
+                    folder: this.filePushStream.getFolder(),
                     pushId: FilePushHandler.REQUEST_NEW_PUSH_ID,
                     fileName: name,
-                    message: `Unsupported type "${type}"`,
+                    message: `unsupported type "${type}"`,
                     progress: -1,
                     error: true,
                     finished: true,
@@ -208,7 +240,7 @@ export default class FilePushHandler implements DragEventListener {
     }
 
     public static getErrorMessage(code: number, message?: string): string {
-        return message || RESPONSE_CODES.get(code) || 'Unknown error';
+        return message || RESPONSE_CODES.get(code) || 'unknown error';
     }
 
     public onDragEnter(): boolean {
@@ -248,18 +280,18 @@ export default class FilePushHandler implements DragEventListener {
 }
 
 const RESPONSE_CODES = new Map([
-    [FilePushResponseStatus.NEW_PUSH_ID, 'New push id'],
-    [FilePushResponseStatus.NO_ERROR, 'No error'],
+    [FilePushResponseStatus.NEW_PUSH_ID, 'new push id'],
+    [FilePushResponseStatus.NO_ERROR, 'no error'],
 
-    [FilePushResponseStatus.ERROR_INVALID_NAME, 'Invalid name'],
-    [FilePushResponseStatus.ERROR_NO_SPACE, 'No space'],
-    [FilePushResponseStatus.ERROR_FAILED_TO_DELETE, 'Failed to delete existing'],
-    [FilePushResponseStatus.ERROR_FAILED_TO_CREATE, 'Failed to create new file'],
-    [FilePushResponseStatus.ERROR_FILE_NOT_FOUND, 'File not found'],
-    [FilePushResponseStatus.ERROR_FAILED_TO_WRITE, 'Failed to write to file'],
-    [FilePushResponseStatus.ERROR_FILE_IS_BUSY, 'File is busy'],
-    [FilePushResponseStatus.ERROR_INVALID_STATE, 'Invalid state'],
-    [FilePushResponseStatus.ERROR_UNKNOWN_ID, 'Unknown id'],
-    [FilePushResponseStatus.ERROR_NO_FREE_ID, 'No free id'],
-    [FilePushResponseStatus.ERROR_INCORRECT_SIZE, 'Incorrect size'],
+    [FilePushResponseStatus.ERROR_INVALID_NAME, 'invalid name'],
+    [FilePushResponseStatus.ERROR_NO_SPACE, 'no space'],
+    [FilePushResponseStatus.ERROR_FAILED_TO_DELETE, 'failed to delete existing'],
+    [FilePushResponseStatus.ERROR_FAILED_TO_CREATE, 'failed to create new file'],
+    [FilePushResponseStatus.ERROR_FILE_NOT_FOUND, 'file not found'],
+    [FilePushResponseStatus.ERROR_FAILED_TO_WRITE, 'failed to write to file'],
+    [FilePushResponseStatus.ERROR_FILE_IS_BUSY, 'file is busy'],
+    [FilePushResponseStatus.ERROR_INVALID_STATE, 'invalid state'],
+    [FilePushResponseStatus.ERROR_UNKNOWN_ID, 'unknown id'],
+    [FilePushResponseStatus.ERROR_NO_FREE_ID, 'no free id'],
+    [FilePushResponseStatus.ERROR_INCORRECT_SIZE, 'incorrect size'],
 ]);
