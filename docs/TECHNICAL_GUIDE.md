@@ -2688,7 +2688,7 @@ audio summary after 15005ms: codec=opus config=1 packets=702
 | The browser rejects the packets | Console: the `[AudioPlayer]` decoder-error lines of 4.2 |
 | The device sends only empty packets | Server log: `total` is no more than the config packet's size. Console: one `[AudioPlayer] dropped an empty audio packet` warning |
 | AAC or FLAC without a config packet, so the decoder is never configured | Server log: `config=0`. **No console line.** (Opus does not need the packet, and raw audio has none) |
-| The browser's autoplay rule keeps the `AudioContext` suspended (4.4) | **No line from the app.** Click or press a key in the page |
+| The browser keeps the `AudioContext` suspended: autoplay rule, or paused again later (4.4) | **No line from the app.** Click, tap or press a key in the page |
 | The player could not start (no `AudioDecoder` in this browser, or the worklet did not load) | Console: `[StreamClientScrcpy] Failed to start audio` |
 | The browser is too slow and audio is shed (25.12) | Server log: `the browser is not keeping up` |
 
