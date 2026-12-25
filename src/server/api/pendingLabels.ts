@@ -109,7 +109,9 @@ const filed = new Map<string, number>();
 
 /**
  * File `label` under `key` for good (empty clears it): the user named that
- * device, so nothing still waiting may take the name back.
+ * device, so nothing still waiting may take the name back. A name under an
+ * address is the exception: it holds until a serial that was only late is read
+ * there (`applyPendingLabels`).
  */
 export function fileName(db: Db, userId: number, key: string, label: string, typed: number = nextOrder()): void {
     shown.delete(shownKey(userId, key));
@@ -314,8 +316,9 @@ export function noteAddress(db: Db, userId: number, e: PendingLabel, mac: string
  * device's and replaces one saved before it. The entry is then done with: a device that
  * answers there later does not get it. An expired entry names nobody but the
  * device it advertised. A name already filed under the transport moves to the
- * serial as it is now, and one already shown under the advertised serial stays as
- * it is now, a rename or clear included.
+ * serial as it is now, a rename included; if it was cleared there, nothing moves,
+ * and the serial keeps the name it had. One already shown under the advertised
+ * serial stays as it is now, a rename or clear included.
  */
 export function applyPendingLabels(db: Db, address: string, serial: string, now: number = Date.now()): void {
     const key = transportKey(address);
