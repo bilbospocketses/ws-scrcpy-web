@@ -827,8 +827,8 @@ In production (MSI/AppImage), the Rust launcher (`ws-scrcpy-web-launcher.exe`) s
      until then (the latest wins), because node-pty on Windows would run it inside its own data event, where a throw ends
      the server. Input is held until the device's first text, because adb discards what it finds when it switches its
      terminal to raw mode. `FirstText.ts` finds that text. Blanks, control codes and escape sequences are not text (on
-     Windows the console prints some of its own first), nor are adb's own lines that start with `* daemon`, which it
-     prints when it has to start its server. Output can be cut anywhere, so an unfinished sequence or line is kept for the
+     Windows the console prints some of its own first), nor are adb's own lines that start with `* daemon` or
+     `adb server version (`, which it prints when it has to start its server or replace one of another version. Output can be cut anywhere, so an unfinished sequence or line is kept for the
      next piece; a sequence that has not ended after 4 KiB ends the hold. The hold ends after 5 s or 64 KiB of input at
      the latest. Every one of these ends types what is held; only the end of the shell drops it. The shell window ends a shell by closing its channel; `stop` is still accepted, for a page loaded before that changed.
      The terminal is killed at most once, in any order of `stop`, closed connection and process exit. After

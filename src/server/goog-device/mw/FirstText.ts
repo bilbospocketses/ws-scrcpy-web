@@ -3,8 +3,11 @@ import { StringDecoder } from 'string_decoder';
 /** An escape sequence that has not ended after this much output is not worth waiting for. */
 const MAX_UNFINISHED = 4 * 1024;
 
-/** How adb's own lines about starting its server begin, for example `* daemon started successfully`. */
-const ADB_DAEMON_LINE = '* daemon';
+/**
+ * How adb's own lines about its server begin: `* daemon started successfully`, and `adb server version (41) doesn't
+ * match this client (36); killing...` when another program's adb has the port.
+ */
+const ADB_LINES = ['* daemon', 'adb server version ('];
 
 // A sequence ends with its last character, or where CAN, SUB or the next ESC cuts it off.
 // CSI: colors, cursor. OSC: the window title; also ended by BEL. DCS, SOS, PM, APC: strings. Then the short ones.
@@ -25,8 +28,8 @@ function sequenceToText(sequence: string): string {
 
 /**
  * Finds the first text that a device prints into a terminal. Not text: blanks,
- * control codes, escape sequences, and adb's own lines about starting its
- * server, which come before adb has reached the device. Output may be cut
+ * control codes, escape sequences, and adb's own lines about its server, which
+ * come before adb has reached the device. Output may be cut
  * anywhere, so what is still undecided at its end is kept for the next piece.
  */
 export class FirstText {
@@ -52,8 +55,10 @@ export class FirstText {
         const lines = (this.line + text.slice(0, text.length - this.unfinished.length)).split(/[\r\n]/);
         // biome-ignore lint/suspicious/noControlCharactersInRegex: control codes are not text
         const [last = '', ...ended] = lines.map((line) => line.replace(/[\x00-\x1f\x7f]/g, '').trimStart()).reverse();
-        const mayBeAdb = last.startsWith(ADB_DAEMON_LINE) || ADB_DAEMON_LINE.startsWith(last);
-        this.line = last.slice(0, ADB_DAEMON_LINE.length);
-        return !mayBeAdb || ended.some((line) => line !== '' && !line.startsWith(ADB_DAEMON_LINE));
+        const adbLine = (line: string) => ADB_LINES.find((start) => line.startsWith(start));
+        const mayBeAdb = adbLine(last) !== undefined || ADB_LINES.some((start) => start.startsWith(last));
+        // Of a line that is adb's, its beginning is enough to know it by.
+        this.line = adbLine(last) ?? last;
+        return !mayBeAdb || ended.some((line) => line !== '' && adbLine(line) === undefined);
     }
 }

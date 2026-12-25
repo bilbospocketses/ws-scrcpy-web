@@ -543,6 +543,11 @@ describe.each(PLATFORMS)('RemoteShell holds what is typed before the device answ
         ['a sequence cut off by the next one', '\x1b[3\x1b[m'],
         ['adb starting its server', '* daemon not running; starting now at tcp:5037\n* daemon started successfully\n'],
         [
+            'adb replacing a server of another version',
+            "adb server version (41) doesn't match this client (36); killing...\n* daemon started successfully\n",
+        ],
+        ['the version line alone', "adb server version (41) doesn't match this client (36); killing...\r\n"],
+        [
             'the same drawn by a Windows console',
             '\x1b[?25l* daemon\x1b[1Cnot running; \x1b[mstarting now at tcp:5037\x1b[K\r\n\x1b[?25h\x1b[2;1H* dae\x1b[mmon started successfully',
         ],
@@ -568,6 +573,9 @@ describe.each(PLATFORMS)('RemoteShell holds what is typed before the device answ
         'the daemon is not running\r\n',
         '*daemon\r\n',
         '* dance\r\n',
+        'adb server version 41\r\n',
+        'this adb server version (41) is fine\r\n',
+        'adb: device offline\r\n',
         '* \r\n',
         '* daemon started successfully\r\ngeneric:/ $ ',
         '\u00e9',
