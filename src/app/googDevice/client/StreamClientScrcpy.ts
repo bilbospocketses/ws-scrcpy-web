@@ -386,6 +386,9 @@ export class StreamClientScrcpy
             `Connected: ${meta.deviceName} ${meta.screenWidth}x${meta.screenHeight} video=${meta.videoCodec} audio=${meta.audioCodec}`,
         );
 
+        // Not for one that arrives after a stop.
+        if (this.link !== 'none') this.applyInput('ready');
+
         // Pass metadata dimensions to player as fallback (AV1 config doesn't include dimensions)
         if (this.player && 'setMetadataSize' in this.player) {
             (this.player as any).setMetadataSize(meta.screenWidth, meta.screenHeight);
@@ -435,16 +438,17 @@ export class StreamClientScrcpy
     private isRefreshing = false;
     /** Set once, by a stop, and never cleared: an instance runs one stream. */
     private isStopping = false;
-    /**
-     * The connection has ended and Refresh has not made a new one: the last
-     * picture may still be up, but the page has its keyboard and mouse back.
-     */
+    /** The connection has ended and Refresh has not made a new one: the last picture may still be up. */
     private hasEnded = false;
-    /** What the toolbar's controls ask for, for when a connection takes input again. */
+    /**
+     * How far the connection is, for input: 'open' from its socket on, 'ready'
+     * once its metadata is in and the server passes control messages on.
+     */
+    private link: 'none' | 'open' | 'ready' = 'none';
+    /** What the toolbar's controls ask for, whatever the connection does. See applyInput. */
     public keyboardWanted = true;
+    private uhidWanted = false;
     private dpadMode = true;
-    /** UHID was switched on and not off again, though the end of a connection ends its devices. */
-    private uhidOn = false;
 
     public onDisconnected = (ev?: CloseEvent): void => {
         // Decide failure-vs-normal FIRST, before any callback runs. The
@@ -458,18 +462,13 @@ export class StreamClientScrcpy
         // every remaining use site is optional-chained, and a live reference
         // is what let a user-initiated stop reach AudioPlayer.stop() twice.
         this.audioPlayer = undefined;
-        this.uhidKeyboard?.detach();
-        this.uhidMouse?.detach();
-        this.uhidManager?.stop();
         // Don't destroy touch handler during refresh — refreshStream manages it,
         // and a refresh is not the end of the session, so report nothing.
         if (this.isRefreshing) return;
-        this.touchHandler?.release();
-        this.touchHandler = undefined;
         // Before the callbacks: the page may never call stop(), and an ended stream
         // that kept listening would swallow every key pressed on it.
         this.hasEnded = true;
-        KeyInputHandler.removeEventListener(this);
+        this.applyInput('none');
         // Exactly one of the two. Without an error hook the end still has to be
         // reported, so a failure falls back to the disconnect callback.
         if (failure && this.onErrorReceived) {
@@ -553,24 +552,20 @@ export class StreamClientScrcpy
             this.isStopping = true;
             const parent = deviceView.parentElement;
             if (parent) parent.removeChild(deviceView);
-            this.setHandleKeyboardEvents(false);
+            // Before the socket closes, so that the removal of the virtual
+            // devices still reaches the phone.
+            this.applyInput('none');
             document.removeEventListener('click', resumeAudio);
             document.removeEventListener('keydown', resumeAudio);
             this.demuxer?.close();
             this.audioPlayer?.stop();
             this.audioPlayer = undefined;
             this.clipboardPrompt.dispose();
-            // onDisconnected releases it too, but a stream stopped before its
-            // socket exists gets no close event.
-            this.touchHandler?.release();
-            this.touchHandler = undefined;
             // Last: a player that was never set up may throw here.
             if (this.player) this.player.stop();
         };
 
         this.stopFn = () => stop();
-        // Only now that a stop can take it down again
-        this.setTouchListeners(player);
 
         const googToolBox = GoogToolBox.createToolBox(udid, player, this, deviceKind);
         this.controlButtons = googToolBox.getHolderElement();
@@ -651,8 +646,7 @@ export class StreamClientScrcpy
         this.demuxer.onSessionChange(this.onSessionChange);
         this.demuxer.onDisconnect(this.onDisconnected);
 
-        // Keyboard capture is on unless its box was unticked meanwhile
-        this.setHandleKeyboardEvents(this.keyboardWanted);
+        this.applyInput('open');
 
         console.log(TAG, player.getName(), udid);
     }
@@ -760,6 +754,9 @@ export class StreamClientScrcpy
         if (this.demuxer) {
             this.demuxer.onDisconnect(() => {});
         }
+        // While this socket can still carry the removal of the virtual devices,
+        // and with it the release of any key they hold.
+        this.applyInput('none');
         this.demuxer?.close();
         this.audioPlayer?.stop();
         this.audioPlayer = undefined;
@@ -779,33 +776,51 @@ export class StreamClientScrcpy
         this.demuxer.onMetadata(this.onMetadata);
         this.demuxer.onSessionChange(this.onSessionChange);
         this.demuxer.onDisconnect(this.onDisconnected);
-        if (this.hasEnded) this.resumeInput();
+        this.hasEnded = false;
+        this.applyInput('open');
     }
 
     public getDeviceName(): string {
         return this.deviceName;
     }
 
-    /** Whether input can reach the device, so that taking it from the page makes sense. */
-    private takesInput(): boolean {
-        return !!this.demuxer && !this.hasEnded && !this.isStopping;
-    }
-
     /**
-     * Refresh connected an ended stream again: take back the keyboard, if its
-     * box is ticked, and touch, which the end released and nothing else sets up
-     * again. Not where UHID had taken their place: its devices ended with the
-     * connection, and it is back once its box is unticked and ticked.
+     * Attach the input the toolbar's boxes ask for to what the connection can
+     * take. The one place that does: called for every step of a connection
+     * (with its new state) and every change of a box.
+     *
+     * - From the socket on, UHID if its box is ticked, else touch and, if its
+     *   box is ticked, the keyboard. Not only from the metadata on: F5 pressed
+     *   while Refresh connects would reload the page.
+     * - Without one, nothing: the page keeps every key, and the boxes stay as
+     *   they are for the next connection.
+     *
+     * The virtual devices belong to the scrcpy-server of one connection, which
+     * takes no message before its metadata. So they are created on each one.
      */
-    private resumeInput(): void {
-        this.hasEnded = false;
-        // Detached by the end already; what is left would only look switched on.
-        this.uhidKeyboard = undefined;
-        this.uhidMouse = undefined;
-        this.uhidManager = undefined;
-        if (this.uhidOn) return;
-        if (this.player) this.setTouchListeners(this.player);
-        this.setHandleKeyboardEvents(this.keyboardWanted);
+    private applyInput(link?: 'none' | 'open' | 'ready'): void {
+        if (link) this.link = link;
+        const uhid = this.link !== 'none' && this.uhidWanted;
+        const injected = this.link !== 'none' && !this.uhidWanted;
+
+        // Let go first, with whatever release that sends, and only then take over.
+        if (!uhid) this.detachUhid();
+        if (!injected) {
+            this.touchHandler?.release();
+            this.touchHandler = undefined;
+        }
+        if (injected && this.keyboardWanted) {
+            KeyInputHandler.addEventListener(this);
+        } else {
+            KeyInputHandler.removeEventListener(this);
+        }
+
+        if (injected && this.player) this.setTouchListeners(this.player);
+        if (uhid) {
+            const isNew = !this.uhidManager;
+            if (isNew) this.attachUhid();
+            if (this.link === 'ready' && (isNew || link === 'ready')) this.uhidManager?.start();
+        }
     }
 
     public setDpadMode(enabled: boolean): void {
@@ -815,51 +830,35 @@ export class StreamClientScrcpy
 
     public setHandleKeyboardEvents(enabled: boolean): void {
         this.keyboardWanted = enabled;
-        // While UHID has the keyboard, a key sent here too would arrive twice.
-        if (enabled && this.takesInput() && !this.uhidManager) {
-            KeyInputHandler.addEventListener(this);
-        } else {
-            KeyInputHandler.removeEventListener(this);
-        }
+        this.applyInput();
     }
 
     public toggleUhid(enabled: boolean): void {
-        // An ended stream has no use for the keyboard, and the page has.
-        this.uhidOn = enabled && !this.hasEnded;
-        if (enabled) {
-            if (this.uhidManager || this.hasEnded) return;
-            this.uhidManager = new UhidManager((msg) => this.sendMessage(msg));
-            this.uhidManager.start();
+        this.uhidWanted = enabled;
+        this.applyInput();
+    }
 
-            this.uhidKeyboard = new UhidKeyboardHandler(this.uhidManager);
-            this.uhidKeyboard.attach();
-
-            if (this.player) {
-                this.uhidMouse = new UhidMouseHandler(this.uhidManager, this.player.getTouchableElement());
-                this.uhidMouse.attach();
-            }
-
-            // Disable existing touch handler
-            this.touchHandler?.release();
-            this.touchHandler = undefined;
-
-            // Disable existing keyboard handler
-            KeyInputHandler.removeEventListener(this);
-        } else {
-            this.uhidKeyboard?.detach();
-            this.uhidMouse?.detach();
-            this.uhidManager?.stop();
-            this.uhidKeyboard = undefined;
-            this.uhidMouse = undefined;
-            this.uhidManager = undefined;
-
-            // Re-enable touch handler
-            if (this.player && !this.hasEnded) {
-                this.setTouchListeners(this.player);
-            }
-            // ...and the keyboard, if its box is ticked
-            this.setHandleKeyboardEvents(this.keyboardWanted);
+    private attachUhid(): void {
+        this.uhidManager = new UhidManager((msg) => this.sendMessage(msg));
+        this.uhidKeyboard = new UhidKeyboardHandler(this.uhidManager);
+        this.uhidKeyboard.attach();
+        if (this.player) {
+            this.uhidMouse = new UhidMouseHandler(this.uhidManager, this.player.getTouchableElement());
+            this.uhidMouse.attach();
         }
+    }
+
+    /**
+     * Give the keyboard and mouse back to the page and remove the virtual
+     * devices from the phone. Does nothing when UHID input is off.
+     */
+    private detachUhid(): void {
+        this.uhidKeyboard?.detach();
+        this.uhidMouse?.detach();
+        this.uhidManager?.stop();
+        this.uhidKeyboard = undefined;
+        this.uhidMouse = undefined;
+        this.uhidManager = undefined;
     }
 
     public onKeyEvent(event: KeyCodeControlMessage): void {

@@ -991,8 +991,8 @@ describe('the card connect button (DeviceTracker.openConnectModal)', () => {
         // Everything startStream was going to do after the probe has now run.
         await started.mock.results[0]!.value;
         expect(sockets).toHaveLength(0);
-        // No close event is coming, so the touch handler has to go with the window.
-        expect(touchRelease).toHaveBeenCalledOnce();
+        // No close event is coming that could release a touch handler: there must be none.
+        expect(touchCreate).not.toHaveBeenCalled();
     });
 
     it('opens one stream, with the saved codec, when refresh is pressed while the probe is out', async () => {
@@ -1371,9 +1371,9 @@ describe('stopping a stream before it has connected', () => {
         await expect(done()).rejects.toThrow('decoder gone');
         await waitFor(() => expect(onError).toHaveBeenCalled());
         expect(onError).toHaveBeenCalledExactlyOnceWith(stream.decodeError);
-        // The view was up by then: it goes, with its listeners.
+        // The view was up by then: it goes. Touch waits for the socket.
         expect(container.querySelector('.device-view')).toBeNull();
-        expect(touchRelease).toHaveBeenCalledOnce();
+        expect(touchCreate).not.toHaveBeenCalled();
     });
 });
 

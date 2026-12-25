@@ -35,6 +35,14 @@ describe('parseEmbedParams', () => {
         expect(options.keyboard).toBe(true);
     });
 
+    it.each([
+        ['keyboard=false', false],
+        ['keyboard=0', undefined],
+        ['keyboard=', undefined],
+    ])('reads %s as %s: only "true" and "false" count', (query, expected) => {
+        expect(parse(`device=x&${query}`).options.keyboard).toBe(expected);
+    });
+
     it('accepts every codec the public API offers; ignores others', () => {
         // Guards the narrowing direction: embed-entry's CODECS set drifted behind
         // StartStreamOptions['codec'] when VP8/VP9 shipped, so an embedder could not
