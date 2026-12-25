@@ -1083,6 +1083,8 @@ Two separate webpack configs:
 
 The build produces a server bundle (`dist/index.js`) and a browser bundle (served as static files). Node.js built-ins (`net`, `crypto`, `path`, etc.) are externalized from the server bundle. The browser bundle avoids any Node.js polyfills.
 
+**The minifier is named: terser** (`webpack/minifier.ts`, for all five configurations through `withCommon()` in `webpack/ws-scrcpy-web.common.ts`). From 5.114 on webpack uses one of its own unless another is named, and that one gave two variables the same short name: `() => ctx.reload()` became a call on another object, while the source and its unit tests were right. `BuiltByTerserPlugin` checks each production build: it shrinks every JavaScript file, as webpack first hands it over, with terser once more and compares the result with the finished file, byte for byte. A difference fails `npm run build`, so in CI and in the image build too. It does not notice a fault of terser itself, or what is done to the code before webpack puts the files together; for those, `webpack/__tests__/minifier.test.ts` builds a small source with each real configuration and runs the result. The development build is not shrunk and not checked.
+
 ---
 
 ## 11. Known Issues and Fixes
@@ -1212,6 +1214,8 @@ Run `npm outdated` to check all at once. Update one at a time, build + test afte
 | 12 | `@xterm/xterm` | Terminal emulator rendered in the browser (Microsoft) | Major versions may have API changes affecting `ShellModal.ts` |
 | 13 | `@xterm/addon-attach` | Connects xterm to a WebSocket for remote shell | Must match `@xterm/xterm` major version |
 | 14 | `@xterm/addon-fit` | Auto-resizes terminal to fit its container | Must match `@xterm/xterm` major version |
+| 15 | `terser` | Shrinks the JavaScript of the production build (§10.3) | `minimizer-webpack-plugin` has to use this same copy: if npm installs a second one of another version, the build's check fails |
+| 16 | `minimizer-webpack-plugin` | Runs terser for webpack | Tied to webpack version; keep in step with the one webpack asks for |
 
 ### Runtime npm dependencies
 

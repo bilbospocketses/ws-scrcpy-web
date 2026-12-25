@@ -2,6 +2,7 @@ import { readFileSync } from 'fs';
 import MiniCssExtractPlugin from 'mini-css-extract-plugin';
 import path from 'path';
 import webpack from 'webpack';
+import { BuiltByTerserPlugin, terserMinimizer } from './minifier';
 
 export const PROJECT_ROOT = path.resolve(__dirname, '..');
 export const SERVER_DIST_PATH = path.join(PROJECT_ROOT, 'dist');
@@ -106,8 +107,17 @@ export const common = () => {
         resolve: {
             extensions: ['.tsx', '.ts', '.js'],
         },
+        optimization: { minimizer: [terserMinimizer()] },
     };
 };
+
+// A configuration over common(). Its own `plugins` take the place of any that
+// common() had, so the check that every build needs is added here, last.
+const withCommon = (config: webpack.Configuration): webpack.Configuration => ({
+    ...common(),
+    ...config,
+    plugins: [...(config.plugins ?? []), new BuiltByTerserPlugin()],
+});
 
 // Copies public/help/ directory into dist/public/help/
 class CopyHelpDirPlugin {
@@ -159,9 +169,7 @@ const front: webpack.Configuration = {
     },
 };
 
-export const frontend = () => {
-    return Object.assign({}, common(), front);
-};
+export const frontend = () => withCommon(front);
 
 const back: webpack.Configuration = {
     entry: path.join(PROJECT_ROOT, './src/server/index.ts'),
@@ -180,9 +188,7 @@ const back: webpack.Configuration = {
     target: 'node',
 };
 
-export const backend = () => {
-    return Object.assign({}, common(), back);
-};
+export const backend = () => withCommon(back);
 
 export { versionDefinePlugin };
 
@@ -242,8 +248,8 @@ const libraryEsm: webpack.Configuration = {
     performance: libraryPerformance,
 };
 
-export const libraryUmdConfig = () => Object.assign({}, common(), libraryUmd);
-export const libraryEsmConfig = () => Object.assign({}, common(), libraryEsm);
+export const libraryUmdConfig = () => withCommon(libraryUmd);
+export const libraryEsmConfig = () => withCommon(libraryEsm);
 
 // Copies public/embed.html alongside embed.js
 class CopyEmbedHtmlPlugin {
@@ -272,4 +278,4 @@ const embedConfig: webpack.Configuration = {
     },
 };
 
-export const embedEntryConfig = () => Object.assign({}, common(), embedConfig);
+export const embedEntryConfig = () => withCommon(embedConfig);
