@@ -245,6 +245,8 @@ describe('tls13OnlyOptions', () => {
     it.each<[unknown, number | undefined]>([
         [16384, 16384],
         ['16384', 16384],
+        // Has bit 31 set: a 32-bit `&` would turn it negative.
+        [constants.SSL_OP_ALL, constants.SSL_OP_ALL],
         [0, undefined],
         [null, undefined],
     ])('secureOptions %j is used as it is, with nothing to report', async (value, used) => {
