@@ -232,9 +232,11 @@ export function holdName(
 ): PendingLabel {
     for (const [key, byUser] of [...pending]) {
         for (const [user, e] of [...byUser]) {
-            // The user connects the device again whose connect failed: the scan
-            // offered them that name, and the device may be about to confirm it.
-            const again = user === userId && e.failed && e.advertised && e.advertised === typed.advertised;
+            // The user connects the device again whose connect failed, with no
+            // new name: the scan offered them that one, and the device may be
+            // about to confirm it. A new name takes its place instead.
+            const again =
+                !typed.label && user === userId && e.failed && e.advertised && e.advertised === typed.advertised;
             if (e.expiresAt <= now && !again) leave(db, key, user, e, 'dropped');
         }
     }

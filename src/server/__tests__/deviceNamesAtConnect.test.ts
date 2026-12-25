@@ -311,6 +311,31 @@ describe('a failed connect from a hit, connected again from it eleven minutes la
         expect([nameOf(OTHER), nameOf(SERIAL)]).toEqual(['old', undefined]);
     });
 
+    describe('a second name was typed on its hit at a new port, and that connect failed too', () => {
+        async function secondFailed(advertised: string): Promise<void> {
+            await failedLongAgo(advertised, 'old');
+            await connectFails({ address: NEW_PORT, serial: advertised, label: 'second' });
+            expect(nameOf(advertised)).toBe('second');
+        }
+
+        it('the box is cleared and the connect works: the old name is back, not the first typed one', async () => {
+            await secondFailed(SERIAL);
+            plug(NEW_PORT, SERIAL);
+            expect(await connect({ address: NEW_PORT, serial: SERIAL, label: '' })).toBe(200);
+            await poll();
+            await waitFor(() => expect(serialReadOn(NEW_PORT)).toBe(SERIAL));
+            expect(nameOf(SERIAL)).toBe('old');
+        });
+
+        it('another device answers there: it gets no name, and the old one is back', async () => {
+            await secondFailed(OTHER);
+            plug(NEW_PORT, SERIAL);
+            await poll();
+            await waitFor(() => expect(serialReadOn(NEW_PORT)).toBe(SERIAL));
+            expect([nameOf(OTHER), nameOf(SERIAL)]).toEqual(['old', undefined]);
+        });
+    });
+
     it('a hit of another device ends the wait', async () => {
         await failedLongAgo(OTHER, 'old');
         await connectUntouched(B, SERIAL, SERIAL);
