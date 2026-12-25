@@ -8,6 +8,7 @@ import {
     copyFileAtomic,
     copyFileAtomicSync,
     RM_TREE_BACKOFF_MS,
+    renameSyncWithRetry,
     rmTreeSyncWithRetry,
     writeFileAtomicSync,
 } from '../atomicFile';
@@ -394,6 +395,134 @@ describe('rename retry on a transient sharing violation (item 140)', () => {
         expect(calls).toBe(2);
         expect(fs.readFileSync(dest, 'utf8')).toBe('new');
         expect(fs.readdirSync(dir).sort()).toEqual(['dest.bin', 'src.bin']);
+    });
+});
+
+/**
+ * The third cause of the same `EPERM`, measured on Windows 11: a rename is
+ * refused when the file it would replace has the read-only flag. Linux replaces
+ * such a file. The stand-in refuses as Windows does, whatever system the rows
+ * run on, and otherwise renames for real; the files and their modes are real.
+ */
+describe('a read-only destination', () => {
+    const modeOf = (file: string): number => fs.statSync(file).mode & 0o777;
+    const isReadOnly = (file: string): boolean => (modeOf(file) & 0o200) === 0;
+
+    /** Refuses with `code` while the destination is read-only, and then `held` more times, as a scanner's hold does. */
+    function windowsRename({ held = 0, code = 'EPERM' } = {}) {
+        let left = held;
+        const seen: boolean[] = [];
+        return {
+            /** Per attempt: whether the destination was read-only. */
+            seen,
+            rename: (from: string, to: string): void => {
+                seen.push(isReadOnly(to));
+                if (isReadOnly(to) || left-- > 0) {
+                    throw Object.assign(new Error(`${code}: attempt ${seen.length}, rename`), { code });
+                }
+                fs.renameSync(from, to);
+            },
+        };
+    }
+
+    type Rename = (from: string, to: string) => void;
+    const WAYS: { way: string; keepsFlag: boolean; replace: (dest: string, rename: Rename) => void | Promise<void> }[] =
+        [
+            {
+                way: 'writeFileAtomicSync',
+                // It keeps the mode of what it replaces; a copy has the source's.
+                keepsFlag: true,
+                replace: (dest, rename) => writeFileAtomicSync(dest, 'new', undefined, rename),
+            },
+            {
+                way: 'copyFileAtomicSync',
+                keepsFlag: false,
+                replace: (dest, rename) => copyFileAtomicSync(path.join(dir, 'src.bin'), dest, rename),
+            },
+            {
+                way: 'copyFileAtomic',
+                keepsFlag: false,
+                replace: (dest, rename) =>
+                    copyFileAtomic(path.join(dir, 'src.bin'), dest, async (from, to) => rename(from, to)),
+            },
+        ];
+
+    describe.each(WAYS)('$way', ({ keepsFlag, replace }) => {
+        let dest: string;
+        const nothingElse = () => expect(fs.readdirSync(dir).sort()).toEqual(['dest.bin', 'src.bin']);
+
+        beforeEach(() => {
+            dest = path.join(dir, 'dest.bin');
+            fs.writeFileSync(path.join(dir, 'src.bin'), 'new');
+            fs.writeFileSync(dest, 'old');
+            fs.chmodSync(dest, 0o444);
+        });
+
+        it('replaces it at the second attempt', async () => {
+            const { rename, seen } = windowsRename();
+            await replace(dest, rename);
+            expect(seen).toEqual([true, false]);
+            expect(fs.readFileSync(dest, 'utf8')).toBe('new');
+            expect(isReadOnly(dest)).toBe(keepsFlag);
+            nothingElse();
+        });
+
+        it.each([2, 6])('still has every retry when a scanner holds it %i times as well', async (held) => {
+            const { rename, seen } = windowsRename({ held });
+            await replace(dest, rename);
+            expect(seen).toEqual([true, ...Array(held + 1).fill(false)]);
+            expect(fs.readFileSync(dest, 'utf8')).toBe('new');
+            expect(isReadOnly(dest)).toBe(keepsFlag);
+            nothingElse();
+        });
+
+        it('is whole and read-only again when it cannot be replaced after all', async () => {
+            const before = modeOf(dest);
+            const { rename, seen } = windowsRename({ held: Number.POSITIVE_INFINITY });
+            await expect((async () => replace(dest, rename))()).rejects.toThrow('EPERM: attempt 8, rename');
+            expect(seen).toEqual([true, ...Array(7).fill(false)]);
+            expect(fs.readFileSync(dest, 'utf8')).toBe('old');
+            expect(modeOf(dest)).toBe(before);
+            nothingElse();
+        });
+
+        it('stays read-only all along when something else is wrong', async () => {
+            const { rename, seen } = windowsRename({ code: 'EBUSY' });
+            await expect((async () => replace(dest, rename))()).rejects.toThrow('EBUSY: attempt 7, rename');
+            expect(seen).toEqual(Array(7).fill(true));
+            expect(fs.readFileSync(dest, 'utf8')).toBe('old');
+            nothingElse();
+        });
+
+        it('a writable one that is held keeps its mode through every attempt', async () => {
+            fs.chmodSync(dest, 0o644);
+            const before = modeOf(dest);
+            const modes: number[] = [];
+            const refuse = (_from: string, to: string): void => {
+                modes.push(modeOf(to));
+                throw Object.assign(new Error('EPERM: held, rename'), { code: 'EPERM' });
+            };
+            await expect((async () => replace(dest, refuse))()).rejects.toThrow('EPERM: held');
+            expect(modes).toEqual(Array(7).fill(before));
+            expect(modeOf(dest)).toBe(before);
+        });
+    });
+
+    it('a directory is left as it is (renameSyncWithRetry, which moves the TLS home)', () => {
+        const from = path.join(dir, 'from');
+        const to = path.join(dir, 'to');
+        fs.mkdirSync(from);
+        fs.mkdirSync(to);
+        fs.chmodSync(to, 0o555);
+        const before = modeOf(to);
+        const modes: number[] = [];
+        const refuse = (): void => {
+            modes.push(modeOf(to));
+            throw Object.assign(new Error('EPERM: held, rename'), { code: 'EPERM' });
+        };
+        expect(() => renameSyncWithRetry(from, to, refuse)).toThrow('EPERM: held');
+        expect(modes).toEqual(Array(7).fill(before));
+        expect(modeOf(to)).toBe(before);
     });
 });
 

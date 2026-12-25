@@ -17,8 +17,11 @@ import * as path from 'node:path';
  * marked.
  *
  * **How it works.** Write to a sibling temp file in the same directory, then
- * `rename` it over the destination. `MoveFileEx` carries no such restriction,
- * so the write lands. Three properties fall out of that, all of them wanted:
+ * `rename` it over the destination. `MoveFileEx` does not mind a hidden
+ * destination, so the write lands. A read-only one it does refuse, with the
+ * same `EPERM` (measured on Windows 11, 2026-12-25), so there the flag is taken
+ * off first: see {@link readOnlyFlag}. Three properties fall out of that, all
+ * of them wanted:
  *
  *  1. It succeeds against a hidden or read-only destination.
  *  2. It is atomic — a reader sees either the whole old file or the whole new
@@ -41,8 +44,9 @@ import * as path from 'node:path';
  *
  * Both behaviours were measured on Linux, not assumed. Note also that `rename`
  * needs write permission on the directory rather than on the file, so on POSIX
- * these can replace a read-only destination where `fs.writeFileSync` raises
- * EACCES.
+ * these replace a read-only destination where `fs.writeFileSync` raises EACCES,
+ * and on Windows they do the same. The replacement is read-only again when the
+ * rules above give it that mode.
  *
  * **A SECOND EPERM cause, which temp-then-rename does NOT fix (item 140).**
  * Everything above is about a destination whose ATTRIBUTES refuse the write.
@@ -127,20 +131,66 @@ export type RenameSyncImpl = (from: string, to: string) => void;
 export type RenameImpl = (from: string, to: string) => Promise<void>;
 
 /**
- * `fs.renameSync` with a bounded retry on a transient sharing violation.
+ * The read-only flag of `dest`, for the rename that is to replace it.
+ *
+ * Windows refuses to replace a file that has the flag, with the `EPERM` that a
+ * scanner's hold gives too; Linux does not look at it. `lift(err)` tells the two
+ * apart: when `err` is an `EPERM` and `dest` is a file without its write bit, it
+ * gives the file the write bit and answers true, and the rename is due again at
+ * once, at no cost to the retry budget. Everything else is left alone, a
+ * directory and a symbolic link included. `putBack()` is for a rename that
+ * fails in the end: the old file is still there, whole, and gets its mode back.
+ * After a rename that worked there is nothing to do, since the temp file
+ * brought its own mode along.
+ */
+function readOnlyFlag(dest: string): { lift(err: unknown): boolean; putBack(): void } {
+    let lifted: number | undefined;
+    return {
+        lift(err) {
+            if (lifted !== undefined || (err as NodeJS.ErrnoException | null)?.code !== 'EPERM') return false;
+            try {
+                const stat = fs.lstatSync(dest);
+                const mode = stat.mode & 0o7777;
+                if (!stat.isFile() || (mode & 0o200) !== 0) return false;
+                fs.chmodSync(dest, mode | 0o200);
+                lifted = mode;
+                return true;
+            } catch {
+                // Gone, or not ours to change: the rename's own error says more.
+                return false;
+            }
+        },
+        putBack() {
+            if (lifted === undefined) return;
+            try {
+                fs.chmodSync(dest, lifted);
+            } catch {
+                // Best-effort: the original failure is what the caller needs to see.
+            }
+        },
+    };
+}
+
+/**
+ * `fs.renameSync` with a bounded retry on a transient sharing violation, over a
+ * read-only file too ({@link readOnlyFlag}).
  * Exported for the one-off TLS-home move (tls/certPaths.ts), which is a
  * directory rename exposed to the same scanner race.
  */
 export function renameSyncWithRetry(tmp: string, dest: string, rename: RenameSyncImpl): void {
-    for (let attempt = 0; ; attempt += 1) {
+    const flag = readOnlyFlag(dest);
+    for (let attempt = 0; ; ) {
         try {
             rename(tmp, dest);
             return;
         } catch (err) {
+            if (flag.lift(err)) continue;
             if (attempt >= RENAME_BACKOFF_MS.length || !isTransient(err)) {
+                flag.putBack();
                 throw err;
             }
             sleepSync(RENAME_BACKOFF_MS[attempt] as number);
+            attempt += 1;
         }
     }
 }
@@ -178,16 +228,20 @@ export function rmTreeSyncWithRetry(
 
 /** The `fs.promises.rename` twin, same budget, without blocking the loop. */
 async function renameWithRetry(tmp: string, dest: string, rename: RenameImpl): Promise<void> {
-    for (let attempt = 0; ; attempt += 1) {
+    const flag = readOnlyFlag(dest);
+    for (let attempt = 0; ; ) {
         try {
             await rename(tmp, dest);
             return;
         } catch (err) {
+            if (flag.lift(err)) continue;
             if (attempt >= RENAME_BACKOFF_MS.length || !isTransient(err)) {
+                flag.putBack();
                 throw err;
             }
             const delay = RENAME_BACKOFF_MS[attempt] as number;
             await new Promise((resolve) => setTimeout(resolve, delay));
+            attempt += 1;
         }
     }
 }
