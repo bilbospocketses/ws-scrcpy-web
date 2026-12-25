@@ -2,7 +2,7 @@ import { constants } from 'crypto';
 import * as https from 'https';
 import type { AddressInfo } from 'net';
 import * as path from 'path';
-import * as tls from 'tls';
+import type * as tls from 'tls';
 import { pathToFileURL } from 'url';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { ServerItem } from '../../types/Configuration';
@@ -151,6 +151,12 @@ describe('HTTPS listeners accept TLS 1.3 only', () => {
             { secureOptions: String(NO_TLS13) },
             [`secureOptions "${NO_TLS13}"`],
         ],
+        [
+            'secureOptions turning TLS 1.3 off beside another option',
+            { secureOptions: NO_TLS13 | constants.SSL_OP_CIPHER_SERVER_PREFERENCE },
+            [`secureOptions ${NO_TLS13 | constants.SSL_OP_CIPHER_SERVER_PREFERENCE}`],
+        ],
+        ['secureOptions that is not a number', { secureOptions: true }, ['secureOptions true']],
         ['a minVersion Node does not know', { minVersion: 'nonsense' }, ['minVersion "nonsense"']],
         [
             'all four at once',
@@ -211,7 +217,8 @@ describe('tls13OnlyOptions', () => {
             secureOptions: constants.SSL_OP_NO_TLSv1_3 | constants.SSL_OP_CIPHER_SERVER_PREFERENCE,
         };
         const copy = { ...entry };
-        const { options } = tls13OnlyOptions(entry);
+        const { options, ignored } = tls13OnlyOptions(entry);
+        expect(ignored).toEqual([`secureOptions ${copy.secureOptions}`]);
         expect(options).toEqual({
             cert: 'C',
             key: 'K',
@@ -221,5 +228,29 @@ describe('tls13OnlyOptions', () => {
             maxVersion: 'TLSv1.3',
         });
         expect(entry).toEqual(copy);
+    });
+
+    // config.json is hand-written: a value that is no number is reported, never
+    // turned into one (Number(true) is 1, Number([16384]) is 16384, Number('  ') is 0).
+    it.each<[unknown]>([[true], [false], [[16384]], [{}], [''], ['   '], ['not-a-number'], [-1], [1.5]])(
+        'secureOptions %j is ignored and named, not turned into a number',
+        async (value) => {
+            const { tls13OnlyOptions } = await import('../tls/tls13Only');
+            const { options, ignored } = tls13OnlyOptions({ secureOptions: value } as never);
+            expect(options).toEqual({ minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3' });
+            expect(ignored).toEqual([`secureOptions ${JSON.stringify(value)}`]);
+        },
+    );
+
+    it.each<[unknown, number | undefined]>([
+        [16384, 16384],
+        ['16384', 16384],
+        [0, undefined],
+        [null, undefined],
+    ])('secureOptions %j is used as it is, with nothing to report', async (value, used) => {
+        const { tls13OnlyOptions } = await import('../tls/tls13Only');
+        const { options, ignored } = tls13OnlyOptions({ secureOptions: value } as never);
+        expect(options.secureOptions).toBe(used);
+        expect(ignored).toEqual([]);
     });
 });

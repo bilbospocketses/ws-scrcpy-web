@@ -4075,8 +4075,9 @@ boot:
 | `secureOptions` with `SSL_OP_NO_TLSv1_3` | leave a listener that refuses every client | that bit is cleared, the others are kept |
 
 The log then has one WARN for the entry: `HTTPS listener on port 443 accepts TLS 1.3 only. Ignored from
-its config.json entry: minVersion "TLSv1.2".` An entry that already says `TLSv1.3` logs nothing. The
-entry's other options are passed on as they are. TLS 1.2 suite names in `ciphers` have no effect on a
+its config.json entry: minVersion "TLSv1.2".` An entry that already says `TLSv1.3` logs nothing. A
+`secureOptions` that is not a whole number of 0 or more, or a string holding one, is ignored and named in
+the same WARN. The entry's other options are passed on as they are. TLS 1.2 suite names in `ciphers` have no effect on a
 TLS 1.3 connection, which keeps its default suites; a `sigalgs` or `ecdhCurve` that names nothing TLS 1.3
 can use still leaves a listener that refuses every client.
 

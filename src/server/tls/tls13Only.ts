@@ -33,15 +33,19 @@ export function tls13OnlyOptions(entry: ExtendedServerOption): { options: Extend
     if (minVersion && minVersion !== 'TLSv1.3') ignore('minVersion', minVersion);
     if (maxVersion && maxVersion !== 'TLSv1.3') ignore('maxVersion', maxVersion);
     if (secureProtocol) ignore('secureProtocol', secureProtocol);
-    if (secureOptions) {
+    const written: unknown = secureOptions;
+    if (written !== undefined && written !== null) {
         // Only the bit that turns TLS 1.3 off is dropped: the others are not
         // about the version. BigInt, because `&` on numbers keeps 32 bits and
         // OpenSSL's options go past that. Node takes a number in a string too.
-        const bits = Number(secureOptions);
+        // Anything else is reported, not converted: Number() makes 1 of `true`,
+        // 16384 of `[16384]` and 0 of a blank string.
+        const numeric = typeof written === 'number' || (typeof written === 'string' && written.trim() !== '');
+        const bits = numeric ? Number(written) : Number.NaN;
         const usable = Number.isSafeInteger(bits) && bits >= 0;
         const kept = usable ? Number(BigInt(bits) & ~BigInt(constants.SSL_OP_NO_TLSv1_3)) : 0;
         if (kept !== 0) options.secureOptions = kept;
-        if (!usable || kept !== bits) ignore('secureOptions', secureOptions);
+        if (!usable || kept !== bits) ignore('secureOptions', written);
     }
     return { options, ignored };
 }
