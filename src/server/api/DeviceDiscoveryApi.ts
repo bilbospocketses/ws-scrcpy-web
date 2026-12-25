@@ -23,6 +23,7 @@ import { deviceKeyFor, SERIAL_RETRY_AFTER_S, SERIAL_WAIT_MS } from './deviceKeyF
 import { upsertObservedDevices } from './deviceObserved';
 import {
     applyPendingLabels,
+    confirmFailed,
     confirmName,
     fileName,
     forgetPendingLabels,
@@ -32,6 +33,8 @@ import {
     recordMacOf,
     serialReadOn,
     transportKey,
+    tryName,
+    withdrawName,
 } from './pendingLabels';
 import { BodyTooLargeError, InvalidJsonError, readJsonBodyStrict, sendInternalError } from './utils';
 
@@ -190,14 +193,33 @@ export class DeviceDiscoveryApi {
                 // device confirms the serial. `pendingLabels` takes it back if
                 // it does not.
                 const typed = nextOrder();
+                // A name the store refuses does not stop the connect: it is
+                // logged, and the answer says so (`nameSaved`).
+                let nameRefused = false;
+                const saving = <T>(save: () => T): T | undefined => {
+                    try {
+                        return save();
+                    } catch (err) {
+                        if (label && !nameRefused) {
+                            nameRefused = true;
+                            log.error(`connect ${address}: the name was not saved: ${(err as Error)?.message ?? err}`);
+                        }
+                        return undefined;
+                    }
+                };
                 const hold = () =>
-                    holdName(db, address, userId, {
-                        label: label ?? '',
-                        typed,
-                        mac: null,
-                        scanAddress: transportKey(address),
-                        advertised,
-                    });
+                    saving(() =>
+                        holdName(db, address, userId, {
+                            label: nameRefused ? '' : (label ?? ''),
+                            typed,
+                            mac: null,
+                            scanAddress: transportKey(address),
+                            advertised,
+                        }),
+                    );
+                // Sent empty, not left out: the user withdrew the name an
+                // earlier try for this address sent.
+                if (label === '') saving(() => withdrawName(db, address, userId));
                 let held = advertised && label ? hold() : undefined;
                 let result = '';
                 let success = false;
@@ -211,7 +233,10 @@ export class DeviceDiscoveryApi {
                     if (success && (label || advertised)) held ??= hold();
                     if (held) {
                         held.returned = nextOrder();
-                        if (!success) held.failed = true;
+                        if (!success) {
+                            held.failed = true;
+                            if (advertised) saving(() => confirmFailed(db, advertised));
+                        }
                     }
                 }
                 log.info(`connect ${address} → ${success ? 'OK' : 'FAIL'}: ${result.trim().replace(/\s+/g, ' ')}`);
@@ -260,28 +285,49 @@ export class DeviceDiscoveryApi {
                         // The device tracker may have read the serial while the
                         // lookups above were awaited.
                         realSerial ??= serialReadOn(address);
+                        // A disconnect drops that note, and a tracker that did
+                        // not poll before this connect sees no change and does
+                        // not read the device again. Its last read still holds
+                        // when the hit advertises the same serial.
+                        const read = trackedDevice(transportKey(address))?.descriptor;
+                        if (advertised && read?.['properties.read'] && read['ro.serialno'] === advertised) {
+                            realSerial ??= advertised;
+                        }
                         // An entry that ended during the lookups does not come
                         // back: its name was filed, a newer connect has its own,
                         // or the connection is gone again.
-                        if (held && !held.left) noteAddress(db, userId, held, mac, scanAddress);
-                        if (realSerial) {
-                            applyPendingLabels(db, address, realSerial);
-                            // This device gave its serial to this connect, so the
-                            // name is its own even if the connection is gone again.
-                            if (label && own) confirmName(db, userId, realSerial, label, typed);
-                            db.devices.claimAddress(realSerial, scanAddress, Date.now());
-                            if (mac) recordMacOf(db, userId, realSerial, mac, label ? typed : undefined);
+                        const serialRead = realSerial;
+                        saving(() => {
+                            if (held && !held.left) noteAddress(db, userId, held, mac, scanAddress);
+                            if (serialRead) {
+                                applyPendingLabels(db, address, serialRead);
+                                // This device gave its serial to this connect, so the
+                                // name is its own even if the connection is gone again.
+                                if (label && own) confirmName(db, userId, serialRead, label, typed);
+                            }
+                            // The tracker may have read it before the name was held.
+                            const tracked = serialRead ? undefined : trackedDevice(transportKey(address));
+                            if (tracked?.isKeyedByTransport()) tracked.keyByTransport();
+                            if (label && held && !held.left) tryName(db, userId, label);
+                        });
+                        if (serialRead) {
+                            db.devices.claimAddress(serialRead, scanAddress, Date.now());
+                            if (mac) recordMacOf(db, userId, serialRead, mac, label ? typed : undefined);
                         }
-                        // The tracker may have read it before the name was held.
-                        const tracked = realSerial ? undefined : trackedDevice(transportKey(address));
-                        if (tracked?.isKeyedByTransport()) tracked.keyByTransport();
-                    } catch {
-                        // Serial or MAC lookup failed — partial persist is OK;
-                        // user can edit label later from the card.
+                    } catch (err) {
+                        // Partial persist is OK: the address and MAC are found
+                        // again on a later connect.
+                        log.warn(`connect ${address}: address or MAC not recorded: ${(err as Error)?.message ?? err}`);
                     }
                 }
                 res.writeHead(success ? 200 : 500);
-                res.end(JSON.stringify({ success, message: result.trim() }));
+                res.end(
+                    JSON.stringify({
+                        success,
+                        message: result.trim(),
+                        ...(success && nameRefused ? { nameSaved: false } : {}),
+                    }),
+                );
                 return true;
             }
 

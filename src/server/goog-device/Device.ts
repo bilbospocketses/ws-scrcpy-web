@@ -418,8 +418,8 @@ export class Device extends TypedEmitter<DeviceEvents> {
                     if (!this.descriptor['properties.read']) changed = true;
                     this.descriptor['properties.read'] = true;
                     this.settleSightingWaiters(true);
-                } catch {
-                    /* best-effort */
+                } catch (err) {
+                    Logger.for(this.TAG).warn(`what was read was not recorded: ${(err as Error)?.message ?? err}`);
                 }
                 if (changed) this.emitUpdate();
                 return true;

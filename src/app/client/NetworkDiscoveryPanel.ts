@@ -8,7 +8,11 @@ import { ScanProgressChip } from './ScanProgressChip';
 interface ConnectResult {
     success: boolean;
     message: string;
+    /** False when the device is connected but the typed name could not be saved; left out otherwise. */
+    nameSaved?: boolean;
 }
+
+const NAME_NOT_SAVED = 'connected, but the name could not be saved';
 
 function escapeHtml(s: string): string {
     return s
@@ -745,6 +749,8 @@ export class NetworkDiscoveryPanel {
     private chip?: ScanProgressChip | undefined;
     private scanWs?: WebSocket | undefined;
     private scanSessionHits = new Map<string, HTMLElement>();
+    /** Scan cards that have sent a typed name. */
+    private readonly nameSent = new WeakSet<HTMLElement>();
     /**
      * Set only when the manual-add form was opened from the pairing flow, where
      * the port is something the user must read off the phone rather than a
@@ -1117,7 +1123,10 @@ export class NetworkDiscoveryPanel {
                 body: JSON.stringify({ address, label: label || undefined }),
             });
             const result: ConnectResult = await res.json();
-            if (result.success) {
+            if (result.success && result.nameSaved === false) {
+                // The form stays open with the typed name, to try again.
+                this.showManualResult(NAME_NOT_SAVED, 'error');
+            } else if (result.success) {
                 this.showManualResult(`Connected to ${address}`, 'success');
                 setTimeout(() => this.toggleManualForm(false), 2000);
             } else {
@@ -1132,7 +1141,15 @@ export class NetworkDiscoveryPanel {
         const btn = card.querySelector('.discovery-connect-btn') as HTMLButtonElement;
         const nameInput = card.querySelector('.discovery-name-input') as HTMLInputElement;
         const resultEl = card.querySelector('.discovery-card-result') as HTMLElement;
-        const label = nameInput.value.trim();
+        // The box starts with the name the scan offers, which is on file already
+        // and may be that of a device that had this address before. Only a name
+        // the user typed is sent. Once one was, what the box says goes along with
+        // every further try, also the offered name put back or an empty box,
+        // since the server still has the earlier one.
+        const name = nameInput.value.trim();
+        const typed = name !== '' && name !== nameInput.defaultValue.trim();
+        const label = typed || this.nameSent.has(card) ? name : undefined;
+        if (typed) this.nameSent.add(card);
 
         btn.disabled = true;
         resultEl.setAttribute('hidden', '');
@@ -1143,10 +1160,14 @@ export class NetworkDiscoveryPanel {
             const res = await fetch('/api/devices/connect', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ address, serial, label: label || undefined }),
+                body: JSON.stringify({ address, serial, label }),
             });
             const result: ConnectResult = await res.json();
-            if (result.success) {
+            if (result.success && result.nameSaved === false) {
+                // The card stays with the typed name, to try again.
+                btn.disabled = false;
+                this.showCardResult(resultEl, NAME_NOT_SAVED, 'error');
+            } else if (result.success) {
                 setTimeout(() => card.remove(), 1500);
             } else {
                 btn.disabled = false;

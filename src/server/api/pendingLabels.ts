@@ -242,14 +242,54 @@ export function holdName(
     const byUser = pending.get(key) ?? new Map<number, PendingLabel>();
     byUser.set(userId, entry);
     pending.set(key, byUser);
-    if (entry.advertised) show(db, userId, entry.advertised, entry);
-    if (held?.underTransport) {
-        // The device here still has not said who it is: the newer name takes the
-        // older one's place under the transport, over the same earlier name.
-        entry.underTransport = held.underTransport;
-        fileName(db, userId, key, entry.label, entry.typed);
+    try {
+        if (entry.advertised) show(db, userId, entry.advertised, entry);
+        if (held?.underTransport) {
+            // The device here still has not said who it is: the newer name takes the
+            // older one's place under the transport, over the same earlier name.
+            entry.underTransport = held.underTransport;
+            fileName(db, userId, key, entry.label, entry.typed);
+        }
+    } catch (err) {
+        // The store refused the name. The caller says so, and nothing waits.
+        byUser.delete(userId);
+        if (byUser.size === 0) pending.delete(key);
+        if (entry.advertised) shown.get(shownKey(userId, entry.advertised))?.waiting.delete(entry);
+        entry.left = 'dropped';
+        throw err;
     }
     return entry;
+}
+
+/** The user took back the name they typed for `address` and connects it with none. */
+export function withdrawName(db: Db, address: string, userId: number): void {
+    const key = transportKey(address);
+    const held = pending.get(key)?.get(userId);
+    if (held) leave(db, key, userId, held, 'replaced');
+}
+
+/**
+ * Throws if the store does not take a name. A name that waits for its device is
+ * filed only after the connect has been answered, too late to tell the user, so
+ * the connect tries the write first, under a key nothing reads.
+ */
+export function tryName(db: Db, userId: number, label: string): void {
+    db.devices.setLabel(userId, 'write check', label);
+    db.devices.deleteLabel(userId, 'write check');
+}
+
+/**
+ * A name whose connect failed is the device's that the hit advertised, and has no
+ * connection of its own to wait for: it is that device's for good once the device
+ * reports that serial on any connection.
+ */
+export function confirmFailed(db: Db, serial: string): void {
+    if (![...serials.values()].includes(serial)) return;
+    for (const [key, byUser] of [...pending]) {
+        for (const [userId, e] of [...byUser]) {
+            if (e.failed && e.advertised === serial) leave(db, key, userId, e, 'answered', serial);
+        }
+    }
 }
 
 /** The connect's lookups are done: keep what they found, and copy the typed name under the MAC. */
@@ -300,6 +340,7 @@ export function applyPendingLabels(db: Db, address: string, serial: string, now:
             recordMacOf(db, userId, serial, e.mac, e.typed);
         }
     }
+    confirmFailed(db, serial);
 }
 
 /**
