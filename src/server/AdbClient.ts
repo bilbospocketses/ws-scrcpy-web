@@ -18,7 +18,7 @@ export interface MdnsDevice {
     port: number;
 }
 
-/** `stopped`: not run at all, because adb is kept stopped (`AdbDaemonManager.keepStopped`). */
+/** `stopped`: not run, or ended early, because adb is kept stopped (`AdbDaemonManager.keepStopped`). */
 export type AdbExecErrorKind = 'timeout' | 'spawn' | 'exit' | 'stopped' | 'unknown';
 
 /**
@@ -208,10 +208,16 @@ export class AdbClient {
             execOpts.killSignal = 'SIGKILL';
         }
         try {
-            const { stdout } = await AdbDaemonManager.track(execFileAsync(this.adbPath, args, execOpts));
+            const running = execFileAsync(this.adbPath, args, execOpts);
+            AdbDaemonManager.trackChild(running.child);
+            const { stdout } = await running;
             return stdout;
         } catch (err) {
             const e = err as NodeJS.ErrnoException & { killed?: boolean; signal?: string; code?: string | number };
+            if (e?.killed && AdbDaemonManager.isKeptStopped()) {
+                // Ended by the stop (`stopServer`), not by its own time limit.
+                throw new AdbExecError('stopped', this.adbPath, args, err);
+            }
             if (e?.killed && (e.signal === 'SIGKILL' || e.signal === 'SIGTERM')) {
                 throw new AdbExecError('timeout', this.adbPath, args, err);
             }
@@ -317,8 +323,7 @@ export class AdbClient {
             stdio: ['ignore', 'pipe', 'pipe'],
             cwd: this.cwd,
         });
-        // 'close' also follows a spawn that failed, and leaves 'error' to the caller.
-        void AdbDaemonManager.track(new Promise<void>((resolve) => child.once('close', () => resolve())));
+        AdbDaemonManager.trackChild(child);
         return child;
     }
 

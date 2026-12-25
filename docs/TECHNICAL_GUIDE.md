@@ -852,9 +852,11 @@ the server starts it: each holds `AdbDaemonManager.keepStopped()`, taken after t
 `kill-server`. A shutdown never gives it back; an app update does when the apply fails, an adb update when the files are
 replaced or that has failed. Meanwhile every adb call is refused at once with `AdbExecError('stopped')`, the clients that run
 the binary themselves included (`shellSpawn`, a terminal, a file download), because an adb client that finds no server
-starts one. On Windows this also keeps `adb.exe` free during the file swap. A client that was just starting at that moment
-could still start a server, so `AdbDaemonManager.stopServer()` waits up to 1 s for the clients already running to end and
-then runs `kill-server` a second time. Before this, the next 5 s device poll started adb again after every stop.
+starts one. (`adb --version`, which the Dependencies panel reads, is not refused: it never contacts the server.) On Windows
+this also keeps `adb.exe` free during the file swap. A client that was just starting at that moment could still start a
+server, so `AdbDaemonManager.stopServer()` waits up to 1 s for the clients already running to end, terminals included, kills
+those that have not, waits for their exit, and then runs `kill-server` a second time. A client that does not end within a
+second of the kill is logged as an error with its pid, and the stop goes on. Before this, the next 5 s device poll started adb again after every stop.
 
 **What ends with the process.** `ControlCenter.release()` clears its poll timer and releases its devices, whose retries of a
 failed read run for minutes. There is one start and one timer however many callers `init()` has: the service start and the

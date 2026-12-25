@@ -21,6 +21,10 @@ const h = vi.hoisted(() => ({
     holdDevices: undefined as Promise<void> | undefined,
     /** When set, `adb start-server` has its server up only after it. */
     holdStart: undefined as Promise<void> | undefined,
+    /** The processes that were killed, by their arguments. */
+    kills: [] as string[],
+    /** When true, a kill does nothing. */
+    unkillable: false,
     devices: '',
     failDevices: false,
 }));
@@ -28,7 +32,11 @@ const h = vi.hoisted(() => ({
 vi.mock('child_process', async (importOriginal) => {
     const actual = await importOriginal<typeof import('child_process')>();
     const { promisify } = await import('util');
-    const run = async (args: readonly string[]): Promise<{ stdout: string; stderr: string }> => {
+    /** What the process does, up to its end; one that was killed gets no further than where it was. */
+    const run = async (
+        args: readonly string[],
+        killed: Promise<never>,
+    ): Promise<{ stdout: string; stderr: string }> => {
         const command = args.join(' ');
         h.ran.push(command);
         if (command === 'kill-server') {
@@ -37,30 +45,50 @@ vi.mock('child_process', async (importOriginal) => {
             h.serverUp = false;
             return { stdout: '', stderr: '' };
         }
-        if (command === 'start-server') await h.holdStart;
+        if (command === 'start-server') await Promise.race([h.holdStart, killed]);
         if (command === 'devices') {
-            await h.holdDevices;
+            await Promise.race([h.holdDevices, killed]);
             if (h.failDevices) throw Object.assign(new Error('adb: protocol fault'), { code: 1 });
         }
         h.serverUp = true;
         return { stdout: command === 'devices' ? `List of devices attached\n${h.devices}` : '', stderr: '' };
     };
+    /** An adb process that can be killed, and its end, as `ChildProcess` reports both. */
+    const start = (args: readonly string[]) => {
+        let die!: (err: Error) => void;
+        const killed = new Promise<never>((_resolve, reject) => (die = reject));
+        killed.catch(() => {});
+        const child = Object.assign(new EventEmitter(), {
+            stdout: new EventEmitter(),
+            stderr: new EventEmitter(),
+            pid: 4711,
+            unref() {},
+            kill: () => {
+                h.kills.push(args.join(' '));
+                if (h.unkillable) return false;
+                die(Object.assign(new Error('killed'), { killed: true, signal: 'SIGKILL' }));
+                return true;
+            },
+        });
+        const ended = run(args, killed);
+        ended.then(
+            () => child.emit('exit', 0, null),
+            (err: { code?: number; signal?: string }) => child.emit('exit', err.code ?? null, err.signal ?? null),
+        );
+        return { child, ended };
+    };
     const execFile = Object.assign(
         () => {
             throw new Error('only the promisified execFile is used');
         },
-        { [promisify.custom]: (_file: string, args: readonly string[]) => run(args) },
+        {
+            [promisify.custom]: (_file: string, args: readonly string[]) => {
+                const { child, ended } = start(args);
+                return Object.assign(ended, { child });
+            },
+        },
     );
-    const spawn = (_file: string, args: readonly string[]) => {
-        const child = Object.assign(new EventEmitter(), {
-            stdout: new EventEmitter(),
-            stderr: new EventEmitter(),
-            unref() {},
-            kill: () => true,
-        });
-        void run(args).then(() => child.emit('exit', 0));
-        return child;
-    };
+    const spawn = (_file: string, args: readonly string[]) => start(args).child;
     return { ...actual, default: { ...actual, execFile, spawn }, execFile, spawn };
 });
 
@@ -72,6 +100,7 @@ import { Config } from '../Config';
 import { EnvName } from '../EnvName';
 import { RemoteShell } from '../goog-device/mw/RemoteShell';
 import { ControlCenter } from '../goog-device/services/ControlCenter';
+import { Logger } from '../Logger';
 import { liveStreams } from '../liveStreams';
 import * as NodePtyResolver from '../NodePtyResolver';
 import { runGracefulShutdown } from '../shutdownHelpers';
@@ -113,6 +142,8 @@ beforeEach(() => {
     h.serverUp = false;
     h.holdDevices = undefined;
     h.holdStart = undefined;
+    h.kills.length = 0;
+    h.unkillable = false;
     h.devices = '';
     h.failDevices = false;
     dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ws-cleanstop-'));
@@ -317,8 +348,99 @@ describe('adb stays stopped after a graceful shutdown', () => {
         await flush();
         expect(stopped).toBe(true);
         await stopping;
+        // It would have reached the server only now, and started a new one.
         answer();
         await poll;
+        await flush();
+        expect(h.serverUp).toBe(false);
+        expect(h.kills).toEqual(['devices']);
+    });
+
+    /** Run `stop` to its end on a clock that moves only here. */
+    async function throughTheWait(stop: () => Promise<void>): Promise<void> {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        let stopped = false;
+        const stopping = stop().then(() => (stopped = true));
+        while (!stopped) {
+            await flush();
+            await vi.advanceTimersByTimeAsync(100);
+        }
+        await stopping;
+        vi.useRealTimers();
+    }
+
+    it('a server start that takes longer than that second does not outlive the stop', async () => {
+        let started!: () => void;
+        h.holdStart = new Promise((resolve) => (started = resolve));
+        const call = new AdbClient(adbPath).devices().catch((err: Error) => err.message);
+        await waitFor(() => expect(h.ran).toEqual(['start-server']));
+
+        await throughTheWait(shutDown);
+        started();
+        await flush();
+
+        expect(h.serverUp).toBe(false);
+        expect(h.kills).toEqual(['start-server']);
+        expect(await call).toBeTypeOf('string');
+    });
+
+    it('a terminal that reaches adb later than that second does not start it again', async () => {
+        await center.init();
+        // node-pty's side of `adb shell`: it connects when `connect` is called, unless it was killed.
+        let ended = false;
+        const listeners: ((event: { exitCode: number }) => void)[] = [];
+        const kill = vi.fn(() => {
+            ended = true;
+            for (const listener of listeners) listener({ exitCode: 1 });
+        });
+        const connect = () => {
+            if (!ended) h.serverUp = true;
+        };
+        const term = { onData() {}, onExit: (listener: (typeof listeners)[0]) => listeners.push(listener), kill };
+        vi.spyOn(NodePtyResolver, 'getNodePty').mockReturnValue({
+            available: true,
+            pty: { spawn: () => term },
+        } as never);
+        const ws = Object.assign(new EventEmitter(), { addEventListener() {}, close: vi.fn() });
+        new RemoteShell(ws as never).createTerminal({ udid: 'PHONE1' } as never);
+
+        await throughTheWait(shutDown);
+        connect();
+
+        expect(h.serverUp).toBe(false);
+        expect(kill).toHaveBeenCalledTimes(1);
+    });
+
+    it('a client that does not end even when killed is reported, and holds the stop up no longer', async () => {
+        await center.init();
+        const logged = vi.spyOn(Logger.prototype, 'error').mockImplementation(() => {});
+        const answer = holdDevices();
+        const poll = center.refreshNow();
+        await flush();
+        h.unkillable = true;
+
+        await throughTheWait(shutDown);
+
+        expect(h.kills).toEqual(['devices']);
+        expect(h.ran.filter((c) => c === 'kill-server')).toHaveLength(2);
+        expect(logged).toHaveBeenCalledTimes(1);
+        expect(String(logged.mock.calls[0]![0])).toMatch(/still running after the kill.*4711/);
+        answer();
+        await poll;
+    });
+
+    it('a client that ends by itself in time is not killed', async () => {
+        await center.init();
+        const answer = holdDevices();
+        const poll = center.refreshNow();
+        await flush();
+        const stopping = shutDown();
+        await waitFor(() => expect(h.ran).toContain('kill-server'));
+        answer();
+        await poll;
+        await stopping;
+        expect(h.kills).toEqual([]);
+        expect(h.serverUp).toBe(false);
     });
 
     it('the restores and everything else before the stop still have adb', async () => {

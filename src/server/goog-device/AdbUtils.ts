@@ -152,12 +152,12 @@ export class AdbUtils {
             const adbPath = Config.getInstance().adbPath;
             const args = ['-s', serial, 'exec-out', `cat ${shArg(pathString)}`];
             AdbDaemonManager.assertMayRun(adbPath, args);
-            const { stdout } = await AdbDaemonManager.track(
-                execFileAsync(adbPath, args, {
-                    maxBuffer: 50 * 1024 * 1024,
-                    encoding: 'buffer',
-                }),
-            );
+            const running = execFileAsync(adbPath, args, {
+                maxBuffer: 50 * 1024 * 1024,
+                encoding: 'buffer',
+            });
+            AdbDaemonManager.trackChild(running.child);
+            const { stdout } = await running;
             const data = stdout as unknown as Buffer;
             // Send in chunks of 64KB (matches ADB sync protocol typical chunk size)
             const CHUNK_SIZE = 64 * 1024;

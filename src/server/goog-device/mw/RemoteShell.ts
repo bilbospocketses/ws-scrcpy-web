@@ -136,6 +136,7 @@ export class RemoteShell extends Mw {
             env,
             encoding: null,
         });
+        AdbDaemonManager.track(term, new Promise<void>((resolve) => term.onExit(() => resolve())));
         const send = USE_BINARY ? this.bufferUtf8(5) : this.buffer(5);
         // @ts-expect-error node-pty docs are incorrect for `encoding: null` — data is actually a Buffer, not a string
         term.onData(send);

@@ -1,8 +1,9 @@
-import { execFile, spawn } from 'child_process';
+import { type ChildProcess, execFile, spawn } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { promisify } from 'util';
 import { AdbExecError } from './AdbClient';
+import { Logger } from './Logger';
 
 const execFileAsync = promisify(execFile);
 
@@ -12,8 +13,16 @@ const WAIT_FOR_BINARY_MS = 5 * 60 * 1000;
 const DAEMON_START_TIMEOUT_MS = 30_000;
 const KILL_SERVER_TIMEOUT_MS = 5_000;
 const POLL_INTERVAL_MS = 250;
-/** How long a stop waits for adb clients that were already running (`stopServer`). */
+/** How long a stop waits for adb clients that were already running, before it kills them (`stopServer`). */
 const CLIENTS_END_MS = 1_000;
+/** How long it then waits for the exit of those it killed. */
+const KILLED_END_MS = 1_000;
+
+/** A running adb process as a stop needs it: a child process, or a terminal's. */
+export interface AdbProcess {
+    readonly pid: number;
+    kill(): unknown;
+}
 
 export interface EnsureReadyOpts {
     /**
@@ -49,8 +58,9 @@ export class AdbDaemonManager {
     private static instances = new Map<string, AdbDaemonManager>();
     /** Everyone who needs adb to stay stopped just now; see `keepStopped`. */
     private static readonly stops = new Set<symbol>();
-    /** adb processes this server started that have not ended yet. */
-    private static readonly clients = new Set<Promise<unknown>>();
+    /** adb processes this server started that have not ended yet, each with its end. */
+    private static readonly clients = new Map<AdbProcess, Promise<unknown>>();
+    private static readonly log = Logger.for('AdbDaemonManager');
 
     private state: State = 'idle';
     private inflight: Promise<void> | null = null;
@@ -115,12 +125,20 @@ export class AdbDaemonManager {
         }
     }
 
-    /** Note a running adb process, so that a stop can wait for it (`stopServer`). */
-    static track<T>(client: Promise<T>): Promise<T> {
-        AdbDaemonManager.clients.add(client);
+    /**
+     * Note a running adb process until `ended` settles, so that a stop can wait
+     * for it and, if it does not end, kill it (`stopServer`).
+     */
+    static track(client: AdbProcess, ended: Promise<unknown>): void {
         const forget = () => void AdbDaemonManager.clients.delete(client);
-        client.then(forget, forget);
-        return client;
+        AdbDaemonManager.clients.set(client, ended.then(forget, forget));
+    }
+
+    /** `track` for a child process; its end is the operating system's exit event. */
+    static trackChild(child: ChildProcess | undefined): void {
+        if (child?.pid === undefined) return; // it never started
+        const ended = new Promise<void>((resolve) => child.once('exit', () => resolve()));
+        AdbDaemonManager.track({ pid: child.pid, kill: () => child.kill('SIGKILL') }, ended);
     }
 
     /**
@@ -130,15 +148,18 @@ export class AdbDaemonManager {
      * One kill is not enough then: a client started a moment earlier may not
      * have reached the server yet, find it gone and start a new one. So this
      * waits for the clients that were running, which end quickly once their
-     * server is gone, and if there were any it kills once more. No client can
-     * start after that. The wait is bounded, because one that hangs has long
-     * been connected and cannot start a server any more.
+     * server is gone. One still running after `CLIENTS_END_MS` may be hanging on
+     * a device, or may be so slow that it has yet to look for the server, and
+     * nothing tells the two apart, so it is killed. Then, if there were any, the
+     * server is killed once more: by now none is left that could start another.
+     * A client whose end the kill does not bring is logged as an error, by pid,
+     * and the stop goes on.
      *
      * Throws what the first kill threw, unless the second one succeeded.
      */
     static async stopServer(kill: () => Promise<unknown>): Promise<void> {
         for (const manager of AdbDaemonManager.instances.values()) manager.forgetServer();
-        const running = [...AdbDaemonManager.clients];
+        const running = [...AdbDaemonManager.clients.keys()];
         if (!AdbDaemonManager.isKeptStopped() || running.length === 0) {
             await kill();
             return;
@@ -151,20 +172,40 @@ export class AdbDaemonManager {
             // there to be killed yet.
             failure = err;
         }
-        let timer: NodeJS.Timeout | undefined;
-        await Promise.race([
-            Promise.allSettled(running),
-            new Promise<void>((resolve) => {
-                timer = setTimeout(resolve, CLIENTS_END_MS);
-            }),
-        ]);
-        clearTimeout(timer);
+        const late = await AdbDaemonManager.stillRunning(running, CLIENTS_END_MS);
+        for (const client of late) {
+            try {
+                client.kill();
+            } catch {
+                // Its end is what counts, and that is checked next.
+            }
+        }
+        const stuck = await AdbDaemonManager.stillRunning(late, KILLED_END_MS);
+        if (stuck.length > 0) {
+            AdbDaemonManager.log.error(
+                `adb processes still running after the kill, end not proven: pid ${stuck.map((c) => c.pid).join(', ')}`,
+            );
+        }
         try {
             await kill();
         } catch {
-            // Usual: none was started again, and adb exits 1 for that.
+            // Usual: none was started again.
             if (failure !== undefined) throw failure;
         }
+    }
+
+    /** Wait for these to end, at most `timeoutMs`; returns those that have not. */
+    private static async stillRunning(clients: AdbProcess[], timeoutMs: number): Promise<AdbProcess[]> {
+        const ends = clients.map((client) => AdbDaemonManager.clients.get(client));
+        let timer: NodeJS.Timeout | undefined;
+        await Promise.race([
+            Promise.all(ends),
+            new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, timeoutMs);
+            }),
+        ]);
+        clearTimeout(timer);
+        return clients.filter((client) => AdbDaemonManager.clients.has(client));
     }
 
     /** The server is about to be gone, whoever started it. */
@@ -248,7 +289,7 @@ export class AdbDaemonManager {
         try {
             await this.waitForBinary(WAIT_FOR_BINARY_MS);
             AdbDaemonManager.assertMayRun(this.adbPath, ['start-server']);
-            await AdbDaemonManager.track(this.spawnDetachedDaemon(DAEMON_START_TIMEOUT_MS));
+            await this.spawnDetachedDaemon(DAEMON_START_TIMEOUT_MS);
             // If kill() ran during the in-flight spawn, state is already
             // 'killed' — don't overwrite it back to 'ready'.
             if (this.state === 'starting') {
@@ -309,6 +350,7 @@ export class AdbDaemonManager {
                 stdio: ['ignore', 'pipe', 'pipe'],
                 windowsHide: true,
             });
+            AdbDaemonManager.trackChild(proc);
             let stderrBuf = '';
             let stdoutBuf = '';
             let settled = false;
