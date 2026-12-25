@@ -184,13 +184,15 @@ export class StreamClientScrcpy
     private takesControl = false;
     /** Whether the server on the connection of the moment types long texts. */
     private typesLongText = false;
+    /** Whether it knows the TEXT channel at all. One that types no long text here may still know of another viewer's. */
+    private answersOnText = false;
     private readonly shortTexts = new ShortTexts(
         (text) => {
             if (!this.takesControl) throw new Error('the connection was lost');
             this.sendMessage(new TextControlMessage(text));
         },
-        // A server that types no long text would not answer.
-        async () => this.typesLongText && !!(await this.demuxer?.isDeviceBusy()),
+        // An older server would never answer.
+        async () => this.answersOnText && !!(await this.demuxer?.isDeviceBusy()),
     );
 
     /** Public hook — fires after session metadata is parsed. Used by the public startStream API. */
@@ -358,6 +360,7 @@ export class StreamClientScrcpy
 
     public onMetadata = (meta: SessionMetadata): void => {
         this.typesLongText = meta.typesLongText === true;
+        this.answersOnText = meta.typesLongText !== undefined;
         if (!this.isStopping) this.setTakesControl(true);
         this.deviceName = meta.deviceName;
         console.log(

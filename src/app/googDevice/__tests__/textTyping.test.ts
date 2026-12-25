@@ -181,6 +181,28 @@ describe('typeText', () => {
         expect(await run).toEqual({ end: 'stopped', sent: 0, unsure: 5 });
     });
 
+    it.each([
+        ['an answer', (resolve: (ms: number) => void) => resolve(1000)],
+        ['a rejection', (_resolve: unknown, reject: (reason: Error) => void) => reject(new Error('stopped'))],
+    ])('is stopped also when %s was already on its way, and sends no other piece', async (_name, settle) => {
+        const abort = new AbortController();
+        const sent: string[] = [];
+        let act: () => void = () => undefined;
+        const run = typeText(LONG, {
+            signal: abort.signal,
+            send: (piece) => {
+                sent.push(piece);
+                return new Promise((resolve, reject) => {
+                    act = () => settle(resolve, reject);
+                });
+            },
+        });
+        act();
+        abort.abort();
+        expect(await run).toEqual({ end: 'stopped', sent: 0, unsure: sent[0]!.length });
+        expect(sent).toHaveLength(1);
+    });
+
     it('sends nothing at all when it was stopped before', async () => {
         const send = vi.fn();
         const cancel = vi.fn();
@@ -272,6 +294,20 @@ describe('a short text', () => {
             expect(await run).toEqual({ end: 'stopped', sent: 0, unsure: 0 });
             say(false);
             await pass(0);
+            expect(injected).toEqual([]);
+        });
+
+        it.each([
+            ['not busy', () => Promise.resolve(false)],
+            ['busy', () => Promise.resolve(true)],
+            ['a rejection', () => Promise.reject(new Error('stopped'))],
+        ])('is stopped, and not sent, also when the answer was already on its way: %s', async (_name, isBusy) => {
+            const { injected, short, device } = texts();
+            const abort = new AbortController();
+            device.isBusy = isBusy;
+            const run = short.send('secret', { signal: abort.signal });
+            abort.abort();
+            expect(await run).toEqual({ end: 'stopped', sent: 0, unsure: 0 });
             expect(injected).toEqual([]);
         });
 

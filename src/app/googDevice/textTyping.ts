@@ -97,9 +97,11 @@ export async function typeText(
         let elapsedMs: number;
         try {
             const answer = await Promise.race([aborted, send(piece)]);
-            if (answer === 'aborted') return { end: 'stopped', sent, unsure: piece.length };
+            if (answer === 'aborted' || signal?.aborted) return { end: 'stopped', sent, unsure: piece.length };
             elapsedMs = answer;
         } catch (error) {
+            // A stop wins over whatever was on its way when it came.
+            if (signal?.aborted) return { end: 'stopped', sent, unsure: piece.length };
             const reason = error instanceof Error ? error.message : String(error);
             return { end: 'failed', sent, unsure: piece.length, reason };
         }
@@ -145,7 +147,8 @@ export class ShortTexts {
         }
         try {
             const busy = await Promise.race([whenAborted(signal), this.isBusy()]);
-            if (busy === 'aborted') return { end: 'stopped', sent: 0, unsure: 0 };
+            // A stop wins over an answer that was on its way when it came.
+            if (busy === 'aborted' || signal?.aborted) return { end: 'stopped', sent: 0, unsure: 0 };
             if (busy) return { end: 'refused', sent: 0, reason: STILL_TYPING };
             // One message, unless the limit above is ever raised: scrcpy cuts off what is over 300 bytes.
             for (let rest = text; rest; ) {
@@ -154,6 +157,7 @@ export class ShortTexts {
                 rest = rest.slice(piece.length);
             }
         } catch (error) {
+            if (signal?.aborted) return { end: 'stopped', sent: 0, unsure: 0 };
             return { end: 'failed', sent: 0, unsure: 0, reason: (error as Error).message };
         }
         this.recent.push({ at: this.now(), events });

@@ -25,7 +25,10 @@ export interface SessionMetadata {
     screenHeight: number;
     audioCodec: string;
     videoEncoder?: string;
-    /** The server types long texts on this device (`typeText`). A server that does not know how says nothing. */
+    /**
+     * Whether the server types long texts on this device (`typeText`). Either way
+     * it answers `isDeviceBusy`; an older one says nothing here and answers neither.
+     */
     typesLongText?: boolean;
 }
 
@@ -130,7 +133,7 @@ export class ScrcpyDemuxer {
         return elapsedMs;
     }
 
-    /** Whether a long text is being typed on the device, by any viewer. Only for a server with `typesLongText`. */
+    /** Whether a long text is being typed on the device, by any viewer. Only for a server that sent `typesLongText`, true or false. */
     async isDeviceBusy(): Promise<boolean> {
         return (await this.askText({ isBusy: true })).busy === true;
     }

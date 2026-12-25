@@ -312,6 +312,16 @@ describe('ScrcpyConnection — text to type', () => {
             mine.release();
         });
 
+        it.each(['without the Android version', 'with long texts switched off'])('is answered %s too', (how) => {
+            open();
+            request({ id: 1, text: 'one' });
+            const typing = connection;
+            if (how === 'with long texts switched off') h.typesLongText = false;
+            open('', how === 'without the Android version' ? 0 : 33);
+            expect(isBusy()).toBe(true);
+            typing.release();
+        });
+
         it('is no when the device is not reached, so that the text meets the real reason', () => {
             open();
             control.destroy();

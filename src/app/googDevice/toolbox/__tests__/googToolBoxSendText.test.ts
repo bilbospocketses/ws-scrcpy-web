@@ -1252,7 +1252,8 @@ describe('a text the dialog does not take', () => {
         send.click();
         await closed();
         expect(texts(sent)).toEqual(['a'.repeat(100)]);
-        expect(h.asked, 'a server that types no long text has nothing to say about them').toBe(0);
+        // One that says no still knows whether another viewer's long text is being typed; an older one says nothing.
+        expect(h.asked).toBe(says === undefined ? 0 : 1);
     });
 
     it.each([true, false, undefined])(
@@ -1266,28 +1267,35 @@ describe('a text the dialog does not take', () => {
         },
     );
 
-    it('is a short one while a longer one is still being typed on the device; a moment later it is sent', async () => {
-        h.isBusy = true;
-        const { holder, sent } = await build();
-        const { dialog, textarea, send } = openDialog(holder);
-        type(textarea, 'pass word€');
-        send.click();
-        const status = dialog.querySelector<HTMLElement>('.send-text-status')!;
-        await waitFor(() => expect(status.textContent).toMatch(/^not sent/));
-        expect(status.textContent).toBe(
-            'not sent: a longer text is still being typed on the device. try again in a few seconds.',
-        );
-        expect(sent).toEqual([]);
-        expect(textarea.value).toBe('pass word€');
-        expect(dialog.querySelector<HTMLElement>('.send-text-warning')!.hidden).toBe(false);
-        expect(send.disabled).toBe(false);
+    it.each([
+        ['that types long texts', true],
+        ['that does not know the Android version', false],
+    ])(
+        'is a short one while a longer one is being typed; a moment later it is sent. a server %s',
+        async (_name, says) => {
+            h.typesLongText = says;
+            h.isBusy = true;
+            const { holder, sent } = await build();
+            const { dialog, textarea, send } = openDialog(holder);
+            type(textarea, 'pass word€');
+            send.click();
+            const status = dialog.querySelector<HTMLElement>('.send-text-status')!;
+            await waitFor(() => expect(status.textContent).toMatch(/^not sent/));
+            expect(status.textContent).toBe(
+                'not sent: a longer text is still being typed on the device. try again in a few seconds.',
+            );
+            expect(sent).toEqual([]);
+            expect(textarea.value).toBe('pass word€');
+            expect(dialog.querySelector<HTMLElement>('.send-text-warning')!.hidden).toBe(false);
+            expect(send.disabled).toBe(false);
 
-        h.isBusy = false;
-        send.click();
-        await closed();
-        expect(texts(sent)).toEqual(['pass word']);
-        expect(h.asked).toBe(2);
-    });
+            h.isBusy = false;
+            send.click();
+            await closed();
+            expect(texts(sent)).toEqual(['pass word']);
+            expect(h.asked).toBe(2);
+        },
+    );
 
     it('is one longer than the limit, and it says so', async () => {
         const { holder, sent } = await build();
