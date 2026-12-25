@@ -3,7 +3,7 @@ import * as os from 'os';
 import type WS from 'ws';
 import { ACTION } from '../../../common/Action';
 import { ChannelCode } from '../../../common/ChannelCode';
-import { SHELL_INPUT_FAILED } from '../../../common/ShellCloseCode';
+import { SHELL_FAILED } from '../../../common/ShellCloseCode';
 import type { Multiplexer } from '../../../packages/multiplexer/Multiplexer';
 import type { Message } from '../../../types/Message';
 import type { XtermClientMessage, XtermServiceParameters } from '../../../types/XtermMessage';
@@ -11,6 +11,7 @@ import { Config } from '../../Config';
 import { Logger } from '../../Logger';
 import { Mw, type RequestParameters } from '../../mw/Mw';
 import { getNodePty } from '../../NodePtyResolver';
+import { describeError } from '../../services/connectionGuard';
 import { closeReason } from '../../util/closeReason';
 import { FirstText } from './FirstText';
 
@@ -24,7 +25,7 @@ const DEFAULT_ROWS = 24;
 const MAX_TERMINAL_SIDE = 1000;
 
 /** The shell window shows this to the user. */
-const INPUT_FAILED_REASON = 'the shell no longer takes input; close this window and open the shell again';
+const TERMINAL_FAILED_REASON = "the shell's terminal has failed; close this window and open the shell again";
 
 /** How long, and how much of, what the user types is held for the device's first text. */
 const INPUT_HOLD_MS = 5_000;
@@ -67,8 +68,10 @@ interface WindowsTerminal {
     _agent?: {
         /** The socket input is written to. */
         inSocket?: Partial<NodeJS.EventEmitter>;
+        /** The connection to the thread that reads the console's output, and that thread. */
+        _conoutSocketWorker?: { _worker?: Partial<NodeJS.EventEmitter> };
         /** Set the moment the process has ended, a second or more before the exit event. */
-        _exitCode?: number;
+        exitCode?: number;
     };
 }
 
@@ -131,6 +134,14 @@ export function buildShellEnv(source: NodeJS.ProcessEnv = process.env): Record<s
     return env;
 }
 
+/** Windows' own exit code of a process that still runs. The old WinPTY passes it on. */
+const STILL_ACTIVE = 259;
+
+/** Errors of the output that end nothing, as in node-pty's own Unix code: on Linux EIO comes with every ordinary exit. */
+const ORDINARY_OUTPUT_ERRORS: ReadonlySet<string | undefined> = new Set(['EIO', 'EAGAIN']);
+
+class NodePtyMissing extends Error {}
+
 export class RemoteShell extends Mw {
     public static readonly TAG = 'RemoteShell';
     private static readonly log = Logger.for('RemoteShell');
@@ -178,7 +189,7 @@ export class RemoteShell extends Mw {
     public createTerminal(params: XtermServiceParameters): IPty {
         const handle = getNodePty();
         if (!handle?.available || !handle.pty) {
-            throw new Error(`node-pty not available: ${handle?.reason ?? 'resolver did not run'}`);
+            throw new NodePtyMissing(`node-pty not available: ${handle?.reason ?? 'resolver did not run'}`);
         }
         const env = buildShellEnv();
         const cols = isTerminalSide(params.cols) ? params.cols : DEFAULT_COLS;
@@ -199,9 +210,7 @@ export class RemoteShell extends Mw {
             env,
             encoding: null,
         });
-        if (OS_WINDOWS) {
-            this.watchInput(term);
-        }
+        this.watchForErrors(term);
         const send = USE_BINARY ? this.bufferUtf8(5) : this.buffer(5);
         // @ts-expect-error node-pty docs are incorrect for `encoding: null` — data is actually a Buffer, not a string
         term.onData(send);
@@ -252,38 +261,53 @@ export class RemoteShell extends Mw {
     }
 
     /**
-     * Windows: listen for errors on the socket node-pty writes input to, as
-     * node-pty does not. Measured there (Windows 11 build 26300, node-pty 1.1.0):
-     * a large input that is still on its way when a shell is closed fails. The
-     * socket is not part of node-pty's API, so a version without it gets a
-     * working shell and a log line.
+     * Listen for errors in the places where node-pty leaves them unheard, so
+     * that they end this one shell. The output socket is reached through the
+     * terminal's own `on`; what Windows has besides is not part of node-pty's
+     * API, so a version without it gets a working shell and a log line.
+     *
+     * Measured, on Windows 11 build 26300 with node-pty 1.1.0: a large input that
+     * is still on its way when a shell is closed fails. The output and its worker
+     * are here from reading node-pty's source; no run has shown them to fail.
      */
-    private watchInput(term: IPty): void {
+    private watchForErrors(term: IPty): void {
         const { _agent: agent } = term as WindowsTerminal;
-        const socket = agent?.inSocket;
-        if (typeof socket?.on !== 'function') {
-            RemoteShell.log.warn('node-pty has no input socket where it used to; its errors are not listened for');
-            return;
-        }
+        const output = term as unknown as Partial<NodeJS.EventEmitter>;
+        let connected = false;
         let failed = false;
-        socket.on('error', (error: NodeJS.ErrnoException) => {
-            if (failed) {
+        const listen = (place: string, emitter?: Partial<NodeJS.EventEmitter>): void => {
+            if (typeof emitter?.on !== 'function') {
+                RemoteShell.log.warn(`node-pty has no ${place} where it used to; its errors are not listened for`);
                 return;
             }
-            failed = true;
-            // Our own end, and the exit event, take the terminal before anything else.
-            // A process that has ended without that event yet gets it soon.
-            const running = this.term === term && agent?._exitCode === undefined;
-            // Only the code: the place is always the same one in Node.js, and the text could quote the input.
-            const code = error.code ?? error.name;
-            RemoteShell.log.warn(
-                `input to the terminal failed ${running ? 'while it ran' : 'after its end'} (${code})`,
-            );
-            if (running) {
-                this.endTerminal();
-                this.ws.close(SHELL_INPUT_FAILED, INPUT_FAILED_REASON);
-            }
-        });
+            emitter.on('error', (error: NodeJS.ErrnoException) => {
+                if (failed || (emitter === output && ORDINARY_OUTPUT_ERRORS.has(error.code))) {
+                    return;
+                }
+                failed = true;
+                // The exit event of a process that has ended comes from the output
+                // socket, so only once that is connected.
+                const exitCode = agent?.exitCode;
+                const exitEventComes = connected && exitCode !== undefined && exitCode !== STILL_ACTIVE;
+                // Our own end, and the exit event, take the terminal before anything else.
+                const running = this.term === term && !exitEventComes;
+                // Only the code: the place in Node.js says nothing more, and the text could quote the input.
+                const code = error.code ?? error.name;
+                RemoteShell.log.warn(`${place} failed ${running ? 'while the shell ran' : 'after its end'} (${code})`);
+                if (running) {
+                    this.endTerminal();
+                    this.ws.close(SHELL_FAILED, TERMINAL_FAILED_REASON);
+                }
+            });
+        };
+        listen('output socket', output);
+        if (OS_WINDOWS) {
+            output.on?.('connect', () => {
+                connected = true;
+            });
+            listen('input socket', agent?.inSocket);
+            listen('output worker', agent?._conoutSocketWorker?._worker);
+        }
     }
 
     protected onSocketMessage(event: WS.MessageEvent): void | Promise<void> {
@@ -357,7 +381,7 @@ export class RemoteShell extends Mw {
         try {
             this.term?.write(input);
         } catch (error) {
-            RemoteShell.log.error(`write to the terminal failed: ${(error as Error).message}`);
+            RemoteShell.log.error(`write to the terminal failed (${describeError(error)})`);
         }
     }
 
@@ -376,7 +400,9 @@ export class RemoteShell extends Mw {
                 this.term = this.createTerminal(data);
             } catch (error) {
                 // The message was fine: only this shell fails, not the connection it shares.
-                RemoteShell.log.error((error as Error).message);
+                // Its text is ours when node-pty is missing; any other can quote the message.
+                const text = error instanceof NodePtyMissing ? error.message : describeError(error);
+                RemoteShell.log.error(`the shell cannot start: ${text}`);
                 return;
             }
             this.initialized = true;

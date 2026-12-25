@@ -6,7 +6,7 @@ import { FilePushResponseStatus } from '../../../app/googDevice/filePush/FilePus
 import { AdbClient } from '../../AdbClient';
 import { Config } from '../../Config';
 import { Logger } from '../../Logger';
-import { assertSafeRemotePath } from '../../security/deviceInput';
+import { assertSafeRemotePath, serialInLog } from '../../security/deviceInput';
 import { describeError, giveUpConnection, messageBytes } from '../../services/connectionGuard';
 import { closeReason } from '../../util/closeReason';
 
@@ -183,7 +183,10 @@ export class FilePushReader {
                         this.sendResponse(FilePushResponseStatus.NO_ERROR);
                     } catch (error: any) {
                         // Not the file's name, nor the text of the error, which quotes it.
-                        Logger.for('FilePushReader').error(`Push error (${this.serial}):`, describeError(error));
+                        Logger.for('FilePushReader').error(
+                            `Push error (${serialInLog(this.serial)}):`,
+                            describeError(error),
+                        );
                         this.closeWithError(FilePushResponseStatus.ERROR_OTHER, error.message);
                         return;
                     }

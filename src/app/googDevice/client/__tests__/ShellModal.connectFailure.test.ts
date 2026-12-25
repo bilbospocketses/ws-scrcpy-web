@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { SHELL_INPUT_FAILED } from '../../../../common/ShellCloseCode';
+import { SHELL_FAILED } from '../../../../common/ShellCloseCode';
 import { Message } from '../../../../packages/multiplexer/Message';
 import { ManagerClient } from '../../../client/ManagerClient';
 import { ShellModal } from '../ShellModal';
@@ -168,11 +168,7 @@ describe('ShellModal, a host that does not answer (smoke row 9.10)', () => {
     });
 
     it.each<[string, number, string[]]>([
-        [
-            'shows why, and stays open, when the server gives up on its input',
-            SHELL_INPUT_FAILED,
-            ['why <b>it</b> ended'],
-        ],
+        ['shows why, and stays open, when its terminal has failed', SHELL_FAILED, ['why <b>it</b> ended']],
         ['shows nothing new for any other end of the shell', 4500, []],
     ])('%s', async (_name, code, shown) => {
         const { dialog, socket, close } = openShell();

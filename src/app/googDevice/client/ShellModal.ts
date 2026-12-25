@@ -3,7 +3,7 @@ import { AttachAddon } from '@xterm/addon-attach';
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
 import { ChannelCode } from '../../../common/ChannelCode';
-import { SHELL_INPUT_FAILED } from '../../../common/ShellCloseCode';
+import { SHELL_FAILED } from '../../../common/ShellCloseCode';
 import { Multiplexer } from '../../../packages/multiplexer/Multiplexer';
 import type { MessageXtermClient } from '../../../types/MessageXtermClient';
 import { ManagerClient } from '../../client/ManagerClient';
@@ -201,11 +201,17 @@ export class ShellModal extends Modal {
                 failBeforeOpen(event);
                 return;
             }
+            // Nothing runs any more, so × has nothing to ask. The observer goes
+            // first: for a shell that has not started, a resize starts one.
+            this.resizeObserver?.disconnect();
+            this.resizeObserver = undefined;
+            this.fitAddon = undefined;
+            this.shellStarted = false;
             if (this.term) {
                 this.term.dispose();
                 this.term = undefined;
             }
-            if (event.code === SHELL_INPUT_FAILED) {
+            if (event.code === SHELL_FAILED) {
                 this.showMessage(event.reason);
             }
         });

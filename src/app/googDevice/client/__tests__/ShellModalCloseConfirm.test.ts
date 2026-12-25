@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const fake = vi.hoisted(() => ({
     sockets: new Map<string, unknown>(),
     resizeCallbacks: [] as Array<() => void>,
+    disconnected: 0,
 }));
 
 vi.mock('@xterm/xterm', () => ({
@@ -38,6 +39,7 @@ vi.mock('../../../client/ManagerClient', () => ({ ManagerClient: { sockets: fake
 vi.mock('../../../../packages/multiplexer/Multiplexer', () => ({ Multiplexer: { wrap: vi.fn() } }));
 vi.mock('../multiplexConnection', () => ({ buildMultiplexUrl: () => 'ws://shell.test/' }));
 
+import { SHELL_FAILED } from '../../../../common/ShellCloseCode';
 import { ShellModal } from '../ShellModal';
 
 class FakeChannel extends EventTarget {
@@ -59,6 +61,7 @@ beforeEach(() => {
         this.removeAttribute('open');
     });
     fake.resizeCallbacks.length = 0;
+    fake.disconnected = 0;
     vi.stubGlobal(
         'ResizeObserver',
         class {
@@ -66,7 +69,9 @@ beforeEach(() => {
                 fake.resizeCallbacks.push(cb);
             }
             observe(): void {}
-            disconnect(): void {}
+            disconnect(): void {
+                fake.disconnected++;
+            }
         },
     );
     channel = new FakeChannel();
@@ -120,6 +125,28 @@ function confirmButton(label: 'close' | 'cancel'): HTMLButtonElement {
     expect(btn, `confirm "${label}" button should be rendered`).toBeTruthy();
     return btn as HTMLButtonElement;
 }
+
+describe('ShellModal after its shell has ended', () => {
+    it.each([1000, 4500, SHELL_FAILED])(
+        'with code %i: × closes at once, and no resize starts a shell again',
+        (code) => {
+            const { dialog } = openStartedShell();
+            channel.send.mockClear();
+
+            channel.dispatchEvent(new CloseEvent('close', { code, reason: 'ended' }));
+
+            expect(fake.disconnected).toBe(1);
+            // A size change that was already on its way.
+            fake.resizeCallbacks[0]!();
+            expect(channel.send).not.toHaveBeenCalled();
+            clickShellX(dialog);
+            expect(confirmDialog()).toBeNull();
+            expect(teardown).toHaveBeenCalledTimes(1);
+            vi.advanceTimersByTime(250);
+            expect(dialog.hasAttribute('open')).toBe(false);
+        },
+    );
+});
 
 describe('ShellModal close confirm follows the shell modal', () => {
     it('is dismissed, with no second close, when the shell modal closes another way', async () => {

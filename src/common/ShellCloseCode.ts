@@ -1,5 +1,5 @@
 /**
- * The server closed a running shell because its terminal no longer takes input.
+ * The server closed a running shell because its terminal has failed.
  * The reason of the close is text for the user, and the shell window shows it.
  */
-export const SHELL_INPUT_FAILED = 4501;
+export const SHELL_FAILED = 4501;

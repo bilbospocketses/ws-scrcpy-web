@@ -50,6 +50,9 @@ class FakeChannel extends EventTarget {
 
 const center = ControlCenter.getInstance();
 
+/** Sent as a serial, but no serial has a line break. */
+const NO_SERIAL = `${MARK}\nsecond line`;
+
 function command(udid: string): string {
     return JSON.stringify({ id: 1, type: 'update_interfaces', data: { udid } });
 }
@@ -62,9 +65,9 @@ async function errorLines(): Promise<string> {
     return log.error.mock.calls.flat().map(String).join('\n');
 }
 
-function openFiles(): FakeChannel {
+function openFiles(name = 'serial-1'): FakeChannel {
     const channel = new FakeChannel();
-    const serial = Buffer.from('serial-1');
+    const serial = Buffer.from(name);
     const head = Buffer.alloc(4);
     head.writeInt32LE(serial.length);
     const data = Uint8Array.from(Buffer.concat([head, serial])).buffer;
@@ -114,22 +117,36 @@ describe('the log of a message that fails has none of its content', () => {
         expect(await errorLines()).toContain('Wrong command');
     });
 
-    it('a file request that fails', async () => {
+    it('a file channel for a serial that cannot be one: its length', () => {
+        openFiles(NO_SERIAL);
+
+        const lines = log.info.mock.calls.flat().join('\n');
+        expect(lines).toContain(`${NO_SERIAL.length} characters`);
+        expect(lines).not.toContain(MARK);
+    });
+
+    it('a file channel for a serial: the serial', () => {
+        openFiles('192.168.1.20:5555');
+
+        expect(log.info.mock.calls.flat().join('\n')).toContain('serial="192.168.1.20:5555"');
+    });
+
+    it.each(['serial-1', NO_SERIAL])('a file request that fails, for %j', async (serial) => {
         const path = Buffer.from(`/sdcard/${MARK}`);
         const length = Buffer.alloc(4);
         length.writeUInt32LE(path.length);
         const data = Uint8Array.from(Buffer.concat([Buffer.from('STAT'), length, path])).buffer;
 
-        openFiles().request({ channel: new FakeChannel(), data });
+        openFiles(serial).request({ channel: new FakeChannel(), data });
 
         const lines = await errorLines();
         expect(lines).toContain('STAT');
-        expect(lines).toContain('serial-1');
+        expect(lines).toContain(serial === NO_SERIAL ? `${NO_SERIAL.length} characters` : serial);
     });
 
-    it('an upload that fails', async () => {
+    it.each(['serial-1', NO_SERIAL])('an upload that fails, for %j', async (serial) => {
         const channel = new FakeChannel();
-        FilePushReader.handle('serial-1', channel as never);
+        FilePushReader.handle(serial, channel as never);
         const push = async (
             params: Parameters<typeof CommandControlMessage.createPushFileCommand>[0],
         ): Promise<void> => {
@@ -147,6 +164,6 @@ describe('the log of a message that fails has none of its content', () => {
 
         const lines = await errorLines();
         expect(lines).toContain('Push error');
-        expect(lines).toContain('serial-1');
+        expect(lines).toContain(serial === NO_SERIAL ? `${NO_SERIAL.length} characters` : serial);
     });
 });

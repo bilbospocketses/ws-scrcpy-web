@@ -3,6 +3,7 @@ import { ChannelCode } from '../../../common/ChannelCode';
 import type { Multiplexer } from '../../../packages/multiplexer/Multiplexer';
 import { Logger } from '../../Logger';
 import { Mw } from '../../mw/Mw';
+import { serialInLog } from '../../security/deviceInput';
 import { describeError } from '../../services/connectionGuard';
 import { closeReason } from '../../util/closeReason';
 import { AdbUtils } from '../AdbUtils';
@@ -29,7 +30,7 @@ export class FileListing extends Mw {
         const buffer = Buffer.from(data);
         const length = buffer.readInt32LE(0);
         const serial = new TextDecoder().decode(buffer.slice(4, 4 + length));
-        FileListing.log.info(`processChannel: accepted for serial="${serial}"`);
+        FileListing.log.info(`processChannel: accepted for serial="${serialInLog(serial)}"`);
         return new FileListing(ws, serial);
     }
 
@@ -70,7 +71,7 @@ export class FileListing extends Mw {
                 const pathString = new TextDecoder().decode(pathBuffer);
                 FileListing.handle(cmd, serial, pathString, channel).catch((error) => {
                     // Not the text of the error: it quotes the path.
-                    FileListing.log.error(`${cmd} on ${serial} failed (${describeError(error)})`);
+                    FileListing.log.error(`${cmd} on ${serialInLog(serial)} failed (${describeError(error)})`);
                 });
                 break;
             }
