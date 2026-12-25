@@ -86,6 +86,21 @@ describe('ScrcpyDemuxer text channel', () => {
         await expect(typed).rejects.toThrow('the device refused it');
     });
 
+    it('asks whether the device is busy, without a word of the text', async () => {
+        const demuxer = new ScrcpyDemuxer('ws://localhost/stream');
+        const busy = demuxer.isDeviceBusy();
+        const free = demuxer.isDeviceBusy();
+        const [a, b] = requests();
+        expect(a).toEqual({ id: a!.id, isBusy: true });
+        answer({ id: a!.id, busy: true });
+        answer({ id: b!.id, busy: false });
+        expect(await Promise.all([busy, free])).toEqual([true, false]);
+
+        const lost = demuxer.isDeviceBusy();
+        socket.onclose?.({ code: 1006 } as CloseEvent);
+        await expect(lost).rejects.toThrow('the connection was lost');
+    });
+
     it('asks the server to cancel, and does not wait for it to say so', async () => {
         const demuxer = new ScrcpyDemuxer('ws://localhost/stream');
         const typed = demuxer.typeText('x');

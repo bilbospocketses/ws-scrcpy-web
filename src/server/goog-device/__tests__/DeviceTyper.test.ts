@@ -239,9 +239,29 @@ describe('DeviceTyper', () => {
         const { children, spawn } = shells();
         const typed = outcome(typer('a', spawn).type('secret', OLD));
         expect(children, 'the failed start holds no line').toHaveLength(1);
+        const next = outcome(typer('a', spawn).type('next', NEW));
         children[0]!.emit('error', new Error("spawn adb shell input text 'secret' ENOENT"));
         await pass(0);
         expect(typed.error?.message).toBe(reason);
+        expect(children, 'nothing has reached the device, so the next one starts at once').toHaveLength(2);
+        // Node may report the end of the process that never was as well.
+        children[0]!.emit('close', -2, null);
+        children[1]!.emit('close', 0, null);
+        await pass(0);
+        expect(next).toEqual({ value: 0 });
+    });
+
+    it('keeps the line for ten seconds when the error is a kill that failed', async () => {
+        const { children, spawn } = shells();
+        const own = typer('a', spawn);
+        outcome(own.type('one', NEW));
+        outcome(typer('a', spawn).type('two', NEW));
+        own.cancel();
+        children[0]!.emit('error', new Error('kill EPERM'));
+        await pass(HOLD_MS - 1);
+        expect(children).toHaveLength(1);
+        await pass(1);
+        expect(children).toHaveLength(2);
     });
 
     describe('a cancel', () => {
@@ -347,30 +367,21 @@ describe('DeviceTyper', () => {
         expect(children).toHaveLength(2);
     });
 
-    it('runs something else in its turn, also after a cancel, but not after the end of its stream', async () => {
+    it('says whether the device is busy, whoever types on it', async () => {
         const { children, spawn } = shells();
         const own = typer('a', spawn);
-        const wrote: string[] = [];
-        expect(own.isBusy()).toBe(false);
-        own.whenIdle(() => wrote.push('at once'));
-        expect(wrote).toEqual(['at once']);
-
         const other = typer('a', spawn);
+        expect(own.isBusy()).toBe(false);
         outcome(other.type('one', NEW));
-        expect(own.isBusy()).toBe(true);
-        own.whenIdle(() => wrote.push('later'));
-        outcome(own.type('two', NEW));
-        own.cancel();
-        expect(wrote).toEqual(['at once']);
+        expect([own.isBusy(), other.isBusy(), typer('b', spawn).isBusy()]).toEqual([true, true, false]);
         children[0]!.emit('close', 0, null);
-        expect(wrote).toEqual(['at once', 'later']);
         expect(own.isBusy()).toBe(false);
 
-        outcome(other.type('three', NEW));
-        own.whenIdle(() => wrote.push('never'));
-        own.stop();
-        children[1]!.emit('close', 0, null);
-        expect(wrote).toEqual(['at once', 'later']);
+        outcome(other.type('two', NEW));
+        other.stop();
+        await pass(HOLD_MS - 1);
+        expect(own.isBusy(), 'the device may still be typing').toBe(true);
+        await pass(1);
         expect(own.isBusy()).toBe(false);
     });
 

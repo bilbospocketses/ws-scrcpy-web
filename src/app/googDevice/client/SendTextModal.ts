@@ -6,6 +6,8 @@ export interface SendTextModalOptions {
     /** Types a text that is not empty and has a key for every character. Never called again before it has ended. */
     onSend: (text: string, options: Omit<TypeTextOptions, 'send' | 'cancel'>) => Promise<TypeTextResult>;
     onClose?: (() => void) | undefined;
+    /** Whether long texts can be typed, over the connection there is now. */
+    typesLongText: boolean;
     /**
      * Keys already down when the dialog opens, by `KeyboardEvent.code`. The
      * device has been told they are up, so their real release must not reach it.
@@ -45,7 +47,7 @@ export class SendTextModal extends Modal {
     /** Whether the device takes text now. It does when the dialog opens. */
     private takesControl = true;
 
-    constructor({ onSend, onClose, heldKeys = [] }: SendTextModalOptions) {
+    constructor({ onSend, onClose, typesLongText, heldKeys = [] }: SendTextModalOptions) {
         super({
             title: 'send text as key presses',
             onClose: () => onClose?.(),
@@ -63,6 +65,14 @@ export class SendTextModal extends Modal {
         this.status = this.bodyEl.querySelector('.send-text-status') as HTMLElement;
         this.sendButton = this.frameEl.querySelector('.modal-button-primary') as HTMLButtonElement;
         this.cancelButton = this.frameEl.querySelector('.send-text-cancel') as HTMLButtonElement;
+        if (typesLongText) {
+            this.bodyEl
+                .querySelector('.send-text-hint')
+                ?.append(
+                    ' a long text takes a while. leave the device alone until it is sent: a tap or a key lands in the middle of it, ' +
+                        'and if the window there closes, the rest is lost.',
+                );
+        }
         this.textarea.addEventListener('input', () => this.onInput());
         // The browser closes a dialog itself, without asking, when escape comes
         // twice with no other key or click between: once to stop, once to close.
@@ -82,9 +92,7 @@ export class SendTextModal extends Modal {
         const hint = document.createElement('p');
         hint.className = 'send-text-hint';
         hint.textContent =
-            'paste or type text. each character is sent to the device as a key press; new lines and tabs are sent as enter and tab. ' +
-            'a long text takes a while. leave the device alone until it is sent: a tap or a key lands in the middle of it, ' +
-            'and if the window there closes, the rest is lost.';
+            'paste or type text. each character is sent to the device as a key press; new lines and tabs are sent as enter and tab.';
         container.appendChild(hint);
 
         const textarea = document.createElement('textarea');
@@ -263,12 +271,17 @@ export class SendTextModal extends Modal {
             this.close(true);
             return;
         }
-        this.textarea.value = text.slice(result.sent);
+        // As long as nothing was sent, the box keeps what the user wrote, with what would be left out.
+        if (result.sent > 0) this.textarea.value = text.slice(result.sent);
         this.textarea.readOnly = false;
         this.cancelButton.textContent = 'cancel';
         this.updateWarning();
         this.updateSendButton();
-        this.setStatus(`${howItEnded(result)}. ${progress(result.sent)}.${aboutTheRest(result, text)}`);
+        this.setStatus(
+            result.end === 'refused'
+                ? `not sent: ${result.reason}`
+                : `${howItEnded(result)}. ${progress(result.sent)}.${aboutTheRest(result, text)}`,
+        );
     }
 }
 

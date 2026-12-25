@@ -10,7 +10,7 @@ import { ChannelId } from '../../common/ChannelId';
  */
 
 type Child = EventEmitter & { command: string; script?: string; killed: boolean; stderr: EventEmitter };
-const h = vi.hoisted(() => ({ children: [] as unknown[] }));
+const h = vi.hoisted(() => ({ children: [] as unknown[], typesLongText: true }));
 
 vi.mock('../AdbClient', () => {
     class AdbClient {
@@ -40,6 +40,12 @@ vi.mock('../AdbClient', () => {
         removeForward = () => Promise.resolve();
     }
     return { AdbClient };
+});
+
+// The switch in both positions, whichever one the source has.
+vi.mock('../goog-device/DeviceTyper', async (importOriginal) => {
+    const original = await importOriginal<typeof import('../goog-device/DeviceTyper')>();
+    return Object.defineProperty({ ...original }, 'TYPES_LONG_TEXT', { get: () => h.typesLongText });
 });
 
 vi.mock('../Config', () => ({
@@ -131,6 +137,7 @@ const answers = () =>
 
 beforeEach(() => {
     h.children.length = 0;
+    h.typesLongText = true;
     logged.length = 0;
     device = `device-${++devices}`;
     ws = new FakeWs();
@@ -235,57 +242,80 @@ describe('ScrcpyConnection — text to type', () => {
         expect(answers()).toEqual([]);
     });
 
-    describe('and a short text on the control channel', () => {
+    describe('and what goes to scrcpy meanwhile', () => {
         const SHORT = Buffer.from([1, 0, 0, 0, 1, 0x78]);
         const TOUCH = Buffer.from([2, 9]);
         const ENTER = Buffer.from([0, 66]);
         const send = (payload: Buffer) =>
             ws.emit('message', { data: Buffer.concat([Buffer.from([ChannelId.CONTROL]), payload]) });
 
-        it('goes straight to scrcpy when nothing is being typed', () => {
-            open();
-            send(SHORT);
-            send(ENTER);
-            expect(control.written).toEqual([SHORT, ENTER]);
-        });
-
-        it('waits for a piece that is being typed, and what this viewer does next waits with it', async () => {
+        it.each(['while a piece is being typed', 'after a stop'])('is never held up: %s', async (when) => {
             open();
             request({ id: 1, text: 'one' });
-            request({ id: 2, text: 'two' });
             await waitFor(() => expect(children()).toHaveLength(1));
-            send(TOUCH);
-            expect(control.written, 'anything else is not held up').toEqual([TOUCH]);
-            send(SHORT);
-            send(ENTER);
-            expect(control.written).toEqual([TOUCH]);
+            if (when === 'after a stop') request({ cancel: true });
+            for (const message of [SHORT, TOUCH, ENTER, SHORT, TOUCH]) {
+                send(message);
+                expect(control.written.at(-1), 'in the same turn').toEqual(message);
+            }
+            expect(control.written).toEqual([SHORT, TOUCH, ENTER, SHORT, TOUCH]);
+        });
+    });
 
+    describe('and the question whether the device is busy', () => {
+        beforeEach(() => {
+            vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+        });
+        afterEach(() => {
+            vi.useRealTimers();
+        });
+        let lastId = 100;
+        const isBusy = () => {
+            const id = ++lastId;
+            request({ id, isBusy: true });
+            // At once: nothing waits for a device here.
+            expect(answers().at(-1)).toEqual({ id, busy: expect.any(Boolean) });
+            return answers().at(-1).busy;
+        };
+
+        it('is yes while a piece is being typed, and no a moment after it has ended', () => {
+            open();
+            expect(isBusy()).toBe(false);
+            request({ id: 1, text: 'one' });
+            expect(isBusy()).toBe(true);
             children()[0]!.emit('close', 0, null);
-            await waitFor(() => expect(children()).toHaveLength(2));
-            expect(control.written, 'in its turn, behind the second piece').toEqual([TOUCH]);
-            children()[1]!.emit('close', 0, null);
-            expect(control.written).toEqual([TOUCH, SHORT, ENTER]);
-            send(TOUCH);
-            expect(control.written).toHaveLength(4);
+            expect(isBusy()).toBe(false);
+            expect(children(), 'asking types nothing').toHaveLength(1);
+            expect(control.written).toEqual([]);
         });
 
-        it.each([
-            ['is still sent when the long text before it is cancelled', true],
-            ['waits ten seconds at most for a piece that never ends', false],
-        ])('%s', async (_name, isCancelled) => {
-            vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-            try {
-                open();
-                request({ id: 1, text: 'one' });
-                if (isCancelled) request({ cancel: true });
-                send(SHORT);
-                await vi.advanceTimersByTimeAsync(9000);
-                expect(control.written).toEqual([]);
-                await vi.advanceTimersByTimeAsync(1000);
-                expect(control.written).toEqual([SHORT]);
-            } finally {
-                vi.useRealTimers();
-            }
+        it('is yes after a stop, until ten seconds after that piece began', async () => {
+            open();
+            request({ id: 1, text: 'one' });
+            await vi.advanceTimersByTimeAsync(3000);
+            request({ cancel: true });
+            children()[0]!.emit('close', null, 'SIGKILL');
+            expect(isBusy()).toBe(true);
+            await vi.advanceTimersByTimeAsync(6999);
+            expect(isBusy()).toBe(true);
+            await vi.advanceTimersByTimeAsync(1);
+            expect(isBusy()).toBe(false);
+        });
+
+        it("is yes for another viewer's piece too", () => {
+            open();
+            const mine = connection;
+            open();
+            request({ id: 1, text: 'one' });
+            expect(answers()).toEqual([]);
+            expect(isBusy()).toBe(true);
+            mine.release();
+        });
+
+        it('is no when the device is not reached, so that the text meets the real reason', () => {
+            open();
+            control.destroy();
+            expect(isBusy()).toBe(false);
         });
     });
 });
@@ -313,7 +343,17 @@ describe('ScrcpyConnection — whether it types long texts', () => {
         ['yes, on Android 13', 33, true],
         ['yes, on Android 5', 21, true],
         ['no, when the version is not known', 0, false],
-    ])('%s', async (_name, sdkInt, typesLongText) => {
+        ['no, with long texts switched off', 33, false],
+    ])('%s', async (name, sdkInt, typesLongText) => {
+        h.typesLongText = !name.includes('switched off');
         expect(await metadata(sdkInt)).toEqual({ deviceName: 'phone', videoCodec: 'h264', typesLongText });
+    });
+
+    it('takes none either when they are switched off, whatever a page asks for', async () => {
+        h.typesLongText = false;
+        open();
+        request({ id: 1, text: 'one' });
+        await waitFor(() => expect(answers()).toEqual([{ id: 1, error: 'long texts are switched off' }]));
+        expect(children()).toHaveLength(0);
     });
 });

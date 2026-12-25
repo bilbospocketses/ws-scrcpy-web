@@ -11,7 +11,7 @@ import { chooseAudioCodec, parseAudioEncodersFromDumpsys } from './audioCodecFal
 import { Config } from './Config';
 import { ensureScrcpyServerPushed } from './ensureScrcpyServerPushed';
 import { FrameReader } from './FrameReader';
-import { DeviceTyper, HOLD_MS, TYPES_LONG_TEXT } from './goog-device/DeviceTyper';
+import { DeviceTyper, TYPES_LONG_TEXT } from './goog-device/DeviceTyper';
 import { ControlCenter } from './goog-device/services/ControlCenter';
 import { Logger } from './Logger';
 import { liveStreams, SHUTDOWN_CLOSE_CODE, SHUTDOWN_CLOSE_REASON } from './liveStreams';
@@ -81,8 +81,6 @@ export class ScrcpyConnection extends Mw {
     private sdkInt = 0;
     /** Types the text the browser sends on the TEXT channel. */
     private readonly typer: DeviceTyper;
-    /** A short text that waits for the device to be free, and the control messages after it. */
-    private heldControl?: Buffer[] | undefined;
     /** #703 frame-path instrumentation. Pure counter; this class owns the timer. */
     private readonly diagnostics = new StreamDiagnostics();
     private stallTimer?: NodeJS.Timeout | undefined;
@@ -702,8 +700,6 @@ export class ScrcpyConnection extends Mw {
      * it carries no payload.
      */
     private static readonly CONTROL_MSG_RESET_VIDEO = 17;
-    /** scrcpy's `SC_CONTROL_MSG_TYPE_INJECT_TEXT`, the browser's `ControlMessage.TYPE_TEXT`. */
-    private static readonly CONTROL_MSG_INJECT_TEXT = 1;
 
     /** How many times to ask for a keyframe before accepting the device will not send one. */
     private static readonly KEYFRAME_REQUEST_ATTEMPTS = 3;
@@ -836,7 +832,7 @@ export class ScrcpyConnection extends Mw {
             const channel = data[0];
             const payload = data.subarray(1);
             if (channel === ChannelId.CONTROL && this.controlSocket && !this.controlSocket.destroyed) {
-                this.forwardControl(payload);
+                this.controlSocket.write(payload);
             } else if (channel === ChannelId.TEXT) {
                 void this.typeText(payload);
             }
@@ -844,40 +840,16 @@ export class ScrcpyConnection extends Mw {
     }
 
     /**
-     * Pass a control message on. A short text waits while a piece of a long one
-     * is being typed, by whichever viewer, so that it does not land between an
-     * accent and its letter, or in the rest of a piece that was cut off. What this
-     * viewer does after it waits too: enter must not overtake a password. Not for
-     * longer than ten seconds, though: another viewer's piece may never end.
-     */
-    private forwardControl(payload: Buffer): void {
-        if (this.heldControl) {
-            this.heldControl.push(payload);
-            return;
-        }
-        if (payload[0] !== ScrcpyConnection.CONTROL_MSG_INJECT_TEXT || !this.typer.isBusy()) {
-            this.controlSocket?.write(payload);
-            return;
-        }
-        this.heldControl = [payload];
-        const letGo = (): void => {
-            const held = this.heldControl ?? [];
-            this.heldControl = undefined;
-            if (this.released || this.controlSocket?.destroyed) return;
-            for (const message of held) this.controlSocket?.write(message);
-        };
-        this.typer.whenIdle(letGo);
-        setTimeout(letGo, HOLD_MS).unref();
-    }
-
-    /**
      * Type a piece of text, and answer once the device is through with it. It
      * keeps to the rule for control messages: nothing before the control socket
      * is up, or after it is gone. `{cancel: true}` ends what this viewer has
-     * typed for it. The server never logs the text; it may be a password.
+     * typed for it. `{id, isBusy: true}` asks, before a short text goes to scrcpy,
+     * whether a long one is still being typed; that is answered at once, and
+     * nothing sent to scrcpy ever waits here. The server never logs the text; it
+     * may be a password.
      */
     private async typeText(payload: Buffer): Promise<void> {
-        let request: { id?: unknown; text?: unknown; cancel?: unknown } | null;
+        let request: { id?: unknown; text?: unknown; cancel?: unknown; isBusy?: unknown } | null;
         try {
             request = JSON.parse(payload.toString('utf8'));
         } catch {
@@ -889,8 +861,12 @@ export class ScrcpyConnection extends Mw {
         }
         const id = request?.id;
         if (typeof id !== 'number') return;
-        let answer: { id: number; elapsedMs: number } | { id: number; error: string };
-        if (!this.controlSocket || this.controlSocket.destroyed) {
+        let answer: { id: number; elapsedMs: number } | { id: number; busy: boolean } | { id: number; error: string };
+        if (request?.isBusy === true) {
+            answer = { id, busy: this.typer.isBusy() };
+        } else if (!TYPES_LONG_TEXT) {
+            answer = { id, error: 'long texts are switched off' };
+        } else if (!this.controlSocket || this.controlSocket.destroyed) {
             answer = { id, error: 'not connected' };
         } else {
             const { displayId } = this.buildOptions();

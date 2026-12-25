@@ -166,6 +166,21 @@ describe('typeText', () => {
         expect(sent).toHaveLength(2);
     });
 
+    it('is stopped, not failed, when the cancel rejects the piece on its way, as the connection does', async () => {
+        const abort = new AbortController();
+        let reject: (reason: Error) => void = () => undefined;
+        const run = typeText('hello', {
+            signal: abort.signal,
+            send: () =>
+                new Promise((_resolve, no) => {
+                    reject = no;
+                }),
+            cancel: () => reject(new Error('stopped')),
+        });
+        abort.abort();
+        expect(await run).toEqual({ end: 'stopped', sent: 0, unsure: 5 });
+    });
+
     it('sends nothing at all when it was stopped before', async () => {
         const send = vi.fn();
         const cancel = vi.fn();
@@ -220,14 +235,45 @@ describe('a short text', () => {
 
         function texts() {
             const injected: string[] = [];
-            return {
-                injected,
-                short: new ShortTexts(
-                    (text) => injected.push(text),
-                    () => clock,
-                ),
-            };
+            const device = { isBusy: async () => false };
+            const short = new ShortTexts(
+                (text) => injected.push(text),
+                () => device.isBusy(),
+                () => clock,
+            );
+            return { injected, short, device };
         }
+
+        it('is refused while a longer text is being typed, and goes through once that is over', async () => {
+            const { injected, short, device } = texts();
+            device.isBusy = async () => true;
+            expect(await short.send('secret', {})).toEqual({
+                end: 'refused',
+                sent: 0,
+                reason: 'a longer text is still being typed on the device. try again in a few seconds.',
+            });
+            expect(injected).toEqual([]);
+            device.isBusy = async () => false;
+            expect(await short.send('secret', {})).toEqual({ end: 'done', sent: 6 });
+            expect(injected).toEqual(['secret']);
+        });
+
+        it('can be stopped while the server has not said, and is not sent when it says so later', async () => {
+            const { injected, short, device } = texts();
+            let say: (isBusy: boolean) => void = () => undefined;
+            device.isBusy = () =>
+                new Promise((resolve) => {
+                    say = resolve;
+                });
+            const abort = new AbortController();
+            const run = short.send('secret', { signal: abort.signal });
+            await pass(0);
+            abort.abort();
+            expect(await run).toEqual({ end: 'stopped', sent: 0, unsure: 0 });
+            say(false);
+            await pass(0);
+            expect(injected).toEqual([]);
+        });
 
         it('goes out at once, and so does another right after it', async () => {
             const { injected, short } = texts();
@@ -270,6 +316,7 @@ describe('a short text', () => {
                 () => {
                     throw new Error('the connection was lost');
                 },
+                async () => false,
                 () => clock,
             );
             expect(await short.send('secret', {})).toEqual({
@@ -278,6 +325,10 @@ describe('a short text', () => {
                 unsure: 0,
                 reason: 'the connection was lost',
             });
+            const { injected, short: asking, device } = texts();
+            device.isBusy = () => Promise.reject(new Error('the connection was lost'));
+            expect(await asking.send('secret', {})).toMatchObject({ end: 'failed', unsure: 0 });
+            expect(injected).toEqual([]);
         });
     });
 });

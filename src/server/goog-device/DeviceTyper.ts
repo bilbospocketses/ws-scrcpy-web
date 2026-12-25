@@ -26,9 +26,10 @@ import { shArg } from '../security/deviceInput';
 
 /**
  * Whether long texts are typed at all. With `false` the browser refuses them and
- * sends only short ones, the way a page does that meets an older server.
+ * sends only short ones, the way a page does that meets an older server. This
+ * line is the whole switch.
  */
-export const TYPES_LONG_TEXT = true;
+export const TYPES_LONG_TEXT: boolean = true;
 
 /** The longest piece taken, in UTF-16 units. The browser's are at most 300 bytes. */
 export const MAX_PIECE_LENGTH = 1000;
@@ -100,12 +101,14 @@ function failure(code: number | null, output: string): string | undefined {
     return isError ? 'the device did not take it (it reported an error)' : undefined;
 }
 
+const NOT_STARTED = 'the device did not take it (adb could not be started)';
+
 interface Job {
     owner: DeviceTyper;
     /** Does the work; calls `free` once the next one may start. */
     start: (free: () => void) => void;
-    /** Ends it, before or after its start; if it had started, `free` is still called. Not there on what is never cancelled. */
-    cancel?: () => void;
+    /** Ends it, before or after its start; if it had started, `free` is still called. */
+    cancel: () => void;
 }
 
 /**
@@ -177,20 +180,16 @@ export class DeviceTyper {
                     const settle = (reason?: string): void => {
                         if (isOver) return;
                         isOver = true;
-                        if (reason) {
-                            reject(new Error(reason));
-                            hold();
-                        } else {
-                            resolve(this.now() - startedAt);
-                            free();
-                        }
+                        if (reason) reject(new Error(reason));
+                        else resolve(this.now() - startedAt);
+                        // A piece that failed may be typed on, unless adb never ran.
+                        if (reason && reason !== NOT_STARTED) hold();
+                        else free();
                     };
                     try {
                         child = this.spawn(command, sdkInt, settle);
                     } catch {
-                        // Nothing has reached the device.
-                        hold = free;
-                        settle('the device did not take it (adb could not be started)');
+                        settle(NOT_STARTED);
                     }
                 },
                 cancel: () => {
@@ -205,20 +204,6 @@ export class DeviceTyper {
         });
     }
 
-    /**
-     * Run `write` once nothing is being typed on the device: at once, if that is
-     * now. A cancel leaves it in line; the end of the stream does not.
-     */
-    public whenIdle(write: () => void): void {
-        join(this.serial, {
-            owner: this,
-            start: (free) => {
-                if (!this.isStopped) write();
-                free();
-            },
-        });
-    }
-
     /** Whether a piece is being typed on the device, by any viewer, or may still be after it was cut off. */
     public isBusy(): boolean {
         return lines.has(this.serial);
@@ -228,10 +213,10 @@ export class DeviceTyper {
     public cancel(): void {
         const line = lines.get(this.serial);
         if (!line) return;
-        const dropped = line.waiting.filter((job) => job.owner === this && job.cancel);
-        line.waiting.splice(0, line.waiting.length, ...line.waiting.filter((job) => !dropped.includes(job)));
-        for (const job of dropped) job.cancel?.();
-        if (line.running.owner === this) line.running.cancel?.();
+        const dropped = line.waiting.filter((job) => job.owner === this);
+        line.waiting.splice(0, line.waiting.length, ...line.waiting.filter((job) => job.owner !== this));
+        for (const job of dropped) job.cancel();
+        if (line.running.owner === this) line.running.cancel();
     }
 
     /** The stream has ended: cancel, and take nothing more. */
@@ -255,7 +240,7 @@ export class DeviceTyper {
                 if (output.length < MAX_OUTPUT_LENGTH) output += data.toString();
             });
         }
-        child.on('error', () => settle('the device did not take it (adb could not be started)'));
+        child.on('error', () => settle(NOT_STARTED));
         child.on('close', (code) => {
             settle(failure(code, output) ?? (isInputLost ? 'the device did not take it (adb was cut off)' : undefined));
         });

@@ -67,14 +67,17 @@ export type TypeTextResult =
     /** The last piece took so long that some of its `unsure` characters may have been dropped. */
     | { end: 'slow'; sent: number; unsure: number }
     /** The piece after `sent`, of `unsure` characters, was not confirmed; it may have been typed all the same. */
-    | { end: 'failed'; sent: number; unsure: number; reason: string };
+    | { end: 'failed'; sent: number; unsure: number; reason: string }
+    /** Nothing of it was sent, and `reason` tells the user what to do instead. */
+    | { end: 'refused'; sent: 0; reason: string };
 
-/** Resolves when `signal` aborts, after `act`, which runs in the same turn. */
+/** Resolves when `signal` aborts, and runs `act` in the same turn. */
 function whenAborted(signal: AbortSignal | undefined, act?: () => void): Promise<'aborted'> {
     return new Promise((resolve) => {
         const onAbort = (): void => {
-            act?.();
+            // First, because `act` may reject the piece on its way, and whichever comes first is how it ended.
             resolve('aborted');
+            act?.();
         };
         signal?.addEventListener('abort', onAbort, { once: true });
     });
@@ -108,17 +111,25 @@ export async function typeText(
     return { end: 'done', sent };
 }
 
+const STILL_TYPING = 'a longer text is still being typed on the device. try again in a few seconds.';
+
 /**
  * Sends short texts through scrcpy, on one stream. Several in a row share the
  * queue of the device, so together they are held to what one may be: the next
- * waits until those before it are ten seconds old, and handled or dropped.
+ * waits until those before it are ten seconds old, and handled or dropped. While
+ * a long text is being typed, or may still be after a stop, a short one would
+ * land in the middle of it, so it is refused.
  */
 export class ShortTexts {
     private recent: Array<{ at: number; events: number }> = [];
 
-    /** `inject` gives scrcpy one message; it throws, with a reason for the user, when it cannot. */
+    /**
+     * `inject` gives scrcpy one message; it throws, with a reason for the user,
+     * when it cannot. `isBusy` tells whether a long text is being typed.
+     */
     constructor(
         private readonly inject: (text: string) => void,
+        private readonly isBusy: () => Promise<boolean>,
         private readonly now: () => number = () => performance.now(),
     ) {}
 
@@ -133,6 +144,9 @@ export class ShortTexts {
             await this.until(oldest.at + STALE_AFTER_MS, signal);
         }
         try {
+            const busy = await Promise.race([whenAborted(signal), this.isBusy()]);
+            if (busy === 'aborted') return { end: 'stopped', sent: 0, unsure: 0 };
+            if (busy) return { end: 'refused', sent: 0, reason: STILL_TYPING };
             // One message, unless the limit above is ever raised: scrcpy cuts off what is over 300 bytes.
             for (let rest = text; rest; ) {
                 const piece = nextPiece(rest, Number.POSITIVE_INFINITY);

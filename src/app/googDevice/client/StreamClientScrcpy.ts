@@ -184,10 +184,14 @@ export class StreamClientScrcpy
     private takesControl = false;
     /** Whether the server on the connection of the moment types long texts. */
     private typesLongText = false;
-    private readonly shortTexts = new ShortTexts((text) => {
-        if (!this.takesControl) throw new Error('the connection was lost');
-        this.sendMessage(new TextControlMessage(text));
-    });
+    private readonly shortTexts = new ShortTexts(
+        (text) => {
+            if (!this.takesControl) throw new Error('the connection was lost');
+            this.sendMessage(new TextControlMessage(text));
+        },
+        // A server that types no long text would not answer.
+        async () => this.typesLongText && !!(await this.demuxer?.isDeviceBusy()),
+    );
 
     /** Public hook — fires after session metadata is parsed. Used by the public startStream API. */
     public onMetadataReceived?: ((info: { codec: string; encoder: string; resolution: string }) => void) | undefined;
@@ -637,6 +641,7 @@ export class StreamClientScrcpy
         const heldKeys = [...KeyInputHandler.releaseAll(), ...UhidKeyboardHandler.releaseAll()];
         this.sendTextModal = new SendTextModal({
             heldKeys,
+            typesLongText: this.typesLongText,
             onSend: (text, options) => this.sendText(text, options),
             onClose: () => {
                 this.sendTextModal = undefined;
@@ -654,8 +659,10 @@ export class StreamClientScrcpy
         if (!this.typesLongText) {
             // Never the short way instead: that is how a long text loses characters.
             const characters = SHORT_TEXT_KEY_EVENTS / keyEvents('A');
-            const reason = `only short texts can be typed over this connection, up to about ${characters} characters`;
-            return { end: 'failed', sent: 0, unsure: 0, reason };
+            const reason =
+                `only short texts can be typed here, up to about ${characters} characters. for a longer one, copy it, ` +
+                'use the toolbar\'s "push host clipboard to device" button and paste on the device.';
+            return { end: 'refused', sent: 0, reason };
         }
         return typeText(text, {
             ...options,

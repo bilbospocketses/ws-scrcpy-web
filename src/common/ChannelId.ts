@@ -18,8 +18,10 @@ export enum ChannelId {
      * Long text to type on the device, a piece at a time, in JSON: `{id, text}`
      * from the browser, `{id, elapsedMs}` or `{id, error}` back once the device is
      * through with it, and `{cancel: true}` from the browser to end it. Not a
-     * control message, because scrcpy cannot say when it is. The metadata says
-     * whether the server answers here (`typesLongText`).
+     * control message, because scrcpy cannot say when it is. Before a short text,
+     * which goes to scrcpy, `{id, isBusy: true}` asks whether a long one is still
+     * being typed, answered with `{id, busy}`. The metadata says whether the
+     * server answers here (`typesLongText`).
      */
     TEXT = 6,
 }
