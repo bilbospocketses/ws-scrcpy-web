@@ -46,6 +46,7 @@ type Download = {
 };
 
 type Upload = {
+    folder: string;
     row: HTMLElement;
     progressEl: HTMLElement;
     timeout: number | null;
@@ -604,9 +605,13 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         });
     }
 
-    // Required by AdbkitFilePushStream (its FilePushTarget contract)
+    /**
+     * The folder the dialog is at, from the click that opens it: the breadcrumbs
+     * and the list follow only when it has loaded. Where a file dropped now goes;
+     * required by AdbkitFilePushStream (its FilePushTarget contract).
+     */
     public getPath(): string {
-        return this.currentPath;
+        return this.loadingPath ?? this.currentPath;
     }
 
     // ── Footer element accessors (query from DOM to avoid ES2022 field clobbering) ──
@@ -657,7 +662,12 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
 
     /** Read the folder again: the one on its way, if the user is opening one. */
     private reloadDirectory(): void {
-        this.loadDirectory(this.loadingPath ?? this.currentPath);
+        this.loadDirectory(this.getPath());
+    }
+
+    /** An upload to this folder has ended: read it again if the dialog is still there. The list of another stays as it is. */
+    private reloadAfterUpload(folder: string): void {
+        if (this.isConnected() && folder === this.getPath()) this.reloadDirectory();
     }
 
     private downloadFile(path: string, entry: Entry): void {
@@ -1047,10 +1057,22 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
     // ── File list rendering ──
 
     private renderFileList(): void {
+        this.renderFiles();
+        this.showUploadRows();
+    }
+
+    /** Above the files, the rows of the uploads on their way to this folder. */
+    private showUploadRows(): void {
+        for (const { folder, row } of this.uploads.values()) {
+            if (folder === this.getPath()) this.rowsContainer?.prepend(row);
+        }
+    }
+
+    private renderFiles(): void {
         if (!this.rowsContainer) return;
         // No listing to show, whatever is sorted or typed in the filter.
         if (this.placeholder) {
-            if (!this.rowsContainer.contains(this.placeholder)) this.rowsContainer.replaceChildren(this.placeholder);
+            this.rowsContainer.replaceChildren(this.placeholder);
             return;
         }
         this.rowsContainer.innerHTML = '';
@@ -1231,7 +1253,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         }
 
         // Update all visible checkboxes
-        this.fileListBody?.querySelectorAll('.list-files-row').forEach((row) => {
+        this.fileListBody?.querySelectorAll('.list-files-row[data-path]').forEach((row) => {
             const check = row.querySelector('.list-files-row-check') as HTMLInputElement;
             if (check) check.checked = selectAll;
             row.classList.toggle('selected', selectAll);
@@ -1360,7 +1382,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
     }
 
     public onFilePushUpdate(data: PushUpdateParams): void {
-        const { upload: number, fileName, progress, error, message, finished } = data;
+        const { upload: number, folder, fileName, progress, error, message, finished } = data;
         let upload = this.uploads.get(number);
 
         if (!upload) {
@@ -1387,15 +1409,13 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
             progressEl.className = 'list-files-progress';
             row.appendChild(progressEl);
 
-            upload = { row, progressEl, timeout: null };
+            upload = { folder, row, progressEl, timeout: null };
             this.uploads.set(number, upload);
             this.activeUploads++;
 
-            // Insert at top of file list (rows container, not the scroll body,
-            // so the row doesn't appear above the sticky header)
-            if (this.rowsContainer) {
-                this.rowsContainer.insertBefore(row, this.rowsContainer.firstChild);
-            }
+            // At the top of the rows container, not of the scroll body, so that
+            // the row doesn't appear above the sticky header.
+            this.showUploadRows();
         }
 
         const { row, progressEl } = upload;
@@ -1413,7 +1433,7 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
                 upload.timeout = window.setTimeout(() => {
                     row.remove();
                     // Not over a lost connection: the list that is there stays.
-                    if (this.isConnected()) this.reloadDirectory();
+                    this.reloadAfterUpload(folder);
                 }, REMOVE_ROW_TIMEOUT);
             }
         } else {
@@ -1424,11 +1444,13 @@ export class ListFilesModal extends Modal implements DragAndPushListener {
         if (finished && !error) {
             this.uploads.delete(number);
             this.activeUploads--;
+            // The one of another folder may be waiting to be read again: leave that.
+            if (folder !== this.getPath()) return;
             // Debounce reload — multiple files finishing rapidly should trigger one reload
             if (this.reloadTimeout) clearTimeout(this.reloadTimeout);
             this.reloadTimeout = window.setTimeout(() => {
                 this.reloadTimeout = undefined;
-                if (this.isConnected()) this.reloadDirectory();
+                this.reloadAfterUpload(folder);
             }, 500);
         }
     }

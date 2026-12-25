@@ -101,11 +101,11 @@ const rowPaths = (): (string | undefined)[] =>
     [...modal['dialog'].querySelectorAll<HTMLElement>('.list-files-row')].map((r) => r.dataset['path']);
 const openPicker = (): void => el('button[title="icon size preference"]').click();
 const pickerOk = (): void => el('.list-files-size-picker-controls button').click();
-/** An upload has ended, and the reload it asks for has started. */
-function uploadEnds(): void {
+/** An upload to this folder has ended, and the reload it asks for has started. */
+function uploadEnds(folder: string): void {
     vi.useFakeTimers();
     try {
-        const push = { fileName: 'new.txt', progress: 100, error: false, message: 'done', finished: true };
+        const push = { fileName: 'new.txt', folder, progress: 100, error: false, message: 'done', finished: true };
         modal.onFilePushUpdate(push as Parameters<ListFilesModal['onFilePushUpdate']>[0]);
         vi.advanceTimersByTime(500);
     } finally {
@@ -211,7 +211,7 @@ describe('the file browser selects and deletes only files it shows', () => {
     });
 
     it('starts with nothing selected after an upload has made it read the folder again', () => {
-        uploadEnds();
+        uploadEnds(A);
         trySelectAll();
         device.list(A);
         modal['deleteSelected']();
@@ -273,7 +273,7 @@ describe('the file browser selects and deletes only files it shows', () => {
 
     it('goes on to the folder being opened when an upload ends meanwhile', () => {
         openFolder(B);
-        uploadEnds();
+        uploadEnds(B);
         expect(device.asked()).toEqual([`STAT ${B}`, `STAT ${B}`]);
         device.stat(B);
         device.list(B);
@@ -382,7 +382,7 @@ describe('the icon size picker, which takes the place of the list', () => {
         openPicker();
         device.list(B);
         expectNothingToActOn();
-        uploadEnds();
+        uploadEnds(B);
         expect(device.asked()).toEqual([]);
         expectNothingToActOn();
         expect(el('.list-files-size-picker')).not.toBeNull();

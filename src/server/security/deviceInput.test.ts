@@ -183,6 +183,35 @@ describe('deviceInput', () => {
             expect(assertDeletablePaths([`${root}/x`])).toEqual([`${root}/x`]);
         });
 
+        it.each([
+            '/data/media/10',
+            '/data/media/99999',
+            '/storage/emulated/10',
+            '/mnt/user/10',
+            '/mnt/user/10/emulated',
+            '/mnt/user/10/emulated/0',
+            '/mnt/user/0/emulated/10',
+            '/mnt/user/10/emulated/11',
+            '/mnt/runtime/full/emulated/150',
+            '/mnt/pass_through/10/emulated/10',
+        ])('refuses the storage of any user of the phone: %s', (root) => {
+            expect(() => assertDeletablePaths([root])).toThrow(`refusing to delete a protected root: ${root}`);
+            expect(assertDeletablePaths([`${root}/x`, `${root}/x/10`])).toEqual([`${root}/x`, `${root}/x/10`]);
+        });
+
+        it.each([
+            '/data/media/obb',
+            '/data/media/10x',
+            '/data/media/100000',
+            '/data/media/10/10',
+            '/data/media/10/Download/10',
+            '/storage/emulated/0/DCIM/0',
+            '/mnt/user/10/emulated/0/0',
+            '/data/10',
+        ])('takes only the number of a user for one: %s', (path) => {
+            expect(assertDeletablePaths([path])).toEqual([path]);
+        });
+
         it('allows entries beneath a protected root', () => {
             expect(assertDeletablePaths(['/sdcard/Download'])).toEqual(['/sdcard/Download']);
         });

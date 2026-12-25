@@ -123,7 +123,10 @@ export class FilePushReader {
                 // Create a temp file to accumulate chunks
                 this.tempFilePath = path.join(os.tmpdir(), `adb_push_${this.pushId}_${Date.now()}`);
                 this.writeStream = fs.createWriteStream(this.tempFilePath);
-                this.sendResponse(FilePushResponseStatus.NO_ERROR);
+                // Without a listener its error would end the server. It stays on, also
+                // after a release, for one that comes while the stream is being closed.
+                this.writeStream.on('error', this.onTempError);
+                this.writeStream.once('open', () => this.confirm());
                 break;
             }
             case FilePushState.APPEND: {
@@ -141,13 +144,15 @@ export class FilePushReader {
                     this.closeWithError(FilePushResponseStatus.ERROR_INVALID_STATE);
                     return;
                 }
-                if (this.writeStream) {
-                    this.writeStream.write(chunk);
-                }
-                this.sendResponse(FilePushResponseStatus.NO_ERROR);
+                // Not before it is written: the browser would take a piece for stored
+                // that is not, and be sending the next one when it hears of it. If it
+                // fails, `onTempError` answers.
+                this.writeStream?.write(chunk, (error) => {
+                    if (!error) this.confirm();
+                });
                 break;
             }
-            case FilePushState.FINISH:
+            case FilePushState.FINISH: {
                 if (!this.verifyId(id)) {
                     return;
                 }
@@ -156,12 +161,13 @@ export class FilePushReader {
                     return;
                 }
                 this.state = State.FINISH;
-                if (this.writeStream) {
-                    await new Promise<void>((resolve) => {
-                        this.writeStream!.end(() => resolve());
-                    });
-                    this.writeStream = undefined;
-                }
+                const stream = this.writeStream;
+                // Told here first, before the stream's `error`: a file that is cut short
+                // must not be pushed as the whole one.
+                const failed = await new Promise<Error | null | undefined>((resolve) => stream?.end(resolve));
+                if (failed) this.onTempError(failed);
+                if (this.disposed) return;
+                this.writeStream = undefined;
                 // Push temp file to device. §25 — using-declaration replaces
                 // the prior try/finally cleanupTempFile. Inline because
                 // cleanupTempFile is an existing instance method we don't
@@ -178,7 +184,10 @@ export class FilePushReader {
                         // Into a folder, or a link to one, adb would push the file
                         // under the name of the temp file.
                         const isFolder = `[ -d ${shArg(this.fileName)} ] && echo folder || true`;
-                        if ((await this.adbClient.shell(this.serial, isFolder)) === 'folder') {
+                        const answer = await this.adbClient.shell(this.serial, isFolder);
+                        // The browser has gone meanwhile, and the temp file with it.
+                        if (this.disposed) return;
+                        if (answer === 'folder') {
                             this.closeWithError(
                                 FilePushResponseStatus.ERROR_FAILED_TO_CREATE,
                                 'a folder has this name',
@@ -198,6 +207,7 @@ export class FilePushReader {
                 }
                 this.release();
                 break;
+            }
             case FilePushState.CANCEL:
                 if (!this.verifyId(id)) {
                     return;
@@ -212,6 +222,25 @@ export class FilePushReader {
                 }
                 this.closeWithError(FilePushResponseStatus.ERROR_INVALID_STATE);
         }
+    };
+
+    /** The step is done; the browser sends the next one. Not once the upload has ended. */
+    private confirm(): void {
+        if (!this.disposed) this.sendResponse(FilePushResponseStatus.NO_ERROR);
+    }
+
+    /** The temp folder is full, not writable, or gone: this upload fails, once, and nothing else does. */
+    private onTempError = (error: NodeJS.ErrnoException): void => {
+        if (this.disposed) return;
+        Logger.for('FilePushReader').error(`Temp file error (${this.serial} | ${this.fileName}):`, error.message);
+        // `ENOSPC: no space left on device, write`, or with the server's own path at the end.
+        const [, reason = 'it could not be written'] = /^E[A-Z0-9]+: ([^,]+)/.exec(error.message) ?? [];
+        this.closeWithError(
+            error.code === 'ENOSPC'
+                ? FilePushResponseStatus.ERROR_NO_SPACE
+                : FilePushResponseStatus.ERROR_FAILED_TO_WRITE,
+            `the server could not store the file: ${reason}`,
+        );
     };
 
     private cleanupTempFile(): void {

@@ -72,7 +72,8 @@ export function assertSafeRemotePath(name: unknown): string {
 
 // Where Android mounts the shared storage, or a view of it: in `/storage` for the
 // user, and beside it once for each kind of access an app can have. From init.rc and
-// vold, Android 6 to 13. Each has it as `emulated/<user>`; 0 is the device's owner.
+// vold, Android 6 to 13. Each has it as `emulated/<user>`. A 0 here is any user of the
+// phone: 0 is the owner, 10 and up are the others and a work profile.
 const STORAGE_MOUNTS = [
     '/storage',
     '/mnt/user/0',
@@ -89,6 +90,7 @@ const STORAGE_MOUNTS = [
 // brick the device. The file browser only ever deletes user-selected entries
 // *beneath* these, never the roots themselves, so we refuse them outright: by the
 // path in the request here, and by the real one on the device (`deleteCommand`).
+// Both read the number of a user as 0 before they look it up.
 export const PROTECTED_ROOTS: ReadonlySet<string> = new Set([
     '/',
     '/sdcard',
@@ -145,7 +147,7 @@ export function assertDeletablePaths(paths: unknown): string[] {
             throw new Error(`path may not contain "." or ".." segments: ${JSON.stringify(p)}`);
         }
         const normalized = p.replace(/\/+/g, '/').replace(/(?!^)\/$/, '');
-        if (PROTECTED_ROOTS.has(normalized)) {
+        if (PROTECTED_ROOTS.has(normalized.replace(/\/[0-9]{1,5}(?=\/|$)/g, '/0'))) {
             throw new Error(`refusing to delete a protected root: ${normalized}`);
         }
         return normalized;

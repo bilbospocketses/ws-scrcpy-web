@@ -162,6 +162,39 @@ describe.runIf(process.platform === 'linux')('where a delete reaches on the devi
         expect(removals()).toEqual([]);
     });
 
+    it.each([
+        ['/data/media', '10', true],
+        ['/data/media', '99999', true],
+        ['/storage/emulated', '10', true],
+        ['/mnt/user/10/emulated', '0', true],
+        ['/mnt/user/0/emulated', '10', true],
+        ['/mnt/user/12345/emulated', '11', true],
+        ['/mnt/user/10', 'emulated', true],
+        ['/data/media', '100000', false],
+        ['/data/media', '1 0', false],
+        ['/data/media/10', 'x', false],
+        ['/data/media/10', '10', false],
+        ['/data/media/10/Download', '10', false],
+        ['/mnt/user/10/emulated/0', "it's 10", false],
+        ['/mnt/user/10/emulated/0/a b/*', '0', false],
+    ])('knows the storage of any user of the phone, reached over a link: %s, %s', async (real, name, refused) => {
+        device();
+        // This machine has no such folder: the kernel's word for where the shell is stands in for it.
+        script('readlink', `printf '%s\\n' '${real}'`);
+        const target = `${home}/${name}`;
+        await expect(remove(target)).resolves.toEqual(
+            refused ? { status: 207, error: `refusing to delete a protected root: ${real}/${name}` } : { status: 200 },
+        );
+        expect(removals()).toEqual(refused ? [] : [[home, '-rf', `./${name}`]]);
+    });
+
+    it('keeps the command short enough for an Android before 7, which takes 4096 bytes', async () => {
+        device();
+        await remove(`${home}/a.txt`);
+        const command = vi.mocked(AdbClient.prototype.shell).mock.calls[0]![1];
+        expect(command.length - 2 * home.length).toBeLessThan(2048);
+    });
+
     it('removes a link to such a folder: the link is what was asked for', async () => {
         device();
         fs.symlinkSync('/', path.join(home, 'root'));

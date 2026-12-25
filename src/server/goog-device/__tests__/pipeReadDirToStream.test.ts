@@ -337,6 +337,15 @@ describe('a folder with names that cannot be read', () => {
         expect(none.frames.map((f) => [f.code, f.text])).toEqual([['FAIL', 'ls: /init: Permission denied']]);
     });
 
+    it('says so for a name that is no text, which nothing can be asked about', async () => {
+        const gone = 'ls: /\ufffd: No such file or directory';
+        const { frames } = await run({ ls: 'a\n\ufffd\n', own, long: { '/\ufffd': adbError(`${gone}\n`) } });
+        expect(frames.map((f) => [f.code, f.text])).toEqual([
+            ['DENT', 'a'],
+            ['PART', gone],
+        ]);
+    });
+
     it('lists a file over 4 GB, whose size the protocol cannot hold', async () => {
         const { frames } = await run({ ls: 'film.mkv\n', own: { '/film.mkv': '81a4 5000000000 1700000000' } });
         expect(frames.map((f) => [f.code, f.text, f.mode])).toEqual([['DENT', 'film.mkv', 0o100644]]);

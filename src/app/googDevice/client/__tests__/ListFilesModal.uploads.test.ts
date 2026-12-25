@@ -155,3 +155,124 @@ describe('an upload whose file can no longer be read', () => {
         await until(() => expect(server.uploads[0]!.finished).toBe(true));
     });
 });
+
+describe('the folder an upload goes to', () => {
+    const B = `${TMP}/apps`;
+    const openB = (): void => el(`[data-path="${B}"]`).click();
+    const crumb = (name: string): void =>
+        [...modal['dialog'].querySelectorAll<HTMLElement>('.list-files-breadcrumb-segment')]
+            .find((e) => e.textContent === name)!
+            .click();
+    const paths = (): string[] => server.uploads.map((u) => u.path);
+    const started = (count: number): Promise<void> => until(() => expect(paths().filter(Boolean)).toHaveLength(count));
+    const shown = async (folder: string, items: number): Promise<void> => {
+        await until(() => {
+            device.answer();
+            expect(modal['currentPath']).toBe(folder);
+            expect(modal['placeholder']).toBeUndefined();
+        });
+        expect(modal['filteredEntries']).toHaveLength(items);
+    };
+    const pickFile = (name: string): void => {
+        const input = el<HTMLInputElement>('input[type="file"]');
+        Object.defineProperty(input, 'files', { configurable: true, value: [new File(['hello'], name)] });
+        input.dispatchEvent(new Event('change'));
+    };
+
+    beforeEach(() => {
+        device.folders[B] = [['b.txt', FILE]];
+    });
+
+    it('is the one being opened, also before its list is there', async () => {
+        openB();
+        dropFile('new.txt');
+        await started(1);
+        expect(paths()).toEqual([`${B}/new.txt`]);
+    });
+
+    it('stays the one it was dropped on when another is opened before the server is ready', async () => {
+        server.holdUploadsAt = FilePushState.NEW;
+        dropFile('one.txt', 'two.txt');
+        await until(() => expect(server.uploads.filter((u) => u.isHeld())).toHaveLength(2));
+        openB();
+        await shown(B, 1);
+        for (const upload of server.uploads) upload.resume();
+        await started(2);
+        expect(paths()).toEqual([`${TMP}/one.txt`, `${TMP}/two.txt`]);
+    });
+
+    it('is the same for all files of one drop', async () => {
+        openB();
+        dropFile('one.txt', 'two.txt', 'three.txt');
+        await started(3);
+        expect(paths()).toEqual([`${B}/one.txt`, `${B}/two.txt`, `${B}/three.txt`]);
+    });
+
+    it('does not change when it then fails to open', async () => {
+        server.holdUploadsAt = FilePushState.NEW;
+        openB();
+        dropFile('new.txt');
+        await until(() => expect(device.asked()).toEqual([`STAT ${B}`]));
+        device.take('STAT', B).fail('Permission denied');
+        await until(() => expect(el('.list-files-loading.failed')?.textContent).toContain('Permission denied'));
+        await until(() => expect(server.uploads[0]?.isHeld()).toBe(true));
+        server.uploads[0]!.resume();
+        await started(1);
+        expect(paths()).toEqual([`${B}/new.txt`]);
+    });
+
+    it('is the one on screen when the files are picked, not when the picker was opened', async () => {
+        el('.lf-upload-btn').click();
+        openB();
+        await shown(B, 1);
+        pickFile('new.txt');
+        await started(1);
+        expect(paths()).toEqual([`${B}/new.txt`]);
+    });
+
+    it('has the row of the upload, and no other folder has', async () => {
+        server.holdUploadsAt = FilePushState.APPEND;
+        openB();
+        dropFile('new.txt');
+        await until(() => expect(server.uploads[0]?.isHeld()).toBe(true));
+        await shown(B, 1);
+        expect(uploadRows()).toEqual(['new.txt: begins...']);
+        // It is no file of the folder yet: not to be selected, counted or deleted.
+        el('.list-files-header-check').click();
+        expect(footer()).toBe('1 selected / 1 items');
+        expect(el('[id^="upload-"]').classList.contains('selected')).toBe(false);
+        crumb('tmp');
+        await shown(TMP, 2);
+        expect(uploadRows()).toEqual([]);
+        expect(asks()).toBe(true);
+        openB();
+        await shown(B, 1);
+        expect(uploadRows()).toEqual(['new.txt: begins...']);
+    });
+
+    it('is read again when the upload is done, and another one is left alone', async () => {
+        server.holdUploadsAt = FilePushState.APPEND;
+        dropFile('new.txt');
+        await until(() => expect(server.uploads[0]?.isHeld()).toBe(true));
+        openB();
+        await shown(B, 1);
+        el(`[data-path="${B}/b.txt"] .list-files-row-check`).click();
+        const reload = vi.spyOn(modal as any, 'reloadDirectory');
+        vi.useFakeTimers();
+        try {
+            const done = { upload: 1000, pushId: 1, message: 'success!', progress: 100, error: false, finished: true };
+            modal.onFilePushUpdate({ ...done, fileName: 'a', folder: TMP });
+            vi.advanceTimersByTime(10_000);
+            expect(reload).not.toHaveBeenCalled();
+            expect(footer()).toBe('1 selected / 1 items');
+            modal.onFilePushUpdate({ ...done, fileName: 'a', folder: TMP, error: true });
+            vi.advanceTimersByTime(20_000);
+            expect(reload).not.toHaveBeenCalled();
+            modal.onFilePushUpdate({ ...done, fileName: 'b', folder: B });
+            vi.advanceTimersByTime(10_000);
+            expect(reload).toHaveBeenCalledTimes(1);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+});

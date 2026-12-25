@@ -247,7 +247,8 @@ export class AdbUtils {
                 if (problem !== undefined) {
                     // An Android before 7 mixes what `ls` complains about with the names.
                     if (isLsProblem(name)) problems.push(name);
-                    else if (!gone) problems.push(problem);
+                    // One that is no UTF-8 arrives with U+FFFD in it, and is not found by that.
+                    else if (!gone || name.includes('\ufffd')) problems.push(problem);
                     // Deleted since `ls` named it, or never a name.
                     if (gone || isLsProblem(name)) continue;
                 }

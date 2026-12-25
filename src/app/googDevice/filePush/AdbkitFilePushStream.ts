@@ -8,8 +8,8 @@ import { FilePushResponseStatus } from './FilePushResponseStatus';
 import { FilePushStream } from './FilePushStream';
 
 /**
- * Minimal contract AdbkitFilePushStream needs from its host — just the current
- * remote directory to resolve upload paths against. ListFilesModal satisfies it
+ * Minimal contract AdbkitFilePushStream needs from its host — just the remote
+ * directory that files dropped now go to. ListFilesModal satisfies it
  * structurally, so it needs no `as any`. (#87)
  */
 export interface FilePushTarget {
@@ -30,6 +30,10 @@ export class AdbkitFilePushStream extends FilePushStream {
 
     public isAllowedFile(): boolean {
         return true;
+    }
+
+    public getFolder(): string {
+        return this.fileListingClient.getPath();
     }
 
     public getChannel(id: number): Multiplexer | undefined {
@@ -98,9 +102,9 @@ export class AdbkitFilePushStream extends FilePushStream {
         channel.send(CommandControlMessage.createPushFileCommand(newParams).toUint8Array());
     }
 
-    public sendEventStart({ id, fileName, fileSize }: { id: number; fileName: string; fileSize: number }): void {
-        const filePath = join(this.fileListingClient.getPath(), fileName);
-        const startParams = { id, fileName: filePath, fileSize, state: FilePushState.START };
+    public sendEventStart(params: { id: number; folder: string; fileName: string; fileSize: number }): void {
+        const { id, folder, fileName, fileSize } = params;
+        const startParams = { id, fileName: join(folder, fileName), fileSize, state: FilePushState.START };
         const channel = this.getChannel(id);
         if (!channel) {
             return;

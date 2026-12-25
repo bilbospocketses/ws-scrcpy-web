@@ -3,6 +3,8 @@ import { PROTECTED_ROOTS, shArg } from '../security/deviceInput';
 const DELETED = 'deleted';
 const PROTECTED = 'protected ';
 const UNKNOWN = 'unknown';
+/** The number of a user of the phone, one to five digits, as patterns of the shell's `case`. */
+const USER = [1, 2, 3, 4, 5].map((digits) => '[0-9]'.repeat(digits)).join('|');
 
 /**
  * The shell command that deletes one path on the device, unless its real path, with
@@ -15,6 +17,11 @@ const UNKNOWN = 'unknown';
  * linked in its place meanwhile. `pwd -P` would not do, because Android's shell works
  * it out from the path again. The item itself is not followed: a link to a root is
  * only a link, and `rm` removes that.
+ *
+ * Before the path is looked up, each part of it that is the number of a user becomes
+ * 0, as in `PROTECTED_ROOTS`. Part by part, because in a pattern for the whole path a
+ * `*` would match a slash too, and with it every file below; and in the list each user
+ * would make it longer than the 4096 bytes that an Android before 7 takes.
  *
  * What it says comes on one stream and with exit code 0, because an Android before 7
  * has neither a second stream nor an exit code to tell: the last line is `deleted`,
@@ -29,8 +36,9 @@ export function deleteCommand(path: string): string {
         `{ cd ${folder} && {`,
         // The dot keeps a line break that the folder's name ends in from being trimmed.
         `d=$(readlink /proc/self/cwd; echo .); d=\${d%?.}; case "$d" in /) d=;; /*) ;; *) echo ${UNKNOWN}; exit 0;; esac;`,
-        `case "$d"/${shArg(name)} in`,
-        `${roots}) echo ${PROTECTED}"$d"/${shArg(name)};;`,
+        `r="$d"/${shArg(name)}; s=\${r#/}/; n=;`,
+        `while [ -n "$s" ]; do p=\${s%%/*}; s=\${s#*/}; case "$p" in ${USER}) p=0;; esac; n="$n/$p"; done;`,
+        `case "$n" in ${roots}) echo ${PROTECTED}"$r";;`,
         // `./` for a name that starts with a dash.
         `*) rm -rf ${shArg(`./${name}`)} && echo ${DELETED};;`,
         'esac; }; } 2>&1 || true',
