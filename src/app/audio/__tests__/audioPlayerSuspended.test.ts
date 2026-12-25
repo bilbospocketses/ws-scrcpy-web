@@ -68,7 +68,7 @@ class FakeAudioDecoder {
         const number = new DataView(chunk.data.buffer).getInt16(0, true);
         this.init.output({
             numberOfChannels: 2,
-            numberOfFrames: BLOCK,
+            numberOfFrames: chunk.data.byteLength / 4,
             copyTo: (target: Float32Array) => target.fill(number / 32768),
             close() {},
         });
@@ -114,11 +114,14 @@ describe.each(['raw', 'opus'])('AudioPlayer while the AudioContext is suspended 
 
     /** The next `seconds` of sound arrive, all at once. */
     function arrive(seconds: number): void {
-        for (let i = 0; i < Math.round(seconds * PER_SECOND); i++) {
-            sent += 1;
-            const samples = new Int16Array(BLOCK * 2).fill(sent);
-            player.pushFrame(new Uint8Array(samples.buffer), 0n, false);
-        }
+        for (let i = 0; i < Math.round(seconds * PER_SECOND); i++) arriveBlock(BLOCK);
+    }
+
+    /** One block of any length. */
+    function arriveBlock(frames: number): void {
+        sent += 1;
+        const samples = new Int16Array(frames * 2).fill(sent);
+        player.pushFrame(new Uint8Array(samples.buffer), 0n, false);
     }
 
     /** Play for `seconds` and return the numbers of the blocks heard, in order. Silence is left out. */
@@ -233,13 +236,42 @@ describe.each(['raw', 'opus'])('AudioPlayer while the AudioContext is suspended 
         expect(hear(6)).toEqual(blocks(1, sent));
     });
 
+    it('keeps the order when a block is too large to go out and the next one is small enough', async () => {
+        arrive(0.1);
+        arriveBlock(5000); // with the 0.1 s before it, over 0.2 s
+        arriveBlock(960);
+        await player.resume();
+
+        // 10,760 frames in all: the two oldest go, whole, to come down to 0.2 s.
+        expect(hear(1)).toEqual(blocks(3, sent));
+    });
+
+    it.each([0, 0.1])('a block over 0.2 s is dropped once smaller ones follow, after %s s of sound', async (first) => {
+        arrive(first);
+        arriveBlock(12_000);
+        const large = sent;
+        arrive(0.06);
+        await player.resume();
+
+        expect(hear(1)).toEqual(blocks(large + 1, sent));
+    });
+
+    it('a block over 0.2 s is played if it is the newest', async () => {
+        arrive(1);
+        arriveBlock(12_000);
+        await player.resume();
+
+        expect(hear(1)).toEqual([sent]);
+    });
+
     it('a restart does not play what was kept before it', async () => {
         arrive(1);
         player.stop();
         await player.start();
-        await player.resume();
         const before = sent;
+        // Still suspended, so this is flushed together with anything left over.
         arrive(0.1);
+        await player.resume();
 
         expect(hear(1)).toEqual(blocks(before + 1, sent));
     });

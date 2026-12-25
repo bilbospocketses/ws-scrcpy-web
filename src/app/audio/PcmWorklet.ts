@@ -11,9 +11,10 @@ export const PCM_WORKLET_NAME = 'pcm-worklet';
  * A queue that keeps running empty is in use. A length it has not gone below for
  * SURPLUS_SECONDS is only delay, and that much is dropped, down to KEEP.
  *
- * The lowest is taken per second played. A second that ends higher than any
- * before it means the burst is still coming in, so the count starts again:
- * otherwise a slow burst would be dropped in several skips.
+ * The lowest is taken per second played. A second whose lowest is higher than
+ * that of any before it, by more than KEEP, means the burst is still coming in,
+ * so the count starts again: otherwise a slow burst would be dropped in several
+ * skips.
  *
  * AFTER A SUSPENSION. process() is not called while the AudioContext is suspended,
  * so the queue left from before is old. AudioPlayer keeps the newest sound itself

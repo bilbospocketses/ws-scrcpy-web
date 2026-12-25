@@ -402,7 +402,7 @@ The `PcmWorklet` is loaded via Blob URL (the source code is an inline string in 
 **Catching up after a stall.** Sound that a stall held back arrives in a burst, and played at normal speed it would leave everything after it late until the stream ends. The worklet therefore drops delay that is not in use, and decides that by the **lowest** length of the queue, taken for every second played:
 
 - Above 0.2 s in each of 10 seconds in a row: what the queue never went below is surplus. It is dropped once, oldest blocks first, down to 0.1 s and never the last block. The user hears one skip.
-- A second that ends higher than any before it by more than 0.1 s: the burst is still arriving, so the 10 seconds start again. This gives one skip instead of several.
+- A second whose lowest length is higher than that of any second before it, by more than 0.1 s: the burst is still arriving, so the 10 seconds start again. This gives one skip instead of several.
 - A second at or below 0.2 s: the queue is in use, and nothing is dropped.
 
 A limit on the queue's length would not do. On a connection that stalls every few seconds, the queue left by the first stall is what bridges the next ones, and cutting it makes every stall audible. In a simulation with 0.6 s stalls at random moments about 3 s apart, 5 minutes had 2 gaps without any limit, 35 with a 5 s window, 5 with 8 s and 2 with 10 s. Stalls that come more than about 10 s apart are treated as single ones: each costs its gap and, 10 s later, a skip.

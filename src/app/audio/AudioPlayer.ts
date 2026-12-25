@@ -210,15 +210,19 @@ export class AudioPlayer {
         }
         // A context that may play at once still reads 'suspended' for a moment after
         // it runs. Holding sound back then would make a normal start late for good,
-        // so the first 0.2 s goes out anyway.
-        if (this.sentWhileSuspended + block.numFrames <= KEPT_WHILE_SUSPENDED) {
+        // so the first 0.2 s goes out anyway, up to the first block that is held: one
+        // sent after that would be played before it.
+        const fits = this.sentWhileSuspended + block.numFrames <= KEPT_WHILE_SUSPENDED;
+        if (fits && this.heldBlocks.length === 0) {
             this.sentWhileSuspended += block.numFrames;
             this.postBlock(block);
             return;
         }
         this.heldBlocks.push(block);
         let frames = this.heldBlocks.reduce((sum, b) => sum + b.numFrames, 0);
-        while (frames > KEPT_WHILE_SUSPENDED && this.heldBlocks.length > 1) {
+        // Never below 0.2 s: with less behind it, older sound still in the worklet
+        // would be let through. The worklet makes the exact cut.
+        while (frames - this.heldBlocks[0]!.numFrames >= KEPT_WHILE_SUSPENDED) {
             frames -= this.heldBlocks.shift()!.numFrames;
         }
     }
