@@ -75,15 +75,24 @@ function utf8Length(character: string): number {
     return codePoint < 0x10000 ? 3 : 4;
 }
 
+/** Both have to be said: the two ways a text goes out differ in both. */
+export interface PieceLimits {
+    /** The most key events in the piece. */
+    maxKeyEvents: number;
+    /**
+     * Whether the piece also ends between `%` and `s`. The server types these with
+     * two commands, and where a command starts slowly, a row of them would make one
+     * piece take so long that the field looked slow. scrcpy takes them as they are.
+     */
+    splitsPercentS: boolean;
+}
+
 /**
- * The beginning of `text` to send next: at most `PIECE_MAX_BYTES` and at most
- * `maxKeyEvents`, but always one character. It ends on a whole character:
- * iterating a string yields code points, so a surrogate pair is never cut. It
- * also ends between `%` and `s`: the server types these with two commands, and
- * where a command starts slowly, a row of them would make one piece take so long
- * that the field looked slow.
+ * The beginning of `text` to send next: at most `PIECE_MAX_BYTES` and within
+ * `limits`, but always one character. It ends on a whole character: iterating a
+ * string yields code points, so a surrogate pair is never cut.
  */
-export function nextPiece(text: string, maxKeyEvents: number): string {
+export function nextPiece(text: string, { maxKeyEvents, splitsPercentS }: PieceLimits): string {
     let piece = '';
     let size = 0;
     let events = 0;
@@ -91,7 +100,8 @@ export function nextPiece(text: string, maxKeyEvents: number): string {
         size += utf8Length(character);
         events += keyEvents(character);
         const isFull = size > PIECE_MAX_BYTES || events > maxKeyEvents;
-        if (piece && (isFull || (character === 's' && piece.endsWith('%')))) break;
+        const isInPercentS = splitsPercentS && character === 's' && piece.endsWith('%');
+        if (piece && (isFull || isInPercentS)) break;
         piece += character;
     }
     return piece;

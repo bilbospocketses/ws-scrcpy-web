@@ -175,6 +175,8 @@ export class SendTextModal extends Modal {
         if (event.code) this.heldKeys.add(event.code);
         // On a button, Enter presses that button, with or without a modifier.
         const onButton = event.target instanceof HTMLButtonElement;
+        // Held down, it would press it again and again: once to stop, and then to close and lose the rest of the text.
+        if (onButton && event.key === 'Enter' && event.repeat) event.preventDefault();
         if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !onButton) {
             event.preventDefault();
             this.send();

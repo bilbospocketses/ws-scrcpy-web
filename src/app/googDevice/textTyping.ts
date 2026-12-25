@@ -98,7 +98,7 @@ export async function typeText(
     let sent = 0;
     let budget = FIRST_KEY_EVENTS;
     while (sent < text.length) {
-        const piece = nextPiece(text.slice(sent), budget);
+        const piece = nextPiece(text.slice(sent), { maxKeyEvents: budget, splitsPercentS: true });
         let elapsedMs: number;
         try {
             const answer = await Promise.race([aborted, send(piece)]);
@@ -159,7 +159,7 @@ export class ShortTexts {
             if (busy) return { end: 'refused', sent: 0, reason: STILL_TYPING };
             // One message, unless the limit above is ever raised: scrcpy cuts off what is over 300 bytes.
             for (let rest = text; rest; ) {
-                const piece = nextPiece(rest, Number.POSITIVE_INFINITY);
+                const piece = nextPiece(rest, { maxKeyEvents: Number.POSITIVE_INFINITY, splitsPercentS: false });
                 this.inject(piece);
                 rest = rest.slice(piece.length);
             }

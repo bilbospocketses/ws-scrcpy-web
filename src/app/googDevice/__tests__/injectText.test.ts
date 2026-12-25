@@ -3,17 +3,19 @@ import { keyEvents, nextPiece, PIECE_MAX_BYTES, typeableText, unsupportedCharact
 
 const bytes = (text: string): number => new TextEncoder().encode(text).length;
 
-/** `text` in the pieces it is sent in, each with room for `events` key events. */
-function pieces(text: string, events = Number.POSITIVE_INFINITY): string[] {
+/** `text` in the pieces it is sent in, each with room for `maxKeyEvents`: the way the server types it, unless said. */
+function pieces(text: string, maxKeyEvents = Number.POSITIVE_INFINITY, splitsPercentS = true): string[] {
     const found: string[] = [];
-    for (let rest = text; rest; rest = rest.slice(found.at(-1)!.length)) found.push(nextPiece(rest, events));
+    for (let rest = text; rest; rest = rest.slice(found.at(-1)!.length)) {
+        found.push(nextPiece(rest, { maxKeyEvents, splitsPercentS }));
+    }
     return found;
 }
 
 describe('nextPiece', () => {
     it('sends short text as one piece, and nothing for empty text', () => {
         expect(pieces('hello')).toEqual(['hello']);
-        expect(nextPiece('', 100)).toBe('');
+        expect(nextPiece('', { maxKeyEvents: 100, splitsPercentS: true })).toBe('');
     });
 
     it('fills each piece to exactly 300 bytes when the field is fast', () => {
@@ -56,6 +58,8 @@ describe('nextPiece', () => {
         expect(pieces('100%sure')).toEqual(['100%', 'sure']);
         expect(pieces('%s%s')).toEqual(['%', 's%', 's']);
         expect(pieces('%%s % s %S')).toEqual(['%%', 's % s %S']);
+        // Not for scrcpy, which takes the characters as they are.
+        expect(pieces('100%sure %s', Number.POSITIVE_INFINITY, false)).toEqual(['100%sure %s']);
     });
 
     it('takes one character where even that is too much, so that it always gets on', () => {

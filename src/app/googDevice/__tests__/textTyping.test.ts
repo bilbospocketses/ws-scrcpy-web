@@ -374,6 +374,13 @@ describe('a short text', () => {
             expect(injected).toEqual(['first', 'second']);
         });
 
+        it('is one message, also with %s in it, which only the server has to split', async () => {
+            const { injected, short } = texts();
+            const text = `100%sure "it's" \\ %s\nsecond line\tafter a tab`;
+            expect(await short.send(text, {})).toEqual({ end: 'done', sent: text.length });
+            expect(injected).toEqual([text]);
+        });
+
         it('waits when the ones before it may still fill the queue of the device', async () => {
             const { injected, short } = texts();
             const one = 'A'.repeat(40);

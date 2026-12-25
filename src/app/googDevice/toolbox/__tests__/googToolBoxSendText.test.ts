@@ -1152,6 +1152,41 @@ describe('while the text is being typed', () => {
             }
         });
 
+        it.each([
+            ['stop', ({ button }: Typing) => button('stop')!],
+            ['×', ({ dialog }: Typing) => [...dialog.querySelectorAll<HTMLElement>('.modal-close')].at(-1)!],
+        ])('does not close the dialog while enter is held down on %s', async (_name, find) => {
+            const typed = await typing();
+            const { dialog, status, textarea, sent } = typed;
+            const target = find(typed);
+            target.focus();
+            /** Enter going down on the button, and the click a browser makes of it unless that is prevented. */
+            const enter = (repeat: boolean) => {
+                const down = key('keydown', target, 'Enter', { repeat });
+                if (!down.defaultPrevented) click(target, 0);
+                return down.defaultPrevented;
+            };
+            expect(enter(false), 'a fresh press works').toBe(false);
+            await waitFor(() => expect(status.textContent).toMatch(/^stopped/));
+            const before = sent.length;
+
+            for (let i = 0; i < 3; i++) enter(true);
+            expect(findDialog()).toBe(dialog);
+            expect(textarea.value).toBe(LONG);
+
+            // The one click of space comes when it is let go; its repeats make none and are left alone.
+            expect(key('keydown', target, 'Space', { repeat: true }).defaultPrevented).toBe(false);
+            key('keyup', target, 'Space');
+
+            key('keyup', target, 'Enter');
+            expect(enter(false), 'and so does the next one').toBe(false);
+            expect(findDialog()).toBeNull();
+            // Still held, now over the toolbar: nothing of it is for the phone, as before.
+            key('keydown', focused(), 'Enter', { repeat: true });
+            key('keyup', focused(), 'Enter');
+            expect(sent).toHaveLength(before);
+        });
+
         it('leaves escape as it was: twice closes', async () => {
             const { dialog } = await typing();
             pressEscape(dialog);
