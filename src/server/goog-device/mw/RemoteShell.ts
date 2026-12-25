@@ -26,6 +26,15 @@ const MAX_TERMINAL_SIDE = 1000;
 const INPUT_HOLD_MS = 5_000;
 const INPUT_HOLD_LENGTH = 64 * 1024;
 
+/**
+ * The terminal's own answer when it is asked for its device attributes
+ * (`ESC [ c`). No key sends it. It is never held: newer Windows console hosts
+ * are said to ask at their start and to wait for it before they start adb.
+ * Unproven: the host measured here, Windows 11 build 26300, does not ask.
+ */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: the answer starts with ESC
+const DEVICE_ATTRIBUTES = /^\x1b\[\?\d+(?:;\d+)*c$/;
+
 /** Whether a value off the wire is a usable number of rows or columns. */
 function isTerminalSide(value: unknown): value is number {
     return Number.isInteger(value) && (value as number) >= 1 && (value as number) <= MAX_TERMINAL_SIDE;
@@ -273,7 +282,7 @@ export class RemoteShell extends Mw {
         if (input.length === 0) {
             return;
         }
-        if (!this.heldInput) {
+        if (!this.heldInput || (typeof input === 'string' && DEVICE_ATTRIBUTES.test(input))) {
             this.writeInput(input);
             return;
         }

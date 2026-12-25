@@ -506,6 +506,37 @@ describe.each(PLATFORMS)('RemoteShell holds what is typed before the device answ
         expect(terminal.write.mock.calls).toEqual([['a']]);
     });
 
+    it.each(['\x1b[?1;2c', '\x1b[?62;4;9;22c', '\x1b[?6c'])(
+        'but writes %j, the answer of the terminal itself, at once',
+        async (answer) => {
+            const terminal = start();
+            channel.send('ec');
+            channel.send(answer);
+            channel.send('ho');
+
+            expect(terminal.write.mock.calls).toEqual([[answer]]);
+            await prompt(terminal);
+            expect(terminal.write.mock.calls).toEqual([[answer], ['ec'], ['ho']]);
+        },
+    );
+
+    it.each<[string, () => string | Uint8Array]>([
+        ['in a longer paste', () => 'x\x1b[?1;2c'],
+        ['followed by a key', () => '\x1b[?1;2c\r'],
+        ['twice in one frame', () => '\x1b[?1;2c\x1b[?1;2c'],
+        ['as a binary frame', () => new TextEncoder().encode('\x1b[?1;2c')],
+        ['without its digits', () => '\x1b[?c'],
+    ])('also when the bytes of that answer come %s', async (_name, frame) => {
+        const terminal = start();
+        const input = frame();
+        channel.send(input);
+        await terminal.consoleReady;
+        expect(terminal.write).not.toHaveBeenCalled();
+
+        await prompt(terminal);
+        expect(terminal.typed()).toEqual(Buffer.from(input as Uint8Array));
+    });
+
     it('through output that is only escape sequences, even cut in two', async () => {
         const terminal = start();
         channel.send('ls\r');

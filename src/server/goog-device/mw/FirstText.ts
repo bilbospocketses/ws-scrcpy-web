@@ -6,6 +6,7 @@ const MAX_UNFINISHED = 4 * 1024;
 /**
  * How adb's own lines about its server begin: `* daemon started successfully`, and `adb server version (41) doesn't
  * match this client (36); killing...` when another program's adb has the port.
+ * Known and left alone: while it recovers from that, adb can print other messages of its own, and those end the wait.
  */
 const ADB_LINES = ['* daemon', 'adb server version ('];
 
