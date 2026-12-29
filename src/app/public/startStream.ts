@@ -63,7 +63,7 @@ export function startStream(container: HTMLElement, deviceId: string, options: S
         player: 'webcodecs',
         hostname: options.host ?? '',
         port: options.port ?? 0,
-        secure: options.secure ?? false,
+        secure: options.secure ?? window.location.protocol === 'https:',
         pathname: options.pathname ?? '',
         fitToScreen,
         ...(videoCodec !== undefined ? { videoCodec } : {}),
