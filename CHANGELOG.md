@@ -30,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **docs: the README's glibc requirement says 2.34, not 2.31.** The node-pty prebuilts have had a 2.34 floor since 0.5.12 (#992), so RHEL 9, Ubuntu 22.04 and Debian 12 or newer work, and Ubuntu 20.04 or Debian 11 cannot load the terminal binary.
 - **docs(e2e): the e2e README says how a spec waits.** A new section, "Waits are hang guards, never speed checks", points at `WAIT_MS` and `TEST_MS` in `support/timeouts.ts` and at the no-progress download waits in `support/downloadWait.ts` (#996), so a new spec does not reintroduce a short timeout.
 
+### Fixed
+- **`startStream` defaults `secure` to match the page protocol (`wss://` on `https:`).** Calling `startStream()` (including through `/embed.html` without `?secure=true`) on an HTTPS page previously defaulted `secure` to `false`, attempting a `ws://` WebSocket connection that browsers block as mixed content. It now defaults to `window.location.protocol === 'https:'`, matching `docs/TECHNICAL_GUIDE.md`, while still honoring an explicit `secure: true` or `secure: false` option (`src/app/public/startStream.ts`).
+
 ## [0.5.13] - 2026-11-04
 
 ### Changed

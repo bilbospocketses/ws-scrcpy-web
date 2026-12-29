@@ -23,6 +23,7 @@ describe('startStream', () => {
     afterEach(() => {
         container.remove();
         vi.clearAllMocks();
+        vi.unstubAllGlobals();
     });
 
     it('throws if deviceId is missing', () => {
@@ -178,5 +179,37 @@ describe('startStream', () => {
         startStream(container, 'abc123', { audioCodec: 'aac' });
         const args = (StreamClientScrcpy.start as ReturnType<typeof vi.fn>).mock.calls[0]!;
         expect(args[0].audioCodec).toBe('aac');
+    });
+
+    it('defaults secure to true when page protocol is https:', async () => {
+        vi.stubGlobal('location', { protocol: 'https:' });
+        const { StreamClientScrcpy } = await import('../../googDevice/client/StreamClientScrcpy');
+        startStream(container, 'abc123');
+        const args = (StreamClientScrcpy.start as ReturnType<typeof vi.fn>).mock.calls[0]!;
+        expect(args[0].secure).toBe(true);
+    });
+
+    it('defaults secure to false when page protocol is http:', async () => {
+        vi.stubGlobal('location', { protocol: 'http:' });
+        const { StreamClientScrcpy } = await import('../../googDevice/client/StreamClientScrcpy');
+        startStream(container, 'abc123');
+        const args = (StreamClientScrcpy.start as ReturnType<typeof vi.fn>).mock.calls[0]!;
+        expect(args[0].secure).toBe(false);
+    });
+
+    it('honors explicit secure=false on an https: page', async () => {
+        vi.stubGlobal('location', { protocol: 'https:' });
+        const { StreamClientScrcpy } = await import('../../googDevice/client/StreamClientScrcpy');
+        startStream(container, 'abc123', { secure: false });
+        const args = (StreamClientScrcpy.start as ReturnType<typeof vi.fn>).mock.calls[0]!;
+        expect(args[0].secure).toBe(false);
+    });
+
+    it('honors explicit secure=true on an http: page', async () => {
+        vi.stubGlobal('location', { protocol: 'http:' });
+        const { StreamClientScrcpy } = await import('../../googDevice/client/StreamClientScrcpy');
+        startStream(container, 'abc123', { secure: true });
+        const args = (StreamClientScrcpy.start as ReturnType<typeof vi.fn>).mock.calls[0]!;
+        expect(args[0].secure).toBe(true);
     });
 });
