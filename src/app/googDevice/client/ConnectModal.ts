@@ -30,7 +30,7 @@ export class ConnectModal extends Modal {
         this.handle = startStream(this.bodyEl, params.udid, {
             host: params.hostname || undefined,
             port: params.port || undefined,
-            secure: params.secure || undefined,
+            secure: params.secure,
             pathname: params.pathname || undefined,
             codec,
             encoder: params.encoderName,
